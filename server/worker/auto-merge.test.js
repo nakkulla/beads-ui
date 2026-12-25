@@ -1214,6 +1214,221 @@ describe('worker/auto-merge — 보관 (UI-sd12 §3.3)', () => {
   });
 });
 
+describe('worker/auto-merge — a placed issue a session delivered (UI-o4po)', () => {
+  const BEAD = 'UI-placed';
+  const PR_URL = 'https://github.com/o/r/pull/920';
+
+  /**
+   * Observe the session's PR as its poller pass would.
+   *
+   * @param {{ pr?: Partial<import('./gh.js').PrDetail>, session_base_sha?: string|null, foreign?: import('./pr-observations.js').ForeignObservation }} [input]
+   */
+  function observe(input = {}) {
+    getWorkerRuntime().prObservations.record(WS, BEAD, {
+      pr: {
+        number: 920,
+        url: PR_URL,
+        state: 'OPEN',
+        mergeable: 'MERGEABLE',
+        merge_state_status: 'CLEAN',
+        head_ref: BEAD,
+        head_sha: HEAD,
+        base_ref: 'main',
+        ...input.pr
+      },
+      review_receipt: { state: 'current', head_sha: HEAD },
+      merge_decision: NOTHING_PENDING,
+      ...(input.session_base_sha === undefined
+        ? {}
+        : { session_base_sha: input.session_base_sha }),
+      ...(input.foreign ? { foreign: input.foreign } : {})
+    });
+  }
+
+  /**
+   * A workspace merging automatically whose placed issue the poller moved into
+   * PR wait, wired to the REAL lane, candidate and seed judgments.
+   *
+   * @param {string} [lane]
+   */
+  function placedWorkspace(lane = 's1') {
+    getWorkerRuntime().externalPrs.clear();
+    getWorkerRuntime().prObservations.prune(WS, []);
+    const store = createQueueStore();
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    store.place(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      bead_id: BEAD,
+      lane
+    });
+    store.reconcileExternalPrWait(WS, {
+      bead_id: BEAD,
+      pr_url: PR_URL,
+      head_ref: BEAD
+    });
+    const auto = createAutoMerge({
+      workspace: WS,
+      store,
+      verifyState: () => verifyPolicy('absent')
+    });
+    return { store, auto };
+  }
+
+  test.each(['s1', 'parallel'])(
+    'queues the PR of an issue placed in lane %s as a session PR',
+    (lane) => {
+      const { store, auto } = placedWorkspace(lane);
+      observe({ session_base_sha: 'b'.repeat(40) });
+
+      auto.scan();
+
+      const queue = store.snapshot(WS);
+      expect(queue.merge_queue.map((entry) => entry.bead_id)).toEqual([BEAD]);
+      expect(queue.completion_intents[BEAD]).toMatchObject({
+        session_pr: true,
+        subject: { pr_url: PR_URL, base_sha: 'b'.repeat(40) }
+      });
+    }
+  );
+
+  test('leaves a conflicting PR to a person like any session PR', () => {
+    const { store, auto } = placedWorkspace();
+    observe({
+      pr: { mergeable: 'CONFLICTING', merge_state_status: 'DIRTY' },
+      session_base_sha: 'b'.repeat(40)
+    });
+
+    auto.scan();
+
+    const queue = store.snapshot(WS);
+    expect([queue.merge_queue, queue.auto_merge_skips]).toEqual([[], {}]);
+  });
+
+  test('queues a pinned foreign PR without a completion root, as unplaced', () => {
+    const { store, auto } = placedWorkspace();
+    observe({
+      foreign: {
+        slug: 'o/r',
+        repo_name: 'r',
+        base: 'main',
+        path: '/foreign',
+        handoff: null,
+        base_sha: null,
+        verify_declared: false
+      }
+    });
+
+    auto.scan();
+
+    const queue = store.snapshot(WS);
+    expect(queue.merge_queue.map((entry) => entry.bead_id)).toEqual([BEAD]);
+    expect(queue.completion_intents).toEqual({});
+  });
+
+  test('records once why a PR whose base could not be read stays out', () => {
+    const { store, auto } = placedWorkspace();
+    observe({ session_base_sha: null });
+
+    auto.scan();
+    const { revision } = store.snapshot(WS);
+    auto.scan();
+
+    expect(store.snapshot(WS).auto_merge_skips[BEAD]).toMatchObject({
+      head_sha: HEAD,
+      reason: 'session_base_unreadable'
+    });
+    expect(store.snapshot(WS).revision).toBe(revision);
+  });
+
+  test('names a run that recorded no base commit as the reason', () => {
+    getWorkerRuntime().externalPrs.clear();
+    const store = createQueueStore();
+    store.appendAttempt(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      attempt: { attempt_id: 'run-1', bead_id: BEAD }
+    });
+    store.moveToPrWait(WS, {
+      bead_id: BEAD,
+      attempt_id: 'run-1',
+      patch: { status: 'done' }
+    });
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    observe();
+    const auto = createAutoMerge({
+      workspace: WS,
+      store,
+      verifyState: () => verifyPolicy('absent')
+    });
+
+    auto.scan();
+
+    expect(store.snapshot(WS).auto_merge_skips[BEAD]?.reason).toBe(
+      'attempt_base_missing'
+    );
+  });
+
+  test('records no reason before the base was looked up', () => {
+    const { store, auto } = placedWorkspace();
+    observe();
+
+    auto.scan();
+
+    expect(store.snapshot(WS).auto_merge_skips).toEqual({});
+  });
+
+  test('queues the PR and drops the reason once its base is read', () => {
+    const { store, auto } = placedWorkspace();
+    observe({ session_base_sha: null });
+    auto.scan();
+    observe({ session_base_sha: 'b'.repeat(40) });
+
+    auto.scan();
+
+    const queue = store.snapshot(WS);
+    expect(queue.merge_queue.map((entry) => entry.bead_id)).toEqual([BEAD]);
+    expect(queue.auto_merge_skips).toEqual({});
+  });
+
+  test('keeps a merge a person already asked for', () => {
+    const { store, auto } = placedWorkspace();
+    observe({ session_base_sha: null });
+    store.enqueueMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      entries: [{ bead_id: BEAD }]
+    });
+
+    auto.scan();
+
+    expect(
+      store.snapshot(WS).merge_queue.map((entry) => entry.bead_id)
+    ).toEqual([BEAD]);
+  });
+
+  test('lets [일괄 머지] take the PR after automatic merging is turned off', () => {
+    const { store, auto } = placedWorkspace();
+    observe({ session_base_sha: null });
+    auto.scan();
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: false
+    });
+
+    const result = auto.enroll({
+      expected_revision: store.snapshot(WS).revision
+    });
+
+    expect(result.queue.merge_queue.map((entry) => entry.bead_id)).toEqual([
+      BEAD
+    ]);
+  });
+});
+
 describe('worker/auto-merge — 외부 PR 사람 처리 필요 재등록 (UI-gsba §3.3)', () => {
   const REASON = 'foreign_handoff:foreign_conflict_needs_human';
 

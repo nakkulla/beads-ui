@@ -45,6 +45,7 @@ import {
   repositorySlugOf
 } from './foreign-target.js';
 import { GH_CALL_TIMEOUT_MS } from './gh.js';
+import { isSessionPrWaitRow } from './merge-candidates.js';
 import {
   createAncestryProbe,
   implementationReviewState,
@@ -751,8 +752,7 @@ export function createPrPoller(deps) {
       });
     }
     const session_row =
-      external_row !== null ||
-      queue.pr_wait.some((row) => row.bead_id === bead_id && row.external);
+      external_row !== null || isSessionPrWaitRow(queue, bead_id);
     const intent = queue.completion_intents?.[bead_id];
     // A held session has no Worker attempt to seed the replacement head.
     const replacement =
@@ -858,7 +858,14 @@ export function createPrPoller(deps) {
       if (queue.verify_repairs?.[pr.url]?.reservation) {
         return { verify: null };
       }
-      if (session_row && queue.completion_intents?.[bead_id]) {
+      // A placed row a person merged on GitHub keeps the cleanup below while
+      // its completion root cannot act (UI-o4po): automatic merging is off, or
+      // the root itself waits for a person.
+      const root_idle =
+        external_row === null &&
+        !queue.pr_wait.some((row) => row.bead_id === bead_id && row.external) &&
+        (!queue.auto_merge || intent?.phase === 'needs_human');
+      if (session_row && intent && !root_idle) {
         return { verify: null };
       }
       if (

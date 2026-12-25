@@ -4656,6 +4656,13 @@ export {
   completionReviewWaitReason
 };
 export const REVIEW_HOLD_CANCELLED = 'review_hold_cancelled';
+/**
+ * Exclusions the enroller records because a merge-ready row gives its
+ * completion root no base commit (UI-o4po). They explain the row on its card
+ * and hold back nothing: enrollment, [일괄 머지] and [머지] all clear them.
+ */
+export const SESSION_BASE_UNREADABLE = 'session_base_unreadable';
+export const ATTEMPT_BASE_MISSING = 'attempt_base_missing';
 
 /**
  * Whether this bead already has a `review_session` lineage in flight (UI-d7fy
@@ -21944,13 +21951,13 @@ export function createQueueStore(options = {}) {
           (row) => row.bead_id === input.bead_id
         );
         if (existing) {
-          if (
-            !input.link_completion ||
-            !existing.external ||
-            existing.pr_url !== input.pr_url
-          ) {
+          // A placed issue's row was durable before its session PR merged
+          // (UI-o4po). It turns external only now: until the merge, [보관] and
+          // the user's merge decision have to be able to hold it.
+          if (!input.link_completion || existing.pr_url !== input.pr_url) {
             return false;
           }
+          existing.external = true;
           existing.merge_sha = input.merge_sha.toLowerCase();
           existing.head_ref = input.head_ref || null;
           releaseMergedResolve(next, input.bead_id, now());
@@ -26080,7 +26087,13 @@ export function createQueueStore(options = {}) {
             continue;
           }
           const skip = next.auto_merge_skips[bead_id];
-          if (skip) {
+          if (
+            skip?.reason === SESSION_BASE_UNREADABLE ||
+            skip?.reason === ATTEMPT_BASE_MISSING
+          ) {
+            delete next.auto_merge_skips[bead_id];
+            changed += 1;
+          } else if (skip) {
             if (skip.head_sha === entry.head_sha) {
               // Same head that already failed — the exclusion still holds.
               continue;

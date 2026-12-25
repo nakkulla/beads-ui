@@ -8530,6 +8530,67 @@ describe('worker/queue-store — 외부 머지 durable 승격 (UI-exua §3.2)', 
     );
   });
 
+  test('completes the merge of a placed issue a session delivered in its lane', () => {
+    const store = createQueueStore();
+    const pr_url = 'https://github.com/o/r/pull/9';
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    store.place(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      bead_id: 'X1',
+      lane: 's1'
+    });
+    store.reconcileExternalPrWait(WS, {
+      bead_id: 'X1',
+      pr_url,
+      head_ref: 'X1'
+    });
+    store.enqueueMergeAuto(WS, {
+      entries: [
+        {
+          bead_id: 'X1',
+          external: true,
+          head_sha: 'a'.repeat(40),
+          completion: {
+            source_attempt_id: null,
+            target_base: 'main',
+            subject: {
+              role: 'root',
+              bead_id: 'X1',
+              pr_url,
+              head_sha: 'a'.repeat(40),
+              base_sha: 'b'.repeat(40),
+              merged_sha: null
+            }
+          }
+        }
+      ]
+    });
+
+    const result = store.promoteMergedExternal(WS, {
+      bead_id: 'X1',
+      merge_sha: 'c'.repeat(40),
+      head_ref: 'X1',
+      pr_url,
+      link_completion: true
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.queue.pr_wait).toEqual([
+      expect.objectContaining({
+        bead_id: 'X1',
+        external: true,
+        merge_sha: 'c'.repeat(40),
+        serial_lane_id: 's1'
+      })
+    ]);
+    expect(result.queue.completion_intents.X1.subject.merged_sha).toBe(
+      'c'.repeat(40)
+    );
+  });
+
   test('keeps external origin across normalization on cold load', () => {
     const store = createQueueStore();
     store.promoteMergedExternal(WS, {

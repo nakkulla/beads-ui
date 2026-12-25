@@ -22,14 +22,29 @@
 import { foreignHandoffCleared } from './foreign-handoff.js';
 import {
   completionIntentSeed,
+  isSessionPrWaitRow,
   mergeQueueCandidates,
   observedAtOf,
   observedBaseRef,
   observedHeadSha,
   overlaidPrWait
 } from './merge-candidates.js';
-import { REVIEW_HOLD_CANCELLED } from './queue-store.js';
+import {
+  ATTEMPT_BASE_MISSING,
+  REVIEW_HOLD_CANCELLED,
+  SESSION_BASE_UNREADABLE
+} from './queue-store.js';
 import { getWorkerRuntime } from './runtime.js';
+
+/**
+ * @param {import('./gh.js').PrDetail|null|undefined} pr
+ */
+function conflicting(pr) {
+  return (
+    pr?.state === 'OPEN' &&
+    (pr.mergeable === 'CONFLICTING' || pr.merge_state_status === 'DIRTY')
+  );
+}
 
 /**
  * Build a workspace's auto-merge enroller.
@@ -144,6 +159,59 @@ export function createAutoMerge(deps) {
   }
 
   /**
+   * Why a row that passed the merge gate has nothing to build its completion
+   * root from (UI-o4po). Null while the row is not one a merge waits on, or
+   * while the next observation may still supply the missing part.
+   *
+   * @param {ReturnType<typeof mergeQueueCandidates>[number]} candidate
+   * @param {boolean} session
+   * @param {import('./pr-observations.js').PrObservationEntry|null} observed
+   * @returns {string|null}
+   */
+  function missingGround(candidate, session, observed) {
+    if (
+      candidate.review_hold ||
+      candidate.repairable ||
+      observed?.pr?.state !== 'OPEN' ||
+      conflicting(observed.pr)
+    ) {
+      return null;
+    }
+    if (!session) {
+      return ATTEMPT_BASE_MISSING;
+    }
+    return observed.session_base_sha === null ? SESSION_BASE_UNREADABLE : null;
+  }
+
+  /**
+   * Leave the reason on the card of each row that could not be enrolled. The
+   * record ends with the head it names or with the enrollment itself, and it
+   * never touches a row somebody already queued.
+   *
+   * @param {Array<{ bead_id: string, head_sha: string, reason: string }>} rows
+   * @returns {boolean} Whether a reason was written.
+   */
+  function recordMissingGrounds(rows) {
+    let recorded = false;
+    for (const row of rows) {
+      const queue = deps.store.snapshot(workspace);
+      if (
+        queue.auto_merge !== true ||
+        queue.completion_intents[row.bead_id] ||
+        queue.auto_merge_skips[row.bead_id]?.head_sha === row.head_sha ||
+        queue.merge_queue.some((entry) => entry.bead_id === row.bead_id)
+      ) {
+        continue;
+      }
+      recorded = deps.store.recordMergeSkip(workspace, row).ok || recorded;
+    }
+    if (recorded) {
+      notify();
+    }
+    return recorded;
+  }
+
+  /**
    * Queue every eligible row that is not excluded, prune dead exclusions, fan
    * the result out, and wake the driver — the four steps a bare
    * `enqueueMerge()` does NOT do (UI-yk55 §4.2).
@@ -179,6 +247,8 @@ export function createAutoMerge(deps) {
     }
     /** @type {Parameters<typeof deps.store.enqueueMergeAuto>[1]['entries']} */
     const entries = [];
+    /** @type {Parameters<typeof recordMissingGrounds>[0]} */
+    const ungrounded = [];
     const include_review_holds =
       snapshot.auto_merge === true &&
       typeof input.expected_revision !== 'number';
@@ -196,6 +266,15 @@ export function createAutoMerge(deps) {
         continue;
       }
       if (snapshot.auto_merge === true) {
+        const observed = getWorkerRuntime().prObservations.get(
+          workspace,
+          c.bead_id
+        );
+        const session = c.external || isSessionPrWaitRow(snapshot, c.bead_id);
+        if (session && conflicting(observed?.pr)) {
+          // A session PR's conflict waits for a person, placed or not.
+          continue;
+        }
         const completion = completionSeed(
           workspace,
           snapshot,
@@ -206,7 +285,7 @@ export function createAutoMerge(deps) {
           // The origin lookup and verification can straddle a base update.
           const intent = snapshot.completion_intents[c.bead_id];
           if (
-            c.external &&
+            session &&
             intent?.session_pr &&
             intent.phase === 'holding' &&
             completion.subject.merged_sha === null &&
@@ -227,6 +306,7 @@ export function createAutoMerge(deps) {
           }
           entries.push({
             ...c,
+            external: session,
             head_sha,
             completion,
             ...(target_base === null ? {} : { target_base }),
@@ -235,11 +315,11 @@ export function createAutoMerge(deps) {
           });
           continue;
         }
-        if (
-          c.review_hold ||
-          !c.external ||
-          !getWorkerRuntime().prObservations.get(workspace, c.bead_id)?.foreign
-        ) {
+        if (c.review_hold || !session || !observed?.foreign) {
+          const reason = missingGround(c, session, observed);
+          if (reason !== null) {
+            ungrounded.push({ bead_id: c.bead_id, head_sha, reason });
+          }
           continue;
         }
       }
@@ -274,11 +354,12 @@ export function createAutoMerge(deps) {
     if (result.ok) {
       wake();
     }
+    const recorded = !result.conflict && recordMissingGrounds(ungrounded);
     return {
       applied: result.ok,
       conflict: result.conflict,
       queued: Math.max(0, after - before),
-      queue: result.queue
+      queue: recorded ? deps.store.snapshot(workspace) : result.queue
     };
   }
 

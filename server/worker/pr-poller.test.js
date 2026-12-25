@@ -1210,6 +1210,207 @@ describe('worker/pr-poller — external PR rows (UI-7agi §1)', () => {
     });
   });
 
+  test.each([
+    { name: 'no run of its own', attempts: {}, base: BASE_SHA },
+    {
+      name: 'only a review session',
+      attempts: {
+        review: { bead_id: 'UI-1', kind: 'review_session', status: 'done' }
+      },
+      base: BASE_SHA
+    },
+    {
+      name: 'only a conflict session a person started',
+      attempts: {
+        conflict: { bead_id: 'UI-1', external_conflict: true, status: 'done' }
+      },
+      base: BASE_SHA
+    },
+    {
+      name: 'a run of its own',
+      attempts: { run: { bead_id: 'UI-1', status: 'failed' } },
+      base: undefined
+    }
+  ])(
+    'looks up the session base of a placed PR wait row by whether it has $name',
+    async ({ attempts, base }) => {
+      const gitRun = vi.fn(async (/** @type {string[]} */ args) => ({
+        code: 0,
+        stdout: args[0] === 'ls-remote' ? `${BASE_SHA}\trefs/heads/main\n` : '',
+        stderr: ''
+      }));
+      const { poller, observations } = makePoller({
+        queue: {
+          ...queueOf({ pr_wait: [] }),
+          auto_merge: true,
+          pr_wait: [
+            { bead_id: 'UI-1', added_at: 1, pr_url: PR_URL, head_ref: 'UI-1' }
+          ],
+          attempts
+        },
+        external: externalOf([{ bead_id: 'UI-1' }]),
+        originSlug: 'o/r',
+        gitRun
+      });
+
+      await poller.tick();
+
+      expect(observations.get('/ws', 'UI-1')?.session_base_sha).toBe(base);
+    }
+  );
+
+  test('reads the base of a placed row again once its session pushes a commit', async () => {
+    const moved_base = 'd'.repeat(40);
+    let head_sha = SHA;
+    let base_sha = BASE_SHA;
+    const gitRun = vi.fn(async (/** @type {string[]} */ args) => ({
+      code: 0,
+      stdout: args[0] === 'ls-remote' ? `${base_sha}\trefs/heads/main\n` : '',
+      stderr: ''
+    }));
+    const { poller, observations } = makePoller({
+      queue: {
+        ...queueOf({ pr_wait: [] }),
+        auto_merge: true,
+        pr_wait: [
+          { bead_id: 'UI-1', added_at: 1, pr_url: PR_URL, head_ref: 'UI-1' }
+        ]
+      },
+      originSlug: 'o/r',
+      gitRun,
+      detail: () => ({ state: 'ok', data: detailOf({ head_sha }) })
+    });
+    await poller.tick();
+    head_sha = NEW_SHA;
+    base_sha = moved_base;
+
+    await poller.tick();
+
+    expect(observations.get('/ws', 'UI-1')).toMatchObject({
+      pr: { head_sha: NEW_SHA },
+      session_base_sha: moved_base
+    });
+  });
+
+  test('leaves the cleanup of a merged placed row to its completion root', async () => {
+    const onMerged = vi.fn(async () => ({ ok: true }));
+    const { poller } = makePoller({
+      queue: {
+        ...queueOf({ pr_wait: [] }),
+        auto_merge: true,
+        pr_wait: [
+          { bead_id: 'UI-1', added_at: 1, pr_url: PR_URL, head_ref: 'UI-1' }
+        ],
+        completion_intents: {
+          'UI-1': {
+            session_pr: true,
+            phase: 'merging',
+            subject: { pr_url: PR_URL, head_sha: SHA },
+            target_base: 'main'
+          }
+        }
+      },
+      detail: {
+        state: 'ok',
+        data: detailOf({ state: 'MERGED', merge_sha: NEW_SHA })
+      },
+      onMerged
+    });
+
+    await poller.tick();
+
+    expect(onMerged).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    { name: 'automatic merging is off', auto_merge: false, phase: 'paused' },
+    {
+      name: 'its root waits for a person',
+      auto_merge: true,
+      phase: 'needs_human'
+    }
+  ])(
+    'cleans up a placed row a person merged while $name',
+    async ({ auto_merge, phase }) => {
+      const onMerged = vi.fn(async () => ({ ok: true }));
+      const { poller } = makePoller({
+        queue: {
+          ...queueOf({ pr_wait: [] }),
+          auto_merge,
+          pr_wait: [
+            { bead_id: 'UI-1', added_at: 1, pr_url: PR_URL, head_ref: 'UI-1' }
+          ],
+          completion_intents: {
+            'UI-1': {
+              session_pr: true,
+              phase,
+              subject: { pr_url: PR_URL, head_sha: SHA },
+              target_base: 'main'
+            }
+          }
+        },
+        detail: {
+          state: 'ok',
+          data: detailOf({ state: 'MERGED', merge_sha: NEW_SHA })
+        },
+        onMerged
+      });
+
+      await poller.tick();
+
+      expect(onMerged).toHaveBeenCalledOnce();
+    }
+  );
+
+  test.each([
+    {
+      name: 'the commit it was held for was replaced',
+      head_sha: NEW_SHA,
+      intent: {
+        phase: 'holding',
+        hold: { cause: 'verify_failure', head_sha: SHA }
+      }
+    },
+    {
+      name: 'a restart lost the base of its returning root',
+      head_sha: SHA,
+      intent: { phase: 'gating' }
+    }
+  ])(
+    'reads the base of an enrolled placed row again after $name',
+    async ({ head_sha, intent }) => {
+      const gitRun = vi.fn(async (/** @type {string[]} */ args) => ({
+        code: 0,
+        stdout: args[0] === 'ls-remote' ? `${BASE_SHA}\trefs/heads/main\n` : '',
+        stderr: ''
+      }));
+      const { poller, observations } = makePoller({
+        queue: {
+          ...queueOf({ pr_wait: [] }),
+          auto_merge: true,
+          pr_wait: [
+            { bead_id: 'UI-1', added_at: 1, pr_url: PR_URL, head_ref: 'UI-1' }
+          ],
+          completion_intents: {
+            'UI-1': {
+              session_pr: true,
+              subject: { pr_url: PR_URL, head_sha: SHA },
+              target_base: 'main',
+              ...intent
+            }
+          }
+        },
+        originSlug: 'o/r',
+        gitRun,
+        detail: { state: 'ok', data: detailOf({ head_sha }) }
+      });
+
+      await poller.tick();
+
+      expect(observations.get('/ws', 'UI-1')?.session_base_sha).toBe(BASE_SHA);
+    }
+  );
+
   test('reuses the base tip after polling the same session PR head again', async () => {
     const gitRun = vi.fn(async (/** @type {string[]} */ args) => ({
       code: 0,
