@@ -138,6 +138,8 @@ function run(env, overrides = {}) {
     encoding: 'utf8',
     env: {
       ...process.env,
+      // The suite reruns a failed file alone with this set to 1.
+      VITEST_MAX_WORKERS: undefined,
       ...overrides.progress,
       PATH: `${env.bin}${path.delimiter}${process.env.PATH}`,
       HOME: env.home,
@@ -279,9 +281,11 @@ fi`
     });
     fs.writeFileSync(
       path.join(env.repo, 'a.test.js'),
+      // Vitest can drop an update whose throttle timer fires at exactly 100ms
+      // until the next event. Finish each test outside that window.
       `${WAIT_FOR_PROGRESS}
-       test('first', () => {});
-       test('second', () => waitFor(6), 10000);
+       test('first', () => delay(250));
+       test('second', async () => { await waitFor(6); await delay(250); }, 10000);
        afterAll(() => waitFor(7), 10000);`
     );
 
@@ -384,6 +388,7 @@ exec "$@"
         cwd: env.repo,
         env: {
           ...process.env,
+          VITEST_MAX_WORKERS: undefined,
           PATH: `${env.bin}:${process.env.PATH}`,
           HOME: env.home,
           CALL_LOG: env.log
