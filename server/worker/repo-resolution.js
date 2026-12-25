@@ -6,7 +6,7 @@
  * @typedef {'verify'|'deploy'} ResolutionKind
  * @typedef {'claude'|'codex'|'agy'} Provider
  * @typedef {{kind:ResolutionKind, row:string, operation_id:string|null, id:string, pin:string, beads:string[], stage:string, early:boolean, summary:Record<string,unknown>}} ResolutionItem
- * @typedef {{item:ResolutionItem, opening_id:string, provider:Provider, session_id:string|null, launched_at:number, recovered:boolean, closed:string[], reason?:string}} ResolutionOpening
+ * @typedef {{item:ResolutionItem, opening_id:string, provider:Provider, session_id:string|null, launched_at:number, automatic?:boolean, recovered:boolean, closed:string[], reason?:string}} ResolutionOpening
  * @typedef {{bead_id:string, operation_id:string, session_id:string, discord_url:string, at:number, saved?:boolean}} ThreadLink
  * @typedef {{repo:string,kind:ResolutionKind,active:ResolutionOpening|null,pending:ResolutionItem[],history:Array<ResolutionOpening & {ended_at:number,result:string|null,opening?:StoredResolveOpening}>,links:ThreadLink[],blocked?:string}} RepoResolution
  * @typedef {Partial<Record<ResolutionKind,RepoResolution>>} RepoResolutions

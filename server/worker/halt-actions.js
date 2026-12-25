@@ -43,6 +43,7 @@ import { retryTipOf } from './repo-operation-coordinator.js';
 import {
   LANDING_FAILURE_CLASS,
   STALE_RESIDUE_FAILURE_CLASS,
+  autoProceedBasis,
   failureOpening,
   failureRowIdentity,
   landingDeployFailure,
@@ -428,6 +429,43 @@ function reportedLine(code, lines) {
 }
 
 /**
+ * Read only evidence belonging to the failed run, even after a retry.
+ *
+ * @param {Queue|undefined} queue
+ * @param {{kind:string,bead_id:string|null,attempt_id:string|null,refs:{operation_id?:string}}} event
+ * @returns {string|null}
+ */
+export function historyCause(queue, event) {
+  if (!queue) {
+    return null;
+  }
+  if (event.kind === 'attempt_failed') {
+    const attempt = event.attempt_id ? queue.attempts[event.attempt_id] : null;
+    const code = attempt?.cause ?? null;
+    return (
+      reportedLine(code, [attempt?.cause_detail?.summary]) ??
+      shown(codeLine('stopped', code, false))
+    );
+  }
+  const id = event.refs.operation_id;
+  if (!id) {
+    return null;
+  }
+  const failure = queue.repo_operations[id]?.failure;
+  const stop = event.bead_id ? queue.cleanup_failed[event.bead_id] : null;
+  const hold = event.bead_id
+    ? queue.completion_intents[event.bead_id]?.hold
+    : null;
+  return reportedLine(failure?.code ?? null, [
+    failure?.summary,
+    stop?.deploy_operation_id === id || stop?.verify_operation_id === id
+      ? stop.summary
+      : null,
+    hold?.operation_id === id ? hold.summary : null
+  ]);
+}
+
+/**
  * What the code of a silent failure adds to the title, or null.
  *
  * @param {HaltKind} kind
@@ -722,6 +760,56 @@ export function haltOutcome(queue, bead_id, halt, foreign = null) {
 }
 
 /**
+ * @param {Queue} queue
+ * @param {import('./queue-store.js').InteractiveSession} record
+ * @param {Halt} halt
+ * @param {boolean} strict
+ */
+function sameFailure(queue, record, halt, strict) {
+  if (record.kind === 'inquiry') {
+    return (
+      halt.kind === 'stopped' &&
+      (!strict || !!halt.attempt_id) &&
+      record.attempt_id === halt.attempt_id
+    );
+  }
+  if (
+    record.kind !== 'resolve' ||
+    classKind(record.failure_class) !== halt.kind
+  ) {
+    return false;
+  }
+  if (!strict) {
+    return true;
+  }
+  if (halt.kind === 'verify_hold') {
+    return (
+      !!halt.head_sha &&
+      record.conversation?.verify_hold?.head_sha === halt.head_sha
+    );
+  }
+  const opened = record.conversation?.opened_failure;
+  if (opened) {
+    if (
+      halt.kind === 'cleanup' &&
+      queue.cleanup_failed[record.bead_id]?.at !== halt.at
+    ) {
+      return false;
+    }
+    const current = autoProceedBasis(queue, record.bead_id, opened.repo);
+    return (
+      current?.target.kind === opened.target.kind &&
+      current.target.identity === opened.target.identity &&
+      current.fingerprint === opened.fingerprint
+    );
+  }
+  return (
+    !!record.failure_identity &&
+    record.failure_identity === failureRowIdentity(queue, record.bead_id)
+  );
+}
+
+/**
  * The conversation opened for this very halt since a moment, or null. One about
  * another failure of the repository is none, whoever shares its window
  * (ADR UI-45ce).
@@ -730,15 +818,17 @@ export function haltOutcome(queue, bead_id, halt, foreign = null) {
  * @param {string} bead_id
  * @param {Halt} halt
  * @param {number} since
- * @param {{ open?: boolean }} [options] - `open` counts only one still going on.
- * @returns {{ opening_id: string|null, launched_at: number }|null}
+ * @param {{ open?: boolean, strict?: boolean, human?: boolean }} [options] - The
+ * watcher requires individual failure marks. Only notice closure depends on
+ * who opened the conversation.
+ * @returns {{ opening_id: string|null, launched_at: number, tmux_window?:string, automatic?:boolean }|null}
  */
 export function haltConversation(
   queue,
   bead_id,
   halt,
   since,
-  { open = false } = {}
+  { open = false, strict = false, human = false } = {}
 ) {
   const runs = [halt.operation_id, haltOperation(queue, bead_id, halt)];
   for (const group of Object.values(queue.repo_resolutions ?? {})) {
@@ -752,11 +842,17 @@ export function haltConversation(
       ...(group.active &&
       window?.opening_id === group.active.opening_id &&
       (!open || window.settled_at === null)
-        ? [group.active]
+        ? [
+            {
+              ...group.active,
+              automatic: group.active.automatic ?? window.automatic
+            }
+          ]
         : [])
     ];
     const opening = openings.find(
-      ({ item, launched_at }) =>
+      ({ item, launched_at, automatic }) =>
+        (!human || automatic !== true) &&
         launched_at >= since &&
         item.beads.includes(bead_id) &&
         (halt.operation_id === null
@@ -766,7 +862,12 @@ export function haltConversation(
           : runs.includes(item.operation_id))
     );
     if (opening) {
-      return opening;
+      return {
+        ...opening,
+        ...(window?.opening_id === opening.opening_id
+          ? { tmux_window: window.tmux_window }
+          : {})
+      };
     }
   }
   const own = Object.values(queue.interactive_sessions).find(
@@ -775,14 +876,16 @@ export function haltConversation(
       !record.shared_kind &&
       record.launched_at >= since &&
       (!open || record.settled_at === null) &&
-      (record.kind === 'resolve'
-        ? classKind(record.failure_class) === halt.kind
-        : record.kind === 'inquiry' &&
-          halt.kind === 'stopped' &&
-          record.attempt_id === halt.attempt_id)
+      (!human || record.automatic !== true) &&
+      sameFailure(queue, record, halt, strict)
   );
   return own
-    ? { opening_id: own.opening_id ?? null, launched_at: own.launched_at }
+    ? {
+        opening_id: own.opening_id ?? null,
+        launched_at: own.launched_at,
+        tmux_window: own.tmux_window,
+        automatic: own.automatic
+      }
     : null;
 }
 
@@ -808,7 +911,7 @@ export function noticeOutcome(queue, notice, { foreign, newer } = {}) {
   const outcome = haltOutcome(queue, bead_id, halt, foreign);
   if (
     outcome !== 'retried' &&
-    haltConversation(queue, bead_id, halt, first_requested_at)
+    haltConversation(queue, bead_id, halt, first_requested_at, { human: true })
   ) {
     return 'session';
   }

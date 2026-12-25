@@ -1440,6 +1440,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     ) ?? null;
   const threadQuestions = createThreadQuestions({
     root_dir: workspace_root,
+    hub: options.hub,
     windowSubject: (tmux_window) => {
       const record = openConversation(tmux_window);
       return record ? windowKey(record) : null;

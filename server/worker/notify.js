@@ -278,6 +278,7 @@ const HYGIENE_IDLE_CLOSE_PREFIX = 'no-delta: 자동 마감 — 실행 항목 없
  * What the notice owner settled before a failure push leaves (UI-r7q6).
  *
  * @typedef {Object} FailurePushOptions
+ * @property {boolean} [owns_window] - An existing window is investigating this failure.
  * @property {boolean} [mention] - False when the thread already asks.
  * @property {string|null} [attempt_id] - The issue's last attempt when the
  * failure happened. Without one the current last attempt is read.
@@ -732,9 +733,16 @@ export function headline(transition, bead_id, bead_title) {
  * the automatic conversation opened, else the click that still opens it.
  *
  * @param {NeedsHumanInput['conversation']} conversation
+ * @param {FailurePushOptions} [options]
  * @returns {string}
  */
-function failureConversationLine(conversation) {
+function failureConversationLine(conversation, options) {
+  if (
+    conversation?.session === 'already_running' &&
+    options?.owns_window === false
+  ) {
+    return '대화: Discord 스레드';
+  }
   if (
     conversation?.session === 'launched' ||
     conversation?.session === 'already_running'
@@ -1221,7 +1229,7 @@ export function createNotifier(deps) {
           kind === 'needs_human' &&
           input.conversation?.session !== 'not_due'
         ) {
-          lines.push(failureConversationLine(input.conversation));
+          lines.push(failureConversationLine(input.conversation, options));
         }
         const pr_url = publicLine(input.pr_url);
         if (pr_url) {

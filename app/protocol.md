@@ -1795,6 +1795,23 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   again and answers 404 for a receipt it never stored. An accepted answer stays
   `accepted: true` after the resume, unless the hub ended the reservation before
   it was sent.
+- `GET /api/worker/history-feed/cause?root_dir=&source_event_id=` reads the
+  failure behind an `attempt_failed` or `operation_failed` event. It returns
+  `{ version: 1, source_event_id, cause }` with the same masked first line as
+  the action notice (at most 200 characters), or `null` for a missing line. The
+  lookup changes nothing and the history carries no cause text. It takes the
+  same direct caller check as `notice-owner/actions` below. Unknown events and
+  other kinds answer 404 `unknown_event`.
+- A notice waits up to ten minutes for a question from the window investigating
+  that failure. The stopped attempt's own window counts when the caller reports
+  an open window or its active control record shows a question. While waiting
+  the notice has a durable key and no `notice_request` yet. A question gives the
+  request state `bridge`. A silent window closing or reaching the deadline gives
+  it state `pending`, as does having no such window. The latter requests carry
+  no window, session or question identifiers. The bridge owns the notice in
+  either case. A halt that ends during the wait needs no action. A later notice
+  replaces an earlier post only once its request reaches history. An unrelated
+  run leaves the earlier post open while its halt still stands.
 - `GET /api/worker/notice-owner/actions?root_dir=&key=` says what a notice
   without a window asks for and which actions its card would take right now
   (UI-n22x). `key` is the `refs.notice_key` of its `notice_request`. The query
@@ -1846,12 +1863,14 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
 - The history writes one `notice_closed` when the halt of such a notice ends,
   wherever it was handled: `state: 'resolved'`, the issue, `refs.notice_key` and
   a `reason`. `retried` is a new run of what stopped, told when it starts and
-  not when it ends. `session` is a conversation opened for this very failure,
-  not one for another failure of the repository. `replaced` is another stop of
-  the same issue, and `settled` its end or a stop that is gone. The event is
-  never written without its number, because a reader that finds none would end
-  every open notice of the issue. A notice whose window opened with the failure
-  gets no such event. An open notice is kept for as long as it is open.
+  not when it ends. `session` means a person opened a conversation for this
+  failure or its window asked a question, even after the ten-minute wait. An
+  automatic opening alone leaves the notice open. Older openings without origin
+  information still count when they open. `replaced` is another stop of the same
+  issue, and `settled` its end or a stop that is gone. The event is never
+  written without its number, because a reader that finds none would end every
+  open notice of the issue. Only notices that asked for action get this event.
+  An open notice is kept for as long as it is open.
 - `worker-attempt-pause` payload: `{ attempt_id, require_durable? }` — pauses
   (⏸) a running attempt while preserving its resumable state. On a closed wait
   whose reserved resume has not started, a plain pause ends the reservation with

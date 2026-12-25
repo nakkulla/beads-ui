@@ -349,9 +349,6 @@ export function discordDelivery(events) {
   return { state, ...(url ? { url } : {}) };
 }
 
-/** The hub's event kinds that put a question in front of a person. */
-const DIALOGS = ['question', 'permission', 'plan', 'trust'];
-
 /** @typedef {ReturnType<typeof createThreadQuestions>} ThreadQuestions */
 /** @typedef {{bead_id:string,tmux_window?:string|null,pane_id?:string|null,session_id?:string|null,attempt_id?:string|null}} ThreadWindow */
 /**
@@ -416,7 +413,9 @@ export function createThreadQuestions({
    */
   function questionsIn(listed) {
     const asked = listed.filter(
-      (event) => DIALOGS.includes(event.kind) || event.answer === 'waiting'
+      (event) =>
+        event.answer === 'waiting' ||
+        (event.discord === 'sent' && !!event.answer)
     );
     return {
       questions: asked.map((event) => event.id),
@@ -497,20 +496,50 @@ export function createThreadQuestions({
      * @param {string} bead_id
      * @param {string|null} tmux_window
      * @param {HubWindow|null} [known]
-     * @returns {Promise<(Asked & {window:HubWindow})|null>} Null while the hub
+     * @param {number} [since] - Count posts of an existing attempt after its stop.
+     * @returns {Promise<(Asked & {window:HubWindow,closed:boolean,posted:boolean})|null>} Null while the hub
      * shows no such window.
      */
-    async ofWindow(bead_id, tmux_window, known = null) {
+    async ofWindow(bead_id, tmux_window, known = null, since) {
       const subject = known?.subject ?? subjectOf(tmux_window);
-      const listed = await eventsOf(bead_id, subject);
       const record = tmux_window ? windowRecord?.(tmux_window) : null;
+      const listed = await eventsOf(bead_id, subject);
       const id = known?.id ?? (record && (await windowIdOf(record, listed)));
-      return id
-        ? {
-            window: { id, subject },
-            ...questionsIn(listed.filter((event) => event.window_id === id))
+      if (!id) {
+        return null;
+      }
+      const own = listed.filter((event) => event.window_id === id);
+      // delivery-status exposes the Discord snowflake but no event time.
+      const asked = questionsIn(own);
+      const questions = new Set(asked.questions);
+      let posted = false;
+      if (since !== undefined) {
+        for (const event of own) {
+          if (
+            !questions.has(event.id) ||
+            !/^\d{17,20}$/.test(event.discord_id)
+          ) {
+            continue;
           }
-        : null;
+          if (
+            Number(BigInt(event.discord_id) >> 22n) + 1420070400000 >=
+            since
+          ) {
+            posted = true;
+          } else {
+            questions.delete(event.id);
+          }
+        }
+      }
+      return {
+        window: { id, subject },
+        questions: [...questions],
+        waiting: asked.waiting,
+        posted,
+        closed:
+          own.some((event) => event.kind === 'closed') ||
+          (!!windowRecord && !!tmux_window && !record)
+      };
     },
     /**
      * Whether the thread is waiting for an answer to a question of this very

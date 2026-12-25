@@ -965,6 +965,7 @@ export function createDirectionInquiry(deps) {
       const launch_record = {
         bead_id,
         kind: 'inquiry',
+        automatic,
         ...(opening_id ? { opening_id } : {}),
         provider: target.runner,
         session_id: target.session_id ?? launch_session_id,

@@ -1966,6 +1966,47 @@ describe('worker/notify needs_human transition', () => {
     expect(message).not.toContain('사람 필요');
   });
 
+  test('preserves the window name on a direct push without options', async () => {
+    const spawn = makeFakeSpawn();
+    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+
+    await notifier.needsHuman({
+      bead_id: 'UI-7',
+      failure_class: '배포 실패',
+      conversation: {
+        session: 'already_running',
+        tmux_session: 'work',
+        tmux_window: 'resolve'
+      }
+    });
+
+    expect(messageOf(spawn.last()).split('\n')).toContain(
+      '대화: Discord 스레드 · work:resolve'
+    );
+  });
+
+  test('points only to the thread when the open window does not own the failure', async () => {
+    const spawn = makeFakeSpawn();
+    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+
+    await notifier.needsHuman(
+      {
+        bead_id: 'UI-7',
+        failure_class: '배포 실패',
+        conversation: { session: 'already_running', tmux_window: 'unrelated' }
+      },
+      {
+        key: 'notice:UI-7:123456789abcdef0',
+        mention: false,
+        owns_window: false
+      }
+    );
+
+    expect(messageOf(spawn.last()).split('\n')).toContain(
+      '대화: Discord 스레드'
+    );
+  });
+
   test('names the opened conversation window in the conversation line', async () => {
     const spawn = makeFakeSpawn();
     const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });

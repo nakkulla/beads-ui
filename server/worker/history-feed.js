@@ -14,6 +14,7 @@ import { latestImplementationAttempts } from '../../app/utils/active-attempts.js
 import { SEAT_WAIT_EXPIRED } from '../../app/utils/failure-sentences.js';
 import { debug } from '../logging.js';
 import { TIMELINE_KINDS, createBeadTimeline } from './bead-timeline.js';
+import { historyCause } from './halt-actions.js';
 import { normalizeRequestOrigin, pendingRequestIds } from './request-origin.js';
 import {
   beadTimelinePath,
@@ -933,6 +934,24 @@ export function createHistoryFeed(options) {
     return journal.maxSeq();
   }
 
+  /** @param {string} source_event_id */
+  function cause(source_event_id) {
+    // read() also recovers missing events and can write to the journal.
+    journal.refresh();
+    const event = journal.by_id.get(source_event_id);
+    if (
+      !event ||
+      !['operation_failed', 'attempt_failed'].includes(event.kind)
+    ) {
+      return null;
+    }
+    return {
+      version: 1,
+      source_event_id,
+      cause: historyCause(snapshot?.(), event)
+    };
+  }
+
   /**
    * Finish the first full pass in the same small parts, letting other requests
    * run between them. Every read moves the pass forward. Only a journal that
@@ -951,6 +970,7 @@ export function createHistoryFeed(options) {
     timeline,
     withNotifier,
     append: journal.append,
+    cause,
     record,
     lastSeq,
     reconcile,
