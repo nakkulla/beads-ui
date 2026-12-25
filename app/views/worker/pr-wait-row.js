@@ -211,6 +211,10 @@ export function mergeFailureText(reason) {
       return '공유 스펙 인수 기록 확인 필요';
     case 'spec_id_missing':
       return '스펙 ID 기록 없음';
+    case 'session_base_unreadable':
+      return '기준 브랜치의 최신 커밋을 읽지 못함 — 읽히면 자동으로 등록';
+    case 'attempt_base_missing':
+      return '구현 실행에 기준 커밋 기록이 없음 — [머지] 클릭으로 진행 가능';
     default:
       return mergeRefusalSentence(reason) ?? reason;
   }

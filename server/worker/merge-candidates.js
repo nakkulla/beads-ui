@@ -47,6 +47,41 @@ export function observationVerifyPolicy(record, verify_policy) {
 }
 
 /**
+ * Whether a durable PR wait row carries the PR of a session instead of a
+ * Worker run (UI-o4po). The poller moves a placed issue there with the PR it
+ * observed, so such a row has a `pr_url` and no implementation run. A conflict
+ * session or a verify repair started on that PR is recorded as a run too, but
+ * it opened nothing. Once there is a completion root, the root answers.
+ *
+ * @param {Record<string, any>} queue
+ * @param {string} bead_id
+ * @returns {boolean}
+ */
+export function isSessionPrWaitRow(queue, bead_id) {
+  const row = (Array.isArray(queue.pr_wait) ? queue.pr_wait : []).find(
+    (/** @type {any} */ entry) => entry?.bead_id === bead_id
+  );
+  if (!row) {
+    return false;
+  }
+  const intent = queue.completion_intents?.[bead_id];
+  if (row.external === true || intent) {
+    return row.external === true || intent.session_pr === true;
+  }
+  return (
+    typeof row.pr_url === 'string' &&
+    row.pr_url.length > 0 &&
+    !Object.values(queue.attempts || {}).some(
+      (attempt) =>
+        attempt?.bead_id === bead_id &&
+        isImplementationAttempt(attempt) &&
+        attempt.external_conflict !== true &&
+        attempt.verify_repair !== true
+    )
+  );
+}
+
+/**
  * Whether a bead has a conflict-resolution session of its own in flight
  * (running or paused). The lane row's [머지] is quiet in exactly that state
  * (UI-dxgz §1), so bulk queuing must not take it either — there is nothing to
@@ -322,7 +357,6 @@ export function mergeQueueCandidates(
         verify_policy.declaration_state !== 'invalid') ||
       (!!cleanup_failed[bead_id] && merged_tier) ||
       (merged_tier &&
-        external &&
         !record?.foreign &&
         typeof record?.session_base_sha === 'string' &&
         completion_intents[bead_id]?.session_pr === true) ||
@@ -343,7 +377,8 @@ export function mergeQueueCandidates(
 
 /**
  * Build the bounded initial root subject for a repairable-red intake from the
- * observation cache and the latest worker attempt. The coordinator immediately
+ * observation cache and the latest worker attempt, or from the observation
+ * alone when a session delivered the PR. The coordinator immediately
  * re-pins both SHAs before acting; this seed exists so intent creation and the
  * public root queue position can be one store mutation.
  *
@@ -382,7 +417,7 @@ export function completionIntentSeed(
   if (pr.state === 'MERGED' && merged_sha === null) {
     return null;
   }
-  if (external) {
+  if (external || isSessionPrWaitRow(queue, bead_id)) {
     return observed?.foreign
       ? null
       : sessionCompletionSeed(bead_id, pr, observed?.session_base_sha);

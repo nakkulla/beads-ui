@@ -29,6 +29,7 @@ import {
   displayRun,
   readHistorySummary,
   readVerificationRecords,
+  workspaceName,
   writePressure
 } from './verification-records.js';
 
@@ -316,8 +317,8 @@ async function ownership(sources, table, runs) {
             op.attempt_id + (op.retry?.outcome === 'consumed' ? '/retry' : '');
           const confirmed = runs.filter(
             (run) =>
-              run.workspace === path.basename(root) &&
-              run.bead_id === bead &&
+              run.workspace === workspaceName(op.repo_id ?? root) &&
+              run.bead_id === (bead === 'manual' ? null : bead) &&
               run.attempt_id === op.attempt_id &&
               run.target_sha === op.target_sha &&
               run.since_ms >= launch.started_at &&

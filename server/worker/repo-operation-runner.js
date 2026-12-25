@@ -10,10 +10,12 @@ import { fileURLToPath } from 'node:url';
 import { failedFiles } from './failure-class.js';
 import { createProcessController } from './process-controller.js';
 import {
+  queueFilePath,
   repoOperationLaunchMarkerPath,
   repoOperationLogDir,
   repoOperationMarkerPath
 } from './state-paths.js';
+import { integratedVerification } from './verification-operations.js';
 import { privateRecord } from './verification-queue.js';
 
 const CHILD_PATH = fileURLToPath(
@@ -37,7 +39,7 @@ function runFailures(value) {
 }
 
 /**
- * @param {{ fs?: typeof import('node:fs'), spawn?: typeof spawn, kill?: (pid: number, signal: NodeJS.Signals) => void, term_grace_ms?: number, processController?: ReturnType<typeof createProcessController>, logDir?: typeof repoOperationLogDir, markerPath?: typeof repoOperationMarkerPath }} [deps]
+ * @param {{ fs?: typeof import('node:fs'), spawn?: typeof spawn, kill?: (pid: number, signal: NodeJS.Signals) => void, term_grace_ms?: number, processController?: ReturnType<typeof createProcessController>, logDir?: typeof repoOperationLogDir, markerPath?: typeof repoOperationMarkerPath, integratedVerification?: typeof integratedVerification }} [deps]
  */
 export function createRepoOperationRunner(deps = {}) {
   const fs = deps.fs || nodeFs;
@@ -46,11 +48,28 @@ export function createRepoOperationRunner(deps = {}) {
   const logDir = deps.logDir || repoOperationLogDir;
   const markerPath = deps.markerPath || repoOperationMarkerPath;
   const kill = deps.kill || ((pid, signal) => process.kill(pid, signal));
+  const integrated = deps.integratedVerification || integratedVerification;
 
   /**
-   * @param {{ workspace: string, operation_id: string, attempt_id: string, deploy_request_id?:string, bead_id?:string, retry?:boolean, script_path: string, cwd: string, target_sha: string, target_base: string, timeout_ms: number, kind?: 'verify'|'deploy'|'job', timeout_mode?: 'progress'|'total', repo?: string, readback_instance?:string, verification_turn?:string }} input
+   * @param {{ workspace: string, operation_id: string, attempt_id: string, deploy_request_id?:string, bead_id?:string, retry?:boolean, script_path: string, cwd: string, target_sha: string, target_base: string, timeout_ms: number, kind?: 'verify'|'deploy'|'job', timeout_mode?: 'progress'|'total', repo?: string, readback_instance?:string, verification_turn?:string, effective_base_sha?:string }} input
    */
   async function start(input) {
+    // The common runner proves an operation from the queue of the repository it
+    // checks. Another repository's queue never holds this workspace's record.
+    const verify_repo =
+      input.kind === 'verify' &&
+      input.repo &&
+      queueFilePath(input.repo) === queueFilePath(input.workspace)
+        ? input.repo
+        : null;
+    let wrap = false;
+    if (verify_repo && !input.verification_turn) {
+      try {
+        wrap = !(await integrated(verify_repo, input.effective_base_sha ?? ''));
+      } catch {
+        return { ok: false, code: 'verification_integration_unconfirmed' };
+      }
+    }
     const log_path = path.join(
       logDir(input.workspace),
       `${input.operation_id}.log`
@@ -93,6 +112,7 @@ export function createRepoOperationRunner(deps = {}) {
     // operation's own limit measures silence.
     const deadline = reference?.deadline_ms ?? Infinity;
     const verification_env = {
+      ...(verify_repo ? { VERIFICATION_REPO_ROOT: verify_repo } : {}),
       ...(input.verification_turn
         ? {
             VERIFICATION_PR_CONTEXT: input.verification_turn,
@@ -148,6 +168,7 @@ export function createRepoOperationRunner(deps = {}) {
         CHILD_PATH,
         JSON.stringify({
           script_path: input.script_path,
+          wrap,
           cwd: input.cwd,
           env: protocol_env,
           log_path,
@@ -172,6 +193,9 @@ export function createRepoOperationRunner(deps = {}) {
         env: {
           PATH: process.env.PATH || '',
           HOME: process.env.HOME || '',
+          ...(verify_repo && process.env.XDG_STATE_HOME
+            ? { XDG_STATE_HOME: process.env.XDG_STATE_HOME }
+            : {}),
           // A launchd-started server may carry no USER, and tools the script
           // runs (the Claude CLI's keychain lookup) need the account name.
           USER: operator_name,

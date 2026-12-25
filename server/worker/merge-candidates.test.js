@@ -2,12 +2,17 @@
  * The overlay the merge lane is judged from (UI-7agi §2) — and specifically
  * what it must NOT resurrect (UI-wwby §2).
  */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   completionIntentSeed,
   mergeQueueCandidates,
   overlaidPrWait
 } from './merge-candidates.js';
+import { createQueueStore } from './queue-store.js';
 import { getWorkerRuntime } from './runtime.js';
 
 const WS = '/tmp/example-workspace/merge-candidates';
@@ -843,6 +848,139 @@ describe('worker/merge-candidates — completion repair intake', () => {
     );
 
     expect(result).toBe(null);
+  });
+});
+
+describe('worker/merge-candidates — a placed issue a session delivered (UI-o4po)', () => {
+  const BEAD = 'UI-placed';
+  const PR_URL = 'https://github.com/o/r/pull/920';
+  /** @type {string} */
+  let state_dir;
+
+  /**
+   * The queue after the poller moved a placed issue into PR wait.
+   *
+   * @param {string} lane
+   * @param {Record<string, unknown>} [attempt] - The run the issue already had.
+   */
+  function placedQueue(lane, attempt) {
+    const store = createQueueStore({
+      filePathFor: () => path.join(state_dir, 'queue.json')
+    });
+    store.place(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      bead_id: BEAD,
+      lane
+    });
+    if (attempt) {
+      store.appendAttempt(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        attempt: /** @type {any} */ ({
+          attempt_id: 'run-1',
+          bead_id: BEAD,
+          status: 'failed',
+          ...attempt
+        })
+      });
+    }
+    store.reconcileExternalPrWait(WS, {
+      bead_id: BEAD,
+      pr_url: PR_URL,
+      head_ref: BEAD
+    });
+    return store.snapshot(WS);
+  }
+
+  beforeEach(() => {
+    state_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-mc-'));
+    getWorkerRuntime().prObservations.record(WS, BEAD, {
+      pr: {
+        number: 920,
+        url: PR_URL,
+        state: 'OPEN',
+        mergeable: 'MERGEABLE',
+        merge_state_status: 'CLEAN',
+        head_ref: BEAD,
+        head_sha: 'a'.repeat(40),
+        base_ref: 'main'
+      },
+      session_base_sha: 'b'.repeat(40)
+    });
+  });
+
+  afterEach(() => {
+    removeTempDir(state_dir);
+  });
+
+  test.each(['s1', 'parallel'])(
+    'seeds a row moved from lane %s with the base the session PR was read at',
+    (lane) => {
+      const queue = placedQueue(lane);
+
+      const seed = completionIntentSeed(WS, queue, BEAD);
+
+      expect(seed).toEqual({
+        source_attempt_id: null,
+        target_base: 'main',
+        subject: {
+          role: 'root',
+          bead_id: BEAD,
+          pr_url: PR_URL,
+          head_sha: 'a'.repeat(40),
+          base_sha: 'b'.repeat(40),
+          merged_sha: null
+        }
+      });
+    }
+  );
+
+  test('takes the row again once a person merged its PR on GitHub', () => {
+    const queue = {
+      ...placedQueue('s1'),
+      completion_intents: { [BEAD]: { session_pr: true } }
+    };
+    getWorkerRuntime().prObservations.record(WS, BEAD, {
+      pr: {
+        number: 920,
+        url: PR_URL,
+        state: 'MERGED',
+        mergeable: 'UNKNOWN',
+        merge_state_status: 'UNKNOWN',
+        head_ref: BEAD,
+        head_sha: 'a'.repeat(40),
+        base_ref: 'main',
+        merged_sha: 'c'.repeat(40)
+      },
+      session_base_sha: 'b'.repeat(40)
+    });
+
+    const result = mergeQueueCandidates(WS, queue, verifyPolicy('present'));
+
+    expect(result.map((row) => row.bead_id)).toEqual([BEAD]);
+  });
+
+  test('seeds the row after a conflict session a person started on its PR', () => {
+    const queue = placedQueue('s1', {
+      conflict_resolution: true,
+      external_conflict: true,
+      target_base: 'main',
+      base_oid: null
+    });
+
+    const seed = completionIntentSeed(WS, queue, BEAD);
+
+    expect(seed).toMatchObject({
+      source_attempt_id: null,
+      subject: { base_sha: 'b'.repeat(40) }
+    });
+  });
+
+  test('leaves a row whose own run recorded no base without a seed', () => {
+    const queue = placedQueue('s1', {});
+
+    const seed = completionIntentSeed(WS, queue, BEAD);
+
+    expect(seed).toBe(null);
   });
 });
 

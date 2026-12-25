@@ -3,6 +3,7 @@
  * running each of them alone, once, inside the same execution.
  *
  * @import { ChildProcess } from 'node:child_process'
+ * @import { VerificationSeats } from './verification-seats.js'
  * @typedef {{file:string,project:string,state:string,errors?:{test:string,message:string}[]}} ModuleResult
  * @typedef {{digest:string,files:{file:string,error:string}[]}} RunFailure
  * @typedef {{version:number,failed:string[],retried:string[],final:boolean,run_failures?:{full:RunFailure,alone:RunFailure}}} RerunRecord
@@ -20,9 +21,93 @@ import {
   savePrivate
 } from './verification-queue.js';
 
+export { createSeats } from './verification-seats.js';
+
 // The common runner marks an item it saw this often in its recorded week.
 const REPEATED = 3;
 export const ADVISORY = 'warning: advisory: ';
+
+// Keep option arity aligned with priority.effective_scope in the host.
+const VALUES = new Set([
+  '--config',
+  '-c',
+  '--root',
+  '--project',
+  '--pool',
+  '--reporter',
+  '--maxWorkers',
+  '--minWorkers',
+  '--max-workers',
+  '--min-workers',
+  '--environment',
+  '--dir',
+  '--mode',
+  '--testTimeout',
+  '--outputFile',
+  '--retry',
+  '--exclude',
+  '--coverage.provider'
+]);
+
+/**
+ * Classify the original argv, before adding reporters or capping workers.
+ *
+ * @param {string} kind
+ * @param {string[]} command
+ * @param {string} [declared]
+ */
+export function effectiveScope(kind, command, declared = 'short') {
+  if (kind !== 'test') {
+    return 'short';
+  }
+  let [tool, ...args] = command;
+  tool = path.basename(tool);
+  while (args.length) {
+    if (
+      ['bash', 'sh', 'python', 'python3', 'node', 'npx'].includes(tool) &&
+      !args[0].startsWith('-')
+    ) {
+      tool = path.basename(args[0]);
+      args = args.slice(1);
+    } else if (
+      tool === 'run-verification.js' &&
+      args.length > 1 &&
+      ['leased-test', 'managed-child'].includes(args[0])
+    ) {
+      tool = path.basename(args[1]);
+      args = args.slice(2);
+    } else {
+      break;
+    }
+  }
+  if (
+    tool === 'tsc' ||
+    (tool === 'npm' && args[0] === 'run' && ['tsc', 'build'].includes(args[1]))
+  ) {
+    return 'short';
+  }
+  if (tool === 'verify' || tool === 'run-tests.sh') {
+    return (args.length === 1 && args[0] === 'bd-release-guard') ||
+      args.some((arg) => /\.(py|sh)$/.test(arg))
+      ? 'short'
+      : 'full';
+  }
+  if (tool === 'npm' && args[0] === 'test') {
+    tool = 'vitest';
+    args = args.slice(1);
+  }
+  if (tool !== 'vitest' && tool !== 'vitest.mjs') {
+    return declared;
+  }
+  for (let i = 0; i < args.length; i++) {
+    if (VALUES.has(args[i])) {
+      i++;
+    } else if (args[i] !== 'run' && !args[i].startsWith('-')) {
+      return 'short';
+    }
+  }
+  return 'full';
+}
 
 /**
  * Join an option with its separate value so one rule reads both forms.
@@ -37,6 +122,22 @@ export function joinOptions(options) {
     }
   }
   return joined;
+}
+
+/** @param {string[]} command */
+export function serialCommand(command) {
+  const serial = [...command];
+  for (let i = 2; i < serial.length && serial[i] !== '--'; i++) {
+    if (/^--(?:maxWorkers|max-workers)$/.test(serial[i])) {
+      serial[++i] = '1';
+    } else {
+      serial[i] = serial[i].replace(
+        /^(--(?:maxWorkers|max-workers))=.*/,
+        '$1=1'
+      );
+    }
+  }
+  return serial;
 }
 
 /**
@@ -63,10 +164,14 @@ export function wholeSuite(command) {
  * @param {string[]} command
  */
 export function reportModules(command) {
-  if (!command.some((arg) => /^--reporter(?:=|$)/.test(arg))) {
-    command.push('--reporter=default');
-  }
-  command.push(
+  const end = command.indexOf('--');
+  const options = command.slice(0, end === -1 ? undefined : end);
+  command.splice(
+    options.length,
+    0,
+    ...(options.some((arg) => /^--reporter(?:=|$)/.test(arg))
+      ? []
+      : ['--reporter=default']),
     '--reporter=' + path.join(import.meta.dirname, 'verification-reporter.js')
   );
 }
@@ -392,9 +497,12 @@ export function reportFinalFailure(record) {
  * caller's own host lease and deadline.
  *
  * @param {string[]} command
+ * @param {boolean} whole
+ * @param {VerificationSeats|null} seats
+ * @param {number} requested
  * @returns {Promise<{code:number|null,signal:NodeJS.Signals|null}>}
  */
-export async function runSuite(command) {
+export async function runSuite(command, whole, seats, requested) {
   const dir = path.join(os.tmpdir(), 'verification-' + randomUUID());
   const output = path.join(dir, 'run');
   // Only this run may name warning items or a final failure. A test that
@@ -402,6 +510,8 @@ export async function runSuite(command) {
   const env = { ...process.env };
   delete env.VERIFICATION_WARNING_FILE;
   delete env.VERIFICATION_VERDICT_FILE;
+  delete env.VERIFICATION_MODULES_FILE;
+  delete env.VERIFICATION_SEATS;
   try {
     privateDirectory(dir);
   } catch {
@@ -414,39 +524,74 @@ export async function runSuite(command) {
   for (const signal of /** @type {const} */ (['SIGINT', 'SIGTERM', 'SIGHUP'])) {
     process.once(signal, () => {
       stopped = true;
+      seats?.stop();
       child?.kill(signal);
     });
   }
   /**
    * @param {string[]} argv
    * @param {string} modules_file
+   * @param {boolean} [first]
    * @returns {Promise<{code:number|null,signal:NodeJS.Signals|null}>}
    */
-  function phase(argv, modules_file) {
+  function phase(argv, modules_file, first = false) {
     return new Promise((resolve) => {
+      const pool = first ? seats : null;
       child = spawn(argv[0], argv.slice(1), {
-        env: { ...env, VERIFICATION_MODULES_FILE: modules_file },
-        stdio: ['inherit', 'inherit', 'inherit', progress]
+        env: {
+          ...env,
+          ...(whole ? { VERIFICATION_MODULES_FILE: modules_file } : {}),
+          ...(pool ? { VERIFICATION_SEATS: String(requested) } : {}),
+          ...(!first && seats?.active ? { VITEST_MAX_WORKERS: '1' } : {})
+        },
+        stdio: [
+          'inherit',
+          'inherit',
+          'inherit',
+          progress,
+          pool ? 'pipe' : 'ignore'
+        ]
       });
+      pool?.attach(child, whole, false);
       child.once('error', (error) => {
         console.error(error.message);
         resolve({ code: 127, signal: null });
       });
-      child.once('exit', (code, signal) => resolve({ code, signal }));
+      child.once('close', (code, signal) => resolve({ code, signal }));
     });
   }
   try {
     const argv = [...command];
     reportModules(argv);
-    const end = await phase(argv, output + '.modules');
+    const end = await phase(argv, output + '.modules', true);
+    await seats?.finishFiles();
+    if (seats?.lost) {
+      return { code: 125, signal: null };
+    }
+    if (!whole) {
+      return end;
+    }
     const judged = await judgeSuite(
       argv,
       output,
       end.code,
-      async (alone, modules_file) =>
-        stopped ? null : (await phase(alone, modules_file)).code,
+      async (alone, modules_file) => {
+        if (stopped || (seats && !(await seats.begin('alone')))) {
+          return null;
+        }
+        return (
+          await phase(
+            seats?.active ? serialCommand(alone) : alone,
+            modules_file
+          )
+        ).code;
+      },
       (line) => process.stdout.write(line + '\n')
     ).catch(() => null);
+    await seats?.finish('alone');
+    if (seats?.lost) {
+      return { code: 125, signal: null };
+    }
     reportFinalFailure(judged?.record);
     return judged?.passed ? { code: 0, signal: null } : end;
   } finally {

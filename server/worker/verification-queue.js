@@ -44,7 +44,8 @@ const FEATURES = {
   turn: TURN_FEATURES,
   void: ['void', 'attempt-refund-v1', 'resume'],
   adopt: ['adopt-result', 'turn-result-v1', ...TURN_FEATURES],
-  seat_wait: ['seat-wait-v1']
+  seat_wait: ['seat-wait-v1'],
+  seats: ['issue-seats-v1']
 };
 
 /** The host refuses a direct session's check with this error. */
@@ -188,16 +189,35 @@ export function createVerificationQueue(home = os.homedir()) {
    * @param {string[]} args
    * @param {unknown} [data]
    * @param {number} [maxBuffer]
+   * @param {number} [timeout]
    * @returns {Promise<any>}
    */
-  function exchange(args, data, maxBuffer = 65536) {
+  function exchange(args, data, maxBuffer = 65536, timeout = 7000) {
+    const allocation = args[0] === 'allocation';
+    const options = allocation
+      ? {
+          ...env,
+          VERIFICATION_PARENT: process.env.VERIFICATION_PARENT,
+          VERIFICATION_GENERATION: process.env.VERIFICATION_GENERATION
+        }
+      : env;
     return new Promise((resolve, reject) => {
       const child = execFile(
         program,
         [...args, '--json'],
-        { env, timeout: 7000, maxBuffer, killSignal: 'SIGKILL' },
+        { env: options, timeout, maxBuffer, killSignal: 'SIGKILL' },
         (error, stdout, stderr) => {
           if (error) {
+            if (
+              allocation &&
+              error.code === 125 &&
+              /^verification-resources: (wrong allocation owner|allocation reporter changed|allocation adjustment requires automatic admission)$/.test(
+                stderr.trim()
+              )
+            ) {
+              resolve(null);
+              return;
+            }
             if (
               !data &&
               ((error.code === 'ENOENT' && !fs.existsSync(program)) ||
@@ -229,8 +249,18 @@ export function createVerificationQueue(home = os.homedir()) {
         }
       );
       child.stdin?.on('error', () => {});
-      child.stdin?.end(data ? JSON.stringify(data) : '');
+      child.stdin?.end(allocation ? data : data ? JSON.stringify(data) : '');
     });
+  }
+  /**
+   * Only the leased supervisor may send an allocation. Keep the original
+   * bytes for a retry even when the next file has already finished.
+   *
+   * @param {string} body
+   * @param {number} timeout
+   */
+  function allocation(body, timeout) {
+    return exchange(['allocation'], body, 65536, Math.min(7000, timeout));
   }
   /** Read the runner's recorded week, which is never a queue receipt. */
   function history() {
@@ -250,9 +280,10 @@ export function createVerificationQueue(home = os.homedir()) {
     }
     return (
       reply.queue_version === 1 &&
-      [...ACTIONS, ...FEATURES[feature]].every((name) =>
-        reply.features.includes(name)
-      )
+      (feature === 'seats'
+        ? FEATURES.seats
+        : [...ACTIONS, ...FEATURES[feature]]
+      ).every((name) => reply.features.includes(name))
     );
   }
   /**
@@ -301,5 +332,13 @@ export function createVerificationQueue(home = os.homedir()) {
     }
     return result;
   }
-  return { path: program, home, directory, call, history, supports };
+  return {
+    path: program,
+    home,
+    directory,
+    call,
+    history,
+    supports,
+    allocation
+  };
 }

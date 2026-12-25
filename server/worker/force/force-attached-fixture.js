@@ -367,7 +367,11 @@ export function createAttachedForceFixture(input = {}) {
       }),
       // A seeded pid is one of this table, never one of the machine's.
       repoOperationDeps: {
-        runner: createRepoOperationRunner({ processController })
+        runner: createRepoOperationRunner({
+          processController,
+          // The workspace of this fixture is no repository with commits.
+          integratedVerification: async () => true
+        })
       },
       ...input.options?.(workspace, { processes, processController })
     });

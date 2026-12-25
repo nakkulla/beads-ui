@@ -15,6 +15,7 @@ import {
 } from 'vitest';
 import { hubAttemptDirectory } from '../server/worker/hub-attempt.js';
 import { createLockManager } from '../server/worker/locks.js';
+import { effectiveScope } from '../server/worker/verification-rerun.js';
 import { createWorktreeManager } from '../server/worker/worktree.js';
 import { removeTempDir } from '../test/remove-temp-dir.js';
 
@@ -124,6 +125,39 @@ function runTest(args) {
     args: read('command')
   };
 }
+
+test.each([
+  ['full', ['run', '--max-workers', '2', '--reporter', 'dot']],
+  ['short', ['run', '--project', 'node', 'one.test.js', '--reporter=dot']]
+])(
+  'submits the %s Vitest scope without changing the options',
+  (scope, args) => {
+    const result = runTest(args);
+    const lease = read('lease');
+
+    expect(
+      lease.slice(lease.indexOf('--scope'), lease.indexOf('--scope') + 2)
+    ).toEqual(['--scope', scope]);
+    expect(result.args.slice(0, args.length)).toEqual(args);
+  }
+);
+
+test.each([
+  ['full', ['run', '--config', 'candidate.mjs', '--reporter', 'dot']],
+  ['short', ['run', '--maxWorkers', '2', 'one.test.js']]
+])('classifies the pinned PR adapter argv as %s', (scope, args) => {
+  const command = [
+    process.execPath,
+    RUNNER,
+    'managed-child',
+    'vitest',
+    ...args
+  ];
+
+  const actual = effectiveScope('test', command, 'full');
+
+  expect(actual).toBe(scope);
+});
 
 test('preserves explicit concurrency above the default in observe', () => {
   const args = ['run', '--maxWorkers=' + String(CORES + 2), 'one.test.js'];
@@ -404,7 +438,7 @@ if (argv[0] === 'capabilities') {
   const request = JSON.parse(fs.readFileSync(0, 'utf8'));
   const file = home+'/'+request.request_id+'.json.status';
   if (!fs.existsSync(file) && argv[1] === 'submit') {
-    fs.writeFileSync(file,JSON.stringify({version:1,state:'waiting',ticket:1,attempt_limit:1,attempts:0,generation:1,kind:'test',scope:'full',candidate:request.candidate,base_sha:request.base_sha,accepted_ms:Date.now()-301000,child_live:false}));
+    fs.writeFileSync(file,JSON.stringify({version:1,state:'waiting',ticket:1,attempt_limit:1,attempts:0,generation:1,kind:'test',scope:request.scope,candidate:request.candidate,base_sha:request.base_sha,accepted_ms:Date.now()-301000,child_live:false}));
   }
   const status = JSON.parse(fs.readFileSync(file));
   if (status.state==='unknown' && argv[1]==='status') {
@@ -789,6 +823,19 @@ function exitRecord() {
 }
 
 const PARTIAL = { 'a.test.js': 'passed', 'b.test.js': 'failed' };
+
+test('judges an unfiltered managed run even when submitted as short', () => {
+  managed({ stage: 'related', scope: 'short' });
+  planVitest([
+    { exit: 1, record: modules(PARTIAL) },
+    { exit: 0, record: modules({ 'b.test.js': 'passed' }) }
+  ]);
+
+  const result = finalTest(['--reporter=dot']);
+
+  expect(result.status, result.stderr).toBe(0);
+  expect(vitestRuns()).toHaveLength(2);
+});
 
 test('passes the same request when its only failed file passes alone', () => {
   managed();
@@ -1938,6 +1985,31 @@ describe.each([
   });
 });
 
+test.each([
+  ['full', ['run'], ''],
+  ['short', ['run', 'one.test.js'], '/test']
+])('binds the original operation only to a %s test', (scope, args, suffix) => {
+  const repo = path.join(home, 'beads-ui');
+  vi.stubEnv('VERIFICATION_REPO_ROOT', repo);
+  vi.stubEnv('REPO_OPS_TARGET_BASE', 'main');
+  vi.stubEnv('REPO_OPS_TARGET_SHA', 'a'.repeat(40));
+  vi.stubEnv('VERIFICATION_RUN_ID', 'attempt');
+  vi.stubEnv('VERIFICATION_REQUEST_ID', 'request');
+  vi.stubEnv('VERIFICATION_ATTEMPT_ID', 'attempt');
+
+  runTest(args);
+  const lease = read('lease');
+
+  expect(lease[lease.indexOf('--scope') + 1]).toBe(scope);
+  expect(lease[lease.indexOf('--request-id') + 1]).toBe('request' + suffix);
+  expect(lease[lease.indexOf('--run-id') + 1]).toBe('attempt' + suffix);
+  expect(lease.includes('--repo-root')).toBe(!suffix);
+  if (!suffix) {
+    expect(lease[lease.indexOf('--repo-root') + 1]).toBe(repo);
+    expect(lease[lease.indexOf('--attempt-id') + 1]).toBe('attempt');
+  }
+});
+
 test('advertises only the protocols this entry point implements', () => {
   const probe = spawnSync(process.execPath, [RUNNER, 'capabilities', '--json']);
 
@@ -1953,7 +2025,9 @@ test('advertises only the protocols this entry point implements', () => {
       'session-progress-v1',
       'warning-items-v1',
       'attempt-refund-v1',
-      'turn-result-v1'
+      'turn-result-v1',
+      'issue-seats-v1',
+      'repo-operation-v1'
     ]
   });
 });

@@ -1362,6 +1362,26 @@ describe('shared PR 대기 projection — 머지 재료 (UI-f2sy §4)', () => {
     expect(row.reason).toContain('머지 오류');
   });
 
+  test.each(['session_base_unreadable', 'attempt_base_missing'])(
+    'explains in words, not by its code, why %s keeps a PR out',
+    (reason) => {
+      const [row] = rowsOf(
+        workspace({
+          auto_merge: true,
+          pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+          pr_observations: {
+            'A-1': { ...GREEN_GATE, pr: { ...GREEN_GATE.pr, head_sha: 'h1' } }
+          },
+          auto_merge_skips: { 'A-1': { head_sha: 'h1', reason } }
+        })
+      );
+
+      const [words] = (row.reason ?? reason).split('\n');
+      expect(row.badges).toEqual(['자동 머지 제외']);
+      expect(words).not.toBe(reason);
+    }
+  );
+
   test('draws the 머지 대기열 등록 중 window of a pending merge click', () => {
     const [row] = rowsOf(
       workspace({

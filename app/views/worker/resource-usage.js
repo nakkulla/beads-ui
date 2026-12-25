@@ -13,6 +13,7 @@ import { representativeWaitReason, waitKindRow } from './wait-vocabulary.js';
 const GB = 2 ** 30;
 const REASONS = new Map([
   ['capacity', '기기 검증 자리 부족'],
+  ['repo_operation', '저장소 작업 순번 대기'],
   ['repo_limit', '저장소 검증 한도에 도달'],
   ['reserved', 'Worker 전용 자리만 남음'],
   ['cpu_delay', 'CPU 여유 부족 · 서버 응답 지연'],
@@ -641,23 +642,43 @@ function verificationProgress(run, check, at) {
     return '';
   }
   const waiting = phase === 'waiting';
-  const granted = run ? run.granted : check?.granted;
+  const granted = run ? (run.current_granted ?? run.granted) : check?.granted;
   const pressure = run?.wait_kind === 'resource_wait';
   const reason = pressure ? run.wait_reason : run?.reason;
-  return html`${KINDS[kind]} ·
-  ${waiting && run
+  const origin =
+    run?.origin &&
+    { 'repo-ops': '저장소 작업', issue: '이슈', direct: '직접' }[run.origin];
+  const scope =
+    run?.effective_scope &&
+    (run.effective_scope === 'full'
+      ? '전체'
+      : kind === 'test'
+        ? '지정'
+        : '짧은 검사');
+  const details = [
+    ['최초', run?.initial_granted],
+    ['현재', run?.current_granted],
+    ['최대', run?.peak_granted],
+    ['이슈 합계', run?.issue_granted],
+    ['진행', run?.running],
+    ['남은 작업', run?.pending]
+  ];
+  return html`${[KINDS[kind], scope, origin].filter(Boolean).join(' · ')} ·
+  ${waiting && run && reason !== 'repo_operation'
     ? html`<span
         data-resource-since=${run.wait_started_ms ?? run.since_ms}
         data-pressure-reason=${ifDefined(run.wait_reason)}
         data-resource-next=${run.next_check_ms ?? 0}
         data-sample-at=${at}
       ></span>`
-    : html`${CHECK_PHASES[phase]}
+    : html`${waiting && reason === 'repo_operation'
+          ? REASONS.get(reason)
+          : CHECK_PHASES[phase]}
         <span
           data-check-since=${run?.since_ms ?? check?.since_ms}
           data-sample-at=${at}
         ></span>`}
-  ${waiting && !pressure
+  ${waiting && !pressure && reason !== 'repo_operation'
     ? ' · ' + (REASONS.get(reason || '') || '사유 미확인')
     : ''}
   ${waiting && run ? seatWaitText(run) : ''}
@@ -669,6 +690,11 @@ function verificationProgress(run, check, at) {
         ? ' · 부분 배정'
         : ''}`
     : ''}
+  ${details
+    .filter(([, n]) => n != null)
+    .map(([label, n]) => ' · ' + label + ' ' + n + '개')}
+  ${run?.parallelism_known === false ? ' · 내부 병렬 수 미확인' : ''}
+  ${run?.diagnostic_gap ? ' · 관측 누락' : ''}
   ${check?.handed_off ? ' · 구현 자리 반환' : ''}
   ${check?.reused ? ' · 동일 입력 결과 재사용' : ''}`;
 }

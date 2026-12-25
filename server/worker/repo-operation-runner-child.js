@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readFileSync,
   readSync,
   renameSync,
   rmSync,
@@ -16,6 +17,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   createProcessController,
   processGroupAlive
@@ -30,8 +32,14 @@ import {
   TERM_GRACE_MS,
   watchProgress
 } from './repo-operation-runner-watchdog.js';
+import { queueFilePath } from './state-paths.js';
+import { wrappedVerification } from './verification-operations.js';
 import { privateRecord } from './verification-queue.js';
-import { sinceSeatWait } from './verification-records.js';
+import {
+  sinceSeatWait,
+  verificationGroup,
+  workspaceName
+} from './verification-records.js';
 
 /** @import { LiveLogTimes } from './repo-operation-log.js' */
 
@@ -244,7 +252,7 @@ const encoded = process.argv[2];
 if (typeof encoded !== 'string') {
   process.exitCode = 64;
 } else {
-  /** @type {{ script_path: string, cwd: string, env: Record<string, string>, log_path: string, marker_path: string, launch_marker_path?: string, timeout_ms: number, attempt_id?: string, progress_kind?: 'verify'|'deploy'|null, output_is_progress?: boolean, confirm_group_exit?: boolean, verdict_path?: string, repo?: string, term_grace_ms?: number }} */
+  /** @type {{ script_path: string, cwd: string, env: Record<string, string>, log_path: string, marker_path: string, launch_marker_path?: string, timeout_ms: number, attempt_id?: string, progress_kind?: 'verify'|'deploy'|null, output_is_progress?: boolean, confirm_group_exit?: boolean, verdict_path?: string, repo?: string, term_grace_ms?: number, wrap?:boolean }} */
   const input = JSON.parse(encoded);
   const attempt_id =
     typeof input.attempt_id === 'string' ? input.attempt_id : null;
@@ -264,7 +272,7 @@ if (typeof encoded !== 'string') {
   // supervisor without a marker.
   let cancelled = false;
   /** @type {() => boolean} */
-  let requestCancel = () => false;
+  let requestCancel = () => true;
   process.on('SIGUSR2', () => {
     if (!cancelled && requestCancel()) {
       cancelled = true;
@@ -294,14 +302,73 @@ if (typeof encoded !== 'string') {
   const start_offset = fstatSync(fd).size;
   writeBoundary(fd, { event: 'start', attempt_id, at: started_at, ...budget });
   const body_offset = fstatSync(fd).size;
+  let command = [input.script_path];
+  const repo_root = input.env.VERIFICATION_REPO_ROOT;
+  if (repo_root && !input.env.VERIFICATION_PR_CONTEXT) {
+    try {
+      // startRepoOperation writes the running identity after this handshake.
+      const queue = queueFilePath(repo_root);
+      const id = input.env.VERIFICATION_REQUEST_ID.replace(/\/retry$/, '');
+      for (;;) {
+        const op = JSON.parse(readFileSync(queue, 'utf8')).repo_operations[id];
+        if (cancelled || op.attempt_id !== attempt_id || op.cancel_request) {
+          throw new Error('verification no longer authorized');
+        }
+        if (op.state === 'running') {
+          break;
+        }
+        if (op.state !== 'queued' || Date.now() - started_at > 30000) {
+          throw new Error('verification launch unconfirmed');
+        }
+        await delay(200);
+      }
+      if (input.wrap) {
+        command = wrappedVerification(input.env, input.script_path);
+      }
+    } catch {
+      appendFileSync(
+        input.log_path,
+        'verification-resources: operation launch unconfirmed\n'
+      );
+      const result = {
+        exit_code: 125,
+        raw_exit_code: 125,
+        signal: null,
+        timed_out: false,
+        cleanup_unconfirmed: false,
+        cancelled,
+        ...budget
+      };
+      const finished_at = Date.now();
+      writeBoundary(fd, {
+        event: 'end',
+        attempt_id,
+        at: finished_at,
+        ...result
+      });
+      writeMarker(input.marker_path, {
+        ...result,
+        final_failure: false,
+        target_sha: launch.target_sha,
+        started_at,
+        finished_at
+      });
+      closeSync(fd);
+      process.exit(125);
+    }
+  }
   const pipe = openOutputPipe();
   const out = pipe ? pipe.writer : fd;
   const script_start = performance.now();
-  const child = spawn(input.script_path, [], {
+  const wrapped = command.length > 1;
+  const child = spawn(command[0], command.slice(1), {
     cwd: input.cwd,
     env: {
       PATH: process.env.PATH || '',
       HOME: process.env.HOME || '',
+      ...(repo_root && process.env.XDG_STATE_HOME
+        ? { XDG_STATE_HOME: process.env.XDG_STATE_HOME }
+        : {}),
       ...(process.env.USER ? { USER: process.env.USER } : {}),
       ...(process.env.LOGNAME ? { LOGNAME: process.env.LOGNAME } : {}),
       ...input.env,
@@ -428,15 +495,26 @@ if (typeof encoded !== 'string') {
   }
   const seatWait = () =>
     sinceSeatWait({
-      workspace: path.basename(input.repo ?? input.cwd),
+      workspace: workspaceName(input.repo ?? input.cwd),
       run_id: input.env.VERIFICATION_RUN_ID,
       target_sha: launch.target_sha
     });
   let exited = settle;
-  if (kind) {
+  if (kind || wrapped) {
     const watchdog = watchProgress({
       child,
-      kind,
+      kind: kind || 'verify',
+      ...(wrapped
+        ? {
+            verificationGroup: () => verificationGroup(input.env, started_at),
+            ...(!kind
+              ? {
+                  outputBytes:
+                    output?.receivedBytes ?? (() => fstatSync(fd).size)
+                }
+              : {})
+          }
+        : {}),
       script_start,
       timeout_ms: input.timeout_ms,
       term_grace_ms: input.term_grace_ms,
