@@ -850,6 +850,75 @@ test('uses the last completed manual request alongside a deployment hold in the 
   expect(summary).toMatchObject([{ held: 1, running: 0, latest: 'cancelled' }]);
 });
 
+describe('자리를 받지 못한 검증의 보류 (UI-eliy)', () => {
+  /**
+   * @param {Record<string, any>} over
+   * @param {Record<string, any>[]} [others]
+   */
+  function mountHeld(over, others = []) {
+    const { mount } = mountWorker({
+      workspace_info: {
+        repo_ops: repoOps({ verify: { script: 'verify', timeout_ms: 8000 } })
+      },
+      repo_operations: [
+        operationCard({
+          kind: 'verify',
+          state: 'cancelled',
+          cancellation_reason: 'seat_wait_expired',
+          failure: null,
+          failure_kind: null,
+          ...over
+        }),
+        ...others
+      ]
+    });
+    return /** @type {HTMLElement} */ (
+      openSettings(mount).querySelector('[data-verify-status]')
+    );
+  }
+
+  test('shows a manual verify that never got a seat as held', () => {
+    const lane = mountHeld({ source: 'manual' });
+
+    const row = lane.querySelector('[data-operation-id="op-1"]');
+    expect(lane.textContent).toMatch(/보류 1건/);
+    // The lane itself sits inside a fold, so only its own history counts.
+    expect(lane.querySelector(':scope details [data-operation-id]')).toBeNull();
+    expect(row?.querySelector('strong')?.textContent).toBe(
+      '보류 · 자원 대기 만료 · 실행 안 됨'
+    );
+    expect(row?.querySelector('[data-seam="repo-ops-remove"]')).toBeNull();
+  });
+
+  test('moves a held manual verify to the history once a later one was asked for', () => {
+    const lane = mountHeld({ source: 'manual' }, [
+      operationCard({
+        operation_id: 'op-2',
+        kind: 'verify',
+        source: 'manual',
+        state: 'succeeded',
+        requested_at: 2000,
+        failure: null
+      })
+    ]);
+
+    const row = lane.querySelector(':scope details [data-operation-id="op-1"]');
+    expect(lane.textContent).toMatch(/보류 0건/);
+    expect(row?.querySelector('strong')?.textContent).toBe(
+      '자원 대기 만료 · 실행 안 됨'
+    );
+  });
+
+  test('leaves the hold of a PR verify to the row of its PR', () => {
+    const lane = mountHeld({ source: 'automatic' });
+
+    expect(lane.textContent).toMatch(/보류 0건/);
+    expect(
+      lane.querySelector('[data-operation-id="op-1"]')?.textContent
+    ).toContain('자원 대기 만료 · 실행 안 됨');
+  });
+});
+
 describe('저장소 검증·배포 대기 제거', () => {
   /** @param {Record<string, any>} [over] */
   function waiting(over = {}) {

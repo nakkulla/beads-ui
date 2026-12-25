@@ -1875,6 +1875,23 @@ describe('worker/notify needs_human transition', () => {
     );
   });
 
+  test('says nothing about a conversation for a hold that opens none', async () => {
+    const spawn = makeFakeSpawn();
+    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+
+    await notifier.needsHuman({
+      bead_id: 'UI-2',
+      failure_class: '검증 보류',
+      reason: 'seat_wait_expired:verify-1',
+      next_action: '[머지] 재클릭',
+      conversation: { session: 'not_due' }
+    });
+
+    expect(messageOf(spawn.last())).toBe(
+      '🤖 🙋 확인 필요 · 검증 보류 — UI-2\n클래스: 검증 보류\n사유: 자원 대기 만료 · 실행 안 됨 (seat_wait_expired:verify-1)\n다음: [머지] 재클릭'
+    );
+  });
+
   test('titles a terminal failure with the confirm transition and its class', async () => {
     const spawn = makeFakeSpawn();
     const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });

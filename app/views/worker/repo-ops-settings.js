@@ -12,6 +12,10 @@
 import { html } from 'lit-html';
 import { ifDefined } from 'lit-html/directives/if-defined.js';
 import { live } from 'lit-html/directives/live.js';
+import {
+  FAILURE_SENTENCES,
+  SEAT_WAIT_EXPIRED
+} from '../../utils/failure-sentences.js';
 import { deployHoldLabel } from '../../utils/quickfix-resume-kind.js';
 import { formatTimestampLocal } from '../../utils/relative-time.js';
 import { showToast } from '../../utils/toast.js';
@@ -125,6 +129,22 @@ const RUN_STATES = {
   retry_pending: '재시도 대기',
   cancelled: '취소'
 };
+
+/** @param {any} op */
+function heldForSeat(op) {
+  return op?.cancellation_reason === SEAT_WAIT_EXPIRED;
+}
+
+/**
+ * The word for how one operation or request ended.
+ *
+ * @param {{op?:any,state:string}} row
+ */
+function endWord({ op, state }) {
+  return heldForSeat(op)
+    ? FAILURE_SENTENCES[SEAT_WAIT_EXPIRED]
+    : RUN_STATES[state];
+}
 
 /**
  * @param {{transport?: (type:any,payload:any)=>Promise<any>, adopt:(root:string,queue:any)=>void, render:()=>void, pending?:Set<string>, canEdit?:(root:string)=>boolean}} options
@@ -783,6 +803,15 @@ export function createRepoOpsSettings(options) {
         const reason = wait?.reason || op?.hold_reason || request?.reason;
         const terminal = ['failed', 'succeeded', 'cancelled'].includes(state);
         const running = state === 'running';
+        // The row of its PR shows any other verify that never got a seat. Only
+        // this list can show one a person asked for, until they ask again.
+        const no_seat =
+          heldForSeat(op) &&
+          op.source === 'manual' &&
+          !operations.some(
+            (other) =>
+              other.source === 'manual' && other.requested_at > op.requested_at
+          );
         const cancel_ids = op ? op.cancel_bead_ids : request?.cancel_bead_ids;
         return {
           kind,
@@ -793,7 +822,7 @@ export function createRepoOpsSettings(options) {
           reason,
           terminal,
           running,
-          held: !terminal && !running && position === null,
+          held: no_seat || (!terminal && !running && position === null),
           removable:
             ['queued', 'retry_pending'].includes(state) &&
             Array.isArray(cancel_ids),
@@ -1410,7 +1439,7 @@ export function createRepoOpsSettings(options) {
     const status =
       state === 'condition_wait'
         ? '조건 대기 ' + providerClock(op.next_retry_at)
-        : RUN_STATES[state] || '결과 미확인';
+        : endWord(row) || '결과 미확인';
     const detail =
       op?.execution_hold === 'deployment_unconfirmed'
         ? op.hold_reason?.startsWith('cancelled:')
@@ -1430,7 +1459,9 @@ export function createRepoOpsSettings(options) {
       <div class="worker-repo-ops__vd-line">
         <strong
           >${held
-            ? '보류 · 순번 미정 · '
+            ? heldForSeat(op)
+              ? '보류 · '
+              : '보류 · 순번 미정 · '
             : position
               ? position + '번 · '
               : ''}${status}</strong
@@ -1488,7 +1519,7 @@ export function createRepoOpsSettings(options) {
       (monitor ? row.request?.finished_at : null) ??
       row.requested_at;
     const history = rows
-      .filter((row) => row.terminal)
+      .filter((row) => row.terminal && !row.held)
       .sort((a, b) => endTime(b) - endTime(a));
     const label = kind === 'verify' ? '검증' : '배포';
     return { rows, running, waiting, held, history, label };
@@ -1510,6 +1541,7 @@ export function createRepoOpsSettings(options) {
         return [];
       }
       const latest = history[0]?.state;
+      const result = history.length ? endWord(history[0]) : '';
       return [
         {
           label,
@@ -1517,7 +1549,7 @@ export function createRepoOpsSettings(options) {
           running: running.length,
           waiting: waiting.length,
           latest,
-          result: latest ? RUN_STATES[latest] : ''
+          result
         }
       ];
     });
@@ -1560,8 +1592,7 @@ export function createRepoOpsSettings(options) {
                 ? verifyRunButton(workspace)
                 : deployRunButton(workspace)}
         <span
-          >최근 ${last ? RUN_STATES[last.state] : '기록 없음'}
-          ${target?.slice(0, 8)}
+          >최근 ${last ? endWord(last) : '기록 없음'} ${target?.slice(0, 8)}
           ${Number.isFinite(end)
             ? new Date(end).toLocaleString('ko-KR')
             : ''}</span

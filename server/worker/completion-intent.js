@@ -14,7 +14,8 @@ import { isDeepStrictEqual } from 'node:util';
 // sentences. `attach.js` already imports `app/utils` the same way.
 import {
   FAILURE_SENTENCES,
-  RECOVERY_WAIT_SENTENCES
+  RECOVERY_WAIT_SENTENCES,
+  SEAT_WAIT_EXPIRED
 } from '../../app/utils/failure-sentences.js';
 import {
   GITHUB_HEAD_UNREADABLE,
@@ -76,6 +77,7 @@ import {
   conflictRetryValid,
   exhaustedMergeRetry,
   followupRecheckPassed,
+  heldForSeat,
   mergeOutcomeOpen,
   mergeTurnDeferred,
   reverifyAuthority,
@@ -1661,7 +1663,8 @@ function cleanupStopAlreadyAnnounced(queue, bead_id, evidence) {
  * restart sends nothing.
  *
  * A record of the external-PR handoff class is left to its own announcer
- * (`announceHandoff`), which already pushes and opens it once.
+ * (`announceHandoff`), which already pushes and opens it once, and a verify
+ * held for a seat to the one notice of its operation.
  *
  * @param {{
  *   workspace: string,
@@ -1697,6 +1700,7 @@ export function createCleanupInterruptionAnnouncer(deps) {
         !record ||
         typeof record.interruption_notified_at === 'number' ||
         foreignHandoffCauseOf(record.reason) !== null ||
+        record.reason === SEAT_WAIT_EXPIRED ||
         completionDrivesCleanup(queue, bead_id)
       ) {
         return false;
@@ -2905,7 +2909,12 @@ export function createCompletionActionDriver(deps) {
       `확인 필요 — ${folded}`
     );
     notify();
-    if (written.ok && commented_at === null) {
+    if (
+      written.ok &&
+      commented_at === null &&
+      // The held operation sent the one notice of its hold, and nothing failed.
+      failure_key?.reason !== SEAT_WAIT_EXPIRED
+    ) {
       const summary = completionFailureSummary(evidence);
       // Extracted from the evidence this terminal was settled on, not
       // re-derived inside the comment builder (spec §6: one extraction, one
@@ -3798,7 +3807,13 @@ export function createCompletionActionDriver(deps) {
       return;
     }
     const head_sha = input.head_sha;
-    const first_hold = !current.hold || current.hold.head_sha !== head_sha;
+    const no_seat = input.reason === SEAT_WAIT_EXPIRED;
+    // A hold without a seat announced no failure, so the first real one on the
+    // same head still has to.
+    const first_hold =
+      !current.hold ||
+      current.hold.head_sha !== head_sha ||
+      current.hold.comment_at === null;
     const at = now();
     const operation_id = input.operation_id;
     const hold = {
@@ -3816,7 +3831,7 @@ export function createCompletionActionDriver(deps) {
       base_sha: input.base_sha,
       ...(input.verify_repair ? { verify_repair: input.verify_repair } : {}),
       at,
-      comment_at: first_hold ? at : current.hold.comment_at
+      comment_at: !first_hold ? current.hold.comment_at : no_seat ? null : at
     };
     const written = deps.store.holdCompletionIntent(deps.workspace, {
       root_bead_id,
@@ -3829,6 +3844,10 @@ export function createCompletionActionDriver(deps) {
     }
     followup_pass_checked.delete(root_bead_id);
     notify();
+    if (no_seat) {
+      // The held operation wrote its line and sent its one notice.
+      return;
+    }
     if (current.worker_decision) {
       if (current.hold?.operation_id !== operation_id) {
         recordTimeline(
@@ -3978,9 +3997,11 @@ export function createCompletionActionDriver(deps) {
    */
   async function launchHoldReturn(root_bead_id) {
     const queue = deps.store.snapshot(deps.workspace);
+    const intent = queue.completion_intents[root_bead_id];
     if (
-      queue.completion_intents[root_bead_id]?.worker_decision &&
-      !verificationStop(queue, root_bead_id)
+      // A conversation has no failure to look at, and may not submit the check.
+      intent?.hold?.reason === SEAT_WAIT_EXPIRED ||
+      (intent?.worker_decision && !verificationStop(queue, root_bead_id))
     ) {
       return;
     }
@@ -4440,6 +4461,11 @@ export function createCompletionActionDriver(deps) {
       return;
     }
     const plain = holdFromFact(intent, fact);
+    if (fact.failure_key?.reason === SEAT_WAIT_EXPIRED) {
+      // Nothing ran, so there is neither a failure to repair nor a red base.
+      writeHold(root_bead_id, { ...plain, reason: SEAT_WAIT_EXPIRED });
+      return;
+    }
     if (intent.followup_wait?.recheck) {
       writeHold(root_bead_id, plain);
       return;
@@ -4578,7 +4604,9 @@ export function createCompletionActionDriver(deps) {
         wait.head_sha,
         {
           state: 'failed',
-          reason: 'repo_operation_cancelled'
+          reason: heldForSeat(operation)
+            ? SEAT_WAIT_EXPIRED
+            : 'repo_operation_cancelled'
         },
         null
       );
@@ -6049,22 +6077,28 @@ export function createCompletionActionDriver(deps) {
       return;
     }
     // Fetching the gate again after yielding the turn only sees a deferred
-    // check. Preserve the exact failure that the merge driver observed.
-    if (intent.worker_decision && result?.action === 'verify_blocked') {
-      const id = result.verify_operation_id;
-      const op = id && queue.repo_operations[id];
+    // check. Preserve the exact failure that the merge driver observed, and a
+    // check without a seat for every root: it waits for a person.
+    const id = result?.verify_operation_id;
+    const op = id && queue.repo_operations[id];
+    if (
+      result?.action === 'verify_blocked' &&
+      (intent.worker_decision || heldForSeat(op))
+    ) {
       if (
         op?.kind === 'verify' &&
         op.verify_stage === 'pre_merge' &&
         op.source === 'automatic' &&
-        op.state === 'failed' &&
+        (op.state === 'failed' || heldForSeat(op)) &&
         op.target_sha === intent.subject.head_sha &&
         result.head_sha === op.target_sha &&
         op.pr_verifications?.[root_bead_id]?.pr_url === intent.subject.pr_url &&
         op.target_base === intent.target_base &&
         !op.superseded_by
       ) {
-        const reason = op.failure?.code || 'verify_failed';
+        const reason = heldForSeat(op)
+          ? SEAT_WAIT_EXPIRED
+          : op.failure?.code || 'verify_failed';
         await onAction(
           root_bead_id,
           {
@@ -6084,7 +6118,9 @@ export function createCompletionActionDriver(deps) {
           },
           intent
         );
-      } else {
+        return;
+      }
+      if (intent.worker_decision) {
         writeHold(root_bead_id, {
           head_sha: intent.subject.head_sha,
           base_sha: intent.subject.base_sha,
@@ -6094,8 +6130,8 @@ export function createCompletionActionDriver(deps) {
           summary: null,
           reverify_cancelled: true
         });
+        return;
       }
-      return;
     }
     if (reverifyAuthority(queue, root_bead_id)) {
       if (merged) {

@@ -13797,6 +13797,521 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
       });
     });
   });
+
+  describe('check that never got a seat (UI-eliy)', () => {
+    /**
+     * Write what the common runner left about the test step of one check.
+     *
+     * @param {ReturnType<typeof retryHarness>['store']} store
+     * @param {string} id
+     * @param {Record<string, unknown>} [record]
+     */
+    function leaveRecord(store, id, record = {}) {
+      vi.stubEnv('HOME', root);
+      const runs = path.join(
+        root,
+        '.local/state/verification-resources/v1/runs'
+      );
+      fs.mkdirSync(runs, { recursive: true, mode: 0o700 });
+      const { attempt_id, target_sha } =
+        store.snapshot(root).repo_operations[id];
+      const workspace = path.basename(root);
+      const run_id = attempt_id + '/test';
+      const name = crypto
+        .createHash('sha256')
+        .update(workspace + '\n' + run_id)
+        .digest('hex');
+      fs.writeFileSync(
+        path.join(runs, name + '.json'),
+        JSON.stringify({
+          version: 1,
+          at_ms: Date.now(),
+          workspace,
+          run_id,
+          target_sha,
+          state: 'finished',
+          not_run: true,
+          expired_by: 'seat_limit',
+          ...record
+        }),
+        { mode: 0o600 }
+      );
+    }
+
+    /**
+     * Install a common runner that answers its capabilities with this.
+     *
+     * @param {string} reply
+     */
+    function installHost(reply) {
+      const bin = path.join(root, 'bin');
+      fs.mkdirSync(bin, { recursive: true });
+      fs.writeFileSync(
+        path.join(bin, 'verification-resources'),
+        `#!/bin/sh\n[ "$1" = capabilities ] || exit 2\n${reply}\n`,
+        { mode: 0o755 }
+      );
+    }
+
+    /** @param {string[]} features */
+    function offers(...features) {
+      return `echo '${JSON.stringify({
+        queue_version: 1,
+        features: ['submit', 'status', 'cancel', 'result', ...features]
+      })}'`;
+    }
+
+    beforeEach(() => {
+      installHost(offers('seat-wait-v1'));
+    });
+
+    /**
+     * Let the wait of a new cleanup verify end without a seat.
+     *
+     * @param {ReturnType<typeof retryHarness>} harness
+     * @param {any} [candidate]
+     */
+    async function holdVerify(harness, candidate = cleanupVerifyCandidate()) {
+      const run = await harness.coordinator.ensureVerify(candidate);
+      const id = String(run.operation_id);
+      leaveRecord(harness.store, id);
+      harness.marker.current = {
+        exit_code: 124,
+        raw_exit_code: 124,
+        signal: null,
+        finished_at: 20
+      };
+      await harness.coordinator.reconcile(root);
+      harness.marker.current = null;
+      harness.start.mockClear();
+      return id;
+    }
+
+    function notifier() {
+      return { needsHuman: vi.fn(async () => {}) };
+    }
+
+    test.each(['total', 'progress'])(
+      'holds a verify whose wait for a seat ended without spending its retry (%s limit)',
+      async (mode) => {
+        const harness = retryHarness({ progress: mode === 'progress' });
+
+        const id = await holdVerify(harness);
+        await harness.coordinator.reconcile(root);
+
+        expect(harness.coordinator.observe(id)).toMatchObject({
+          state: 'cancelled',
+          cancellation_reason: 'seat_wait_expired',
+          exit_code: 124,
+          failure: null,
+          retry: null
+        });
+        expect(harness.start).not.toHaveBeenCalled();
+      }
+    );
+
+    test('holds a verify whose settings recheck finds that it never got a seat', async () => {
+      const { coordinator, store } = retryHarness({ progress: true });
+      const run = await coordinator.ensureVerify(cleanupVerifyCandidate());
+      const id = String(run.operation_id);
+      const { started_at, target_sha, log_path, process_identity } =
+        store.snapshot(root).repo_operations[id];
+      const restored = retryHarness({ progress: true });
+      restored.launches.set(id, {
+        ...process_identity,
+        pid: 2,
+        pgid: 2,
+        started_at,
+        target_sha,
+        log_path
+      });
+      restored.store.startRepoOperation(root, {
+        operation_id: id,
+        attempt_id: store.snapshot(root).repo_operations[id].attempt_id,
+        process_identity: {
+          pid: 2,
+          pgid: 2,
+          started_at: Number(started_at)
+        },
+        log_path: String(log_path)
+      });
+      leaveRecord(restored.store, id);
+      restored.marker.current = {
+        exit_code: 124,
+        raw_exit_code: 124,
+        signal: null
+      };
+
+      const result = await restored.coordinator.removeOperation({
+        ...selection(restored.store, id),
+        action: 'recheck'
+      });
+
+      expect(result).toEqual({ ok: true, applied: true });
+      expect(restored.coordinator.observe(id)).toMatchObject({
+        state: 'cancelled',
+        cancellation_reason: 'seat_wait_expired'
+      });
+    });
+
+    test('keeps the hold and its one notice across a restart', async () => {
+      const notify = notifier();
+      const id = await holdVerify(retryHarness({ notify }));
+
+      const restored = retryHarness({ notify });
+      await restored.coordinator.reconcile(root);
+      await restored.coordinator.reconcile(root);
+
+      expect(restored.coordinator.observe(id)).toMatchObject({
+        state: 'cancelled',
+        cancellation_reason: 'seat_wait_expired'
+      });
+      expect(notify.needsHuman).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          bead_id: 'UI-1',
+          reason: `seat_wait_expired:${id}`
+        })
+      );
+    });
+
+    test('sends the notice of a hold that a crash left unannounced', async () => {
+      const id = await holdVerify(retryHarness());
+      const notify = notifier();
+
+      await retryHarness({ notify }).coordinator.reconcile(root);
+
+      expect(notify.needsHuman).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ reason: `seat_wait_expired:${id}` })
+      );
+    });
+
+    test('names the hold in the receipt its waiters read', async () => {
+      const { coordinator, ...harness } = retryHarness();
+      const id = await holdVerify({ coordinator, ...harness });
+
+      const receipt = await coordinator.waitForTerminal(id, {
+        head_sha: HEAD
+      });
+
+      expect(receipt).toMatchObject({
+        ok: false,
+        state: 'failed',
+        reason: 'seat_wait_expired'
+      });
+    });
+
+    test.each([
+      ['cleanup', { retry_authorized: true }],
+      ['merge', { retry_requested_at: 21 }]
+    ])(
+      'submits a held %s verify again on the retry of a person with its own retry unspent',
+      async (kind, click) => {
+        const harness = retryHarness();
+        const candidate =
+          kind === 'cleanup' ? cleanupVerifyCandidate : verifyCandidate;
+        const id = await holdVerify(harness, candidate());
+
+        const again = await harness.coordinator.ensureVerify(candidate(click));
+
+        expect(harness.start).toHaveBeenCalledTimes(1);
+        expect(
+          harness.coordinator.observe(String(again.operation_id))
+        ).toMatchObject({
+          state: 'running',
+          retry_of: id,
+          retry: null,
+          resubmit_id: expect.any(String)
+        });
+        expect(harness.coordinator.observe(id)).toMatchObject({
+          state: 'cancelled',
+          superseded_by: again.operation_id
+        });
+      }
+    );
+
+    test('gives one answer for one click however often the base moves', async () => {
+      const harness = retryHarness();
+      await holdVerify(harness, verifyCandidate());
+      const answer = async (/** @type {object} */ options) => {
+        const { operation_id } = await harness.coordinator.ensureVerify(
+          verifyCandidate(options)
+        );
+        return harness.coordinator.observe(String(operation_id));
+      };
+
+      const moved = await answer({ base_sha: TARGET, retry_requested_at: 21 });
+      const again = await answer({ base_sha: FINAL, retry_requested_at: 21 });
+
+      expect(moved?.resubmit_id).toEqual(expect.any(String));
+      expect(again).toMatchObject({
+        effective_base_sha: FINAL,
+        resubmit_id: moved?.resubmit_id
+      });
+    });
+
+    test('gives another click on a held verify another answer', async () => {
+      /** @param {number} retry_requested_at */
+      async function answer(retry_requested_at) {
+        const harness = retryHarness();
+        await holdVerify(harness, verifyCandidate());
+        const { operation_id } = await harness.coordinator.ensureVerify(
+          verifyCandidate({ retry_requested_at })
+        );
+        fs.rmSync(path.join(root, 'queue.json'));
+        return harness.coordinator.observe(String(operation_id))?.resubmit_id;
+      }
+
+      const answers = [await answer(21), await answer(21), await answer(22)];
+
+      expect(answers[1]).toBe(answers[0]);
+      expect(answers[2]).not.toBe(answers[0]);
+    });
+
+    test.each([
+      ['no click', {}],
+      ['a click from before the hold', { retry_requested_at: 19 }],
+      ['an automatic retry', { retry_requested_at: 21, automatic_retry: true }],
+      [
+        'a click on another head',
+        { retry_requested_at: 21, head_sha: APPROVED }
+      ],
+      ['a click on another issue', { retry_requested_at: 21, bead_id: 'UI-2' }]
+    ])(
+      'leaves a held verify closed when the base moved with %s',
+      async (_name, options) => {
+        const harness = retryHarness();
+        await holdVerify(harness, verifyCandidate());
+
+        const moved = await harness.coordinator.ensureVerify(
+          verifyCandidate({ base_sha: TARGET, ...options })
+        );
+
+        const operation = harness.coordinator.observe(
+          String(moved.operation_id)
+        );
+        expect(operation).toMatchObject({ effective_base_sha: TARGET });
+        expect(operation).not.toHaveProperty('resubmit_id');
+      }
+    );
+
+    test('gives a click after a real failure no answer to the hold before it', async () => {
+      const harness = retryHarness();
+      await holdVerify(harness, verifyCandidate());
+      const answered = await harness.coordinator.ensureVerify(
+        verifyCandidate({ base_sha: TARGET, retry_requested_at: 21 })
+      );
+      harness.store.settleRepoOperation(root, {
+        operation_id: String(answered.operation_id),
+        attempt_id: String(
+          harness.coordinator.observe(String(answered.operation_id))?.attempt_id
+        ),
+        exit_code: 1,
+        signal: null,
+        failure: {
+          code: 'script_failed',
+          fingerprint: 'red',
+          detail: '',
+          interrupted: false
+        },
+        finished_at: 30
+      });
+
+      const next = await harness.coordinator.ensureVerify(
+        verifyCandidate({ base_sha: FINAL, retry_requested_at: 31 })
+      );
+
+      expect(
+        harness.coordinator.observe(String(next.operation_id))
+      ).not.toHaveProperty('resubmit_id');
+    });
+
+    test('submits a held verify again on a forced run', async () => {
+      const harness = retryHarness();
+      const id = await holdVerify(harness, verifyCandidate());
+
+      const again = await harness.coordinator.forceRun({
+        operation_id: id,
+        request_id: 'forced-1'
+      });
+
+      expect(again).toMatchObject({ ok: true, state: 'started' });
+      expect(harness.start).toHaveBeenCalledTimes(1);
+      expect(
+        harness.coordinator.observe(String(Reflect.get(again, 'operation_id')))
+      ).toMatchObject({
+        state: 'running',
+        retry_of: id,
+        retry: null,
+        resubmit_id: expect.any(String)
+      });
+    });
+
+    test.each([
+      ['pre_merge', '⋯ 강제 조작의 [지금 다시 실행]'],
+      ['post_merge', '[정리 재시도]']
+    ])(
+      'names the control that runs a held %s verify again',
+      async (stage, next_action) => {
+        const notify = notifier();
+
+        await holdVerify(
+          retryHarness({ notify }),
+          stage === 'pre_merge' ? verifyCandidate() : cleanupVerifyCandidate()
+        );
+
+        expect(notify.needsHuman).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ next_action })
+        );
+      }
+    );
+
+    test.each([
+      [
+        'an automatic cleanup',
+        { retry_authorized: true, automatic_retry: true }
+      ],
+      ['a repeated cleanup', {}],
+      ['a click from before the hold', { retry_requested_at: 19 }]
+    ])('leaves a held verify closed to %s', async (_name, options) => {
+      const harness = retryHarness();
+      const id = await holdVerify(harness);
+
+      const again = await harness.coordinator.ensureVerify(
+        cleanupVerifyCandidate(options)
+      );
+
+      expect(again.operation_id).toBe(id);
+      expect(harness.start).not.toHaveBeenCalled();
+    });
+
+    test.each([
+      ['on the same base', BASE, 0],
+      ['after the base moved', TARGET, 1]
+    ])(
+      'leaves a held verify closed to an automatic reverify %s',
+      async (_name, base_sha, starts) => {
+        const harness = retryHarness();
+        const id = await holdVerify(harness, verifyCandidate());
+        const file = path.join(root, 'queue.json');
+        const queue = JSON.parse(fs.readFileSync(file, 'utf8'));
+        queue.merge_queue = [
+          {
+            bead_id: 'UI-1',
+            authority: {
+              id: 'reverify',
+              source: 'auto_reverify',
+              granted_at: 21,
+              requested_head_sha: HEAD,
+              target_base: 'main',
+              reverify: {
+                pr_url: 'https://github.com/o/r/pull/1',
+                head_sha: HEAD,
+                operation_id: id,
+                script_path: 'repo-ops/script/verify',
+                script_blob_sha: '5'.repeat(40),
+                comparisons: ['base-verify']
+              }
+            }
+          }
+        ];
+        fs.writeFileSync(file, JSON.stringify(queue));
+        const restored = retryHarness();
+        expect(
+          restored.store.snapshot(root).merge_queue[0]?.authority?.reverify
+        ).toBeTruthy();
+
+        const again = await restored.coordinator.ensureVerify(
+          verifyCandidate({ base_sha, retry_requested_at: 21 })
+        );
+
+        expect(restored.start).toHaveBeenCalledTimes(starts);
+        expect(
+          restored.coordinator.observe(String(again.operation_id))
+        ).not.toHaveProperty('resubmit_id');
+      }
+    );
+
+    test.each([
+      ['no record', null],
+      ['a record of a started check', { not_run: undefined }],
+      ['a record of an earlier run', { at_ms: 1 }],
+      ['a record without a time', { at_ms: undefined }],
+      ['a record of another commit', { target_sha: APPROVED }]
+    ])('settles an exit 124 with %s as a timeout', async (_name, record) => {
+      const harness = retryHarness();
+      const run = await harness.coordinator.ensureVerify(
+        cleanupVerifyCandidate()
+      );
+      const id = String(run.operation_id);
+      if (record) {
+        leaveRecord(harness.store, id, record);
+      }
+      harness.marker.current = {
+        exit_code: 124,
+        raw_exit_code: 124,
+        signal: null,
+        started_at: 2
+      };
+
+      await harness.coordinator.reconcile(root);
+
+      expect(harness.coordinator.observe(id)).toMatchObject({
+        state: 'retry_pending',
+        retry: { first_failure: { code: 'timeout' }, outcome: 'pending' }
+      });
+    });
+
+    test.each([
+      ['does not offer the hold', offers('run')],
+      ['does not answer', 'exit 1']
+    ])(
+      'settles a record of a check that never ran as a timeout when the runner %s',
+      async (_name, reply) => {
+        installHost(reply);
+        const harness = retryHarness();
+        const run = await harness.coordinator.ensureVerify(
+          cleanupVerifyCandidate()
+        );
+        const id = String(run.operation_id);
+        leaveRecord(harness.store, id);
+        harness.marker.current = {
+          exit_code: 124,
+          raw_exit_code: 124,
+          signal: null,
+          started_at: 2
+        };
+
+        await harness.coordinator.reconcile(root);
+
+        expect(harness.coordinator.observe(id)).toMatchObject({
+          state: 'retry_pending',
+          retry: { first_failure: { code: 'timeout' } }
+        });
+      }
+    );
+
+    test('settles a script that its silence limit killed as a timeout', async () => {
+      const harness = retryHarness();
+      const run = await harness.coordinator.ensureVerify(
+        cleanupVerifyCandidate()
+      );
+      const id = String(run.operation_id);
+      leaveRecord(harness.store, id, { expired_by: undefined });
+      harness.marker.current = /** @type {any} */ ({
+        exit_code: 124,
+        raw_exit_code: null,
+        signal: 'SIGTERM',
+        timed_out: true
+      });
+
+      await harness.coordinator.reconcile(root);
+
+      expect(harness.coordinator.observe(id)).toMatchObject({
+        state: 'retry_pending',
+        retry: { first_failure: { code: 'timeout' } }
+      });
+    });
+  });
 });
 
 describe('base-only verify candidate (UI-ty6k §3 결정 2)', () => {

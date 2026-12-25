@@ -408,6 +408,20 @@ exec "$@"
     expect(calls(env)).toEqual(['npm ci', 'npm run tsc']);
   });
 
+  test.each(['ci', 'run tsc', 'run build', 'test'])(
+    'hands on the exit 124 of npm %s',
+    (step) => {
+      const env = fixture({
+        npm_body: `if [ "$*" = "${step}" ]; then exit 124; fi`
+      });
+
+      const result = run(env);
+
+      expect(result.status).toBe(124);
+      expect(result.stderr).toContain(`npm ${step} failed`);
+    }
+  );
+
   test('fails on a red suite', () => {
     const env = fixture({ npm_body: 'if [ "$1" = test ]; then exit 1; fi' });
 
@@ -427,6 +441,46 @@ exec "$@"
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('ADR index drift check failed');
     expect(calls(env)).toEqual([]);
+  });
+
+  /**
+   * Let the ADR index check end with 124, and nothing else.
+   *
+   * @param {ReturnType<typeof fixture>} env
+   */
+  function expireIndexCheck(env) {
+    const python = spawnSync('which', ['python3'], { encoding: 'utf8' });
+    fs.writeFileSync(
+      path.join(env.bin, 'python3'),
+      `#!/bin/sh\ncase "$1" in */adr-index.py) exit 124 ;; esac\nexec ${python.stdout.trim()} "$@"\n`,
+      { mode: 0o755 }
+    );
+  }
+
+  test('hands on the exit 124 of an ADR check that blocks this change', () => {
+    const env = fixture();
+    commitAll(env.repo);
+    writeIndexDrift(env.repo);
+    expireIndexCheck(env);
+
+    const result = run(env);
+
+    expect(result.status).toBe(124);
+    expect(result.stderr).toContain('ADR index drift check failed: exit 124');
+    expect(calls(env)).toEqual([]);
+  });
+
+  test('warns on the exit 124 of an ADR check that does not block this change', () => {
+    const env = fixture();
+    commitAll(env.repo);
+    expireIndexCheck(env);
+
+    const result = run(env);
+
+    expect(result.status).toBe(0);
+    expect(result.stderr).toContain(
+      'repo-ops verify: warn: adr-index: ADR index drift check failed'
+    );
   });
 
   test('warns on ADR index drift a change outside docs/adr did not make', () => {

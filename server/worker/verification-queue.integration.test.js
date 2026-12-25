@@ -2052,8 +2052,46 @@ if (step.run) new Function('fs', 'HOME', step.run)(fs, HOME);
 
 /** @param {string} home */
 function runCount(home) {
-  return fs.readFileSync(path.join(home, 'runs'), 'utf8').trim().split('\n')
-    .length;
+  const file = path.join(home, 'runs');
+  return fs.existsSync(file)
+    ? fs.readFileSync(file, 'utf8').trim().split('\n').length
+    : 0;
+}
+
+/**
+ * Keep every seat of the installed host taken until the caller frees them, and
+ * end the shared wait for one after a moment instead of a day.
+ *
+ * @param {string} home
+ */
+function takeSeats(home) {
+  const installed = verifiedProvider([INSTALLED]);
+  const program = path.join(home, 'bin', 'verification-resources');
+  const taken = path.join(home, 'taken');
+  fs.writeFileSync(taken, '');
+  fs.unlinkSync(program);
+  fs.writeFileSync(
+    program,
+    `#!/usr/bin/env python3
+import pathlib, runpy, sys, time
+program = ${JSON.stringify(installed.program)}
+sys.path.insert(0, ${JSON.stringify(installed.runtime)})
+from shell.lib.verification_resources import policy, pressure
+taken, measure = pathlib.Path(${JSON.stringify(taken)}), pressure.Wait.run
+def wait(self, check, *rest):
+    while taken.exists():
+        check()
+        time.sleep(0.05)
+    return measure(self, check, *rest)
+pressure.Wait.run = wait
+if taken.exists():
+    policy.SEAT_WAIT['limit_ms'] = 300
+sys.argv[0] = program
+runpy.run_path(program, run_name='__main__')
+`,
+    { mode: 0o700 }
+  );
+  return () => fs.unlinkSync(taken);
 }
 
 /**
@@ -3236,8 +3274,10 @@ async function workerProcess() {
      * @param {string} repo
      * @param {NodeJS.ProcessEnv} env
      * @param {Record<string,unknown>} extra
+     * @param {boolean} [during] - End the run inside the next inspection, after
+     * that one read the check as running.
      */
-    async handOff(home, repo, env, extra) {
+    async handOff(home, repo, env, extra, during = false) {
       const { inspectHandoffs, resumeVerification } =
         await import('./verification-handoff.js');
       vi.stubEnv('HOME', home);
@@ -3266,22 +3306,35 @@ async function workerProcess() {
         })
       );
       fs.renameSync(input + '.next', input);
+      const go = path.join(home, 'go');
       /** @type {string[]} */
       const phases = [];
+      let done = '';
+      async function owned() {
+        if (done && !fs.existsSync(go)) {
+          fs.writeFileSync(go, '');
+          await vi.waitFor(() => expect(fs.existsSync(done)).toBe(true), {
+            timeout: 20000
+          });
+        }
+        return { ok: true, path: repo };
+      }
       await vi.waitFor(
         async () => {
           for (const row of await inspectHandoffs(
             repo,
             { worker: attempt },
-            async () => ({ ok: true, path: repo }),
+            owned,
             () => true,
             () => {}
           )) {
             if (row.phase !== phases.at(-1)) {
               phases.push(row.phase);
             }
-            if (row.phase === 'running') {
-              fs.writeFileSync(path.join(home, 'go'), '');
+            if (row.phase === 'running' && during) {
+              done = row.journal + '.done';
+            } else if (row.phase === 'running') {
+              fs.writeFileSync(go, '');
             } else if (row.phase === 'return') {
               resumeVerification(row.file, row.journal);
             }
@@ -3298,55 +3351,66 @@ async function workerProcess() {
   };
 }
 
-test('returns a Worker to its landing on the original turn after a second run passed', async () => {
-  const worker = await workerProcess();
-  const { env, home, repo, host, quick } = await isolated(
-    'beads-ui',
-    INSTALLED
-  );
-  planVitest(home, repo, [{ exit: 0, run: HELD + TOOL_CHANGED }, { exit: 0 }]);
-  const direct = {
-    ...quick(1),
-    owner: 'worker',
-    attempt_id: 'worker',
-    bead_id: 'UI-1'
-  };
-  await host.call('submit', direct);
-  const { fence } = await host.call('claim', direct);
-  const turn = { ...direct, fence };
-  const request = {
-    ...direct,
-    route: 'check',
-    stage: 'pre-handoff',
-    request_id: 'final',
-    obligation: 'automatic',
-    owner_pid: worker.pid,
-    handoff: true,
-    turn
-  };
-  const file = path.join(home, 'request');
-  fs.writeFileSync(file, JSON.stringify(request), { mode: 0o600 });
+test.each([
+  ['between two inspections', false],
+  ['during an inspection', true]
+])(
+  'returns a Worker to its landing on the original turn after a second run passed %s',
+  async (_name, during) => {
+    const worker = await workerProcess();
+    const { env, home, repo, host, quick } = await isolated(
+      'beads-ui',
+      INSTALLED
+    );
+    planVitest(home, repo, [
+      { exit: 0, run: HELD + TOOL_CHANGED },
+      { exit: 0 }
+    ]);
+    const direct = {
+      ...quick(1),
+      owner: 'worker',
+      attempt_id: 'worker',
+      bead_id: 'UI-1'
+    };
+    await host.call('submit', direct);
+    const { fence } = await host.call('claim', direct);
+    const turn = { ...direct, fence };
+    const request = {
+      ...direct,
+      route: 'check',
+      stage: 'pre-handoff',
+      request_id: 'final',
+      obligation: 'automatic',
+      owner_pid: worker.pid,
+      handoff: true,
+      turn
+    };
+    const file = path.join(home, 'request');
+    fs.writeFileSync(file, JSON.stringify(request), { mode: 0o600 });
 
-  const { phases, exit } = await worker.handOff(
-    home,
-    repo,
-    { ...env, VERIFICATION_QUEUE_FILE: file },
-    { quickfix_lane: true, target_base: 'main' }
-  );
+    const { phases, exit } = await worker.handOff(
+      home,
+      repo,
+      { ...env, VERIFICATION_QUEUE_FILE: file },
+      { quickfix_lane: true, target_base: 'main' },
+      during
+    );
 
-  expect(exit).toBe(0);
-  expect(runCount(home)).toBe(2);
-  expect(phases.at(-1)).toBe('push');
-  expect(await host.call('status', turn)).toMatchObject({
-    state: 'held',
-    fence
-  });
-  expect(await host.call('result', request)).toMatchObject({
-    state: 'finished',
-    attempts: 1,
-    exit: 0
-  });
-}, 60000);
+    expect(exit).toBe(0);
+    expect(runCount(home)).toBe(2);
+    expect(phases.at(-1)).toBe('push');
+    expect(await host.call('status', turn)).toMatchObject({
+      state: 'held',
+      fence
+    });
+    expect(await host.call('result', request)).toMatchObject({
+      state: 'finished',
+      attempts: 1,
+      exit: 0
+    });
+  },
+  60000
+);
 
 test('returns a Worker to its implementation after its shared check passed a second run', async () => {
   const worker = await workerProcess();
@@ -3480,6 +3544,7 @@ async function landing() {
     return {
       turn,
       file,
+      request_id: reference.request_id,
       /**
        * @param {string} kind
        * @param {string[]} options
@@ -3505,6 +3570,11 @@ async function landing() {
     git('push', 'origin', 'HEAD:main');
     git('-C', checkout, 'checkout', '--detach', tip());
     return new LandingIssue('landing_base_moved', tip());
+  }
+  /** Give the next run a fresh checkout, as the Worker does after each end. */
+  function renewCheckout() {
+    git('worktree', 'remove', '--force', checkout);
+    git('worktree', 'add', '--detach', checkout, tip());
   }
   /**
    * Bind the full check with room for another run, as an original request can.
@@ -3551,7 +3621,12 @@ async function landing() {
     take,
     lose,
     moveBase,
+    renewCheckout,
     allowTwoRuns,
+    startRetry: (/** @type {string} */ file, /** @type {string} */ id) =>
+      start(file, id + '/retry', 'test', []),
+    runOf: (/** @type {string} */ file, /** @type {string} */ kind) =>
+      start(file, privateRecord(file).reference.request_id, kind, []),
     start: (
       /** @type {string} */ id,
       /** @type {any} */ token,
@@ -3838,4 +3913,509 @@ test('opens the next approved round after a turn that reused its checks failed',
 
   expect(again).toBe(0);
   expect(runCount(home)).toBe(2);
+}, 60000);
+
+/**
+ * Settle the operation whose script ended with this exit, as the Worker does.
+ *
+ * @param {string} home
+ * @param {Awaited<ReturnType<typeof landing>>['target']} target
+ * @param {string} id
+ * @param {number|null} exit
+ */
+async function settleVerify(home, target, id, exit) {
+  const { createRepoOperationCoordinator } =
+    await import('./repo-operation-coordinator.js');
+  const { createQueueStore } = await import('./queue-store.js');
+  const { createLockManager } = await import('./locks.js');
+  vi.stubEnv('HOME', home);
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  const { repo, head_sha, base_sha, bead_id, branch } = target;
+  const store = createQueueStore({
+    filePathFor: () => path.join(home, 'queue.json')
+  });
+  store.ensureRepoOperation(repo, {
+    operation_id: id,
+    attempt_id: id,
+    repo_id: repo,
+    kind: 'verify',
+    subjects: [{ bead_id, merged_sha: head_sha }],
+    effective_base_sha: base_sha,
+    target_base: branch,
+    target_sha: head_sha,
+    verify_head_sha: head_sha,
+    verify_stage: 'pre_merge',
+    verify_turn_required: true,
+    script_mode: '100755',
+    script_blob_sha: 'd'.repeat(40)
+  });
+  store.startRepoOperation(repo, {
+    operation_id: id,
+    attempt_id: id,
+    process_identity: { pid: 2, pgid: 2, started_at: 1 },
+    log_path: path.join(home, 'operation.log')
+  });
+  const checkout = path.join(home, 'verification');
+  const tree_sha = execFileSync('git', ['write-tree'], {
+    cwd: checkout,
+    encoding: 'utf8'
+  }).trim();
+  /** @type {import('vitest').Mock<(input: any) => object>} */
+  const start = vi.fn(() => ({
+    ok: true,
+    process_identity: { pid: 3, pgid: 3, started_at: 3 },
+    log_path: path.join(home, 'operation.log')
+  }));
+  const coordinator = createRepoOperationCoordinator({
+    workspace: repo,
+    repo,
+    store,
+    locks: createLockManager(),
+    gitRun: async (args) => ({
+      code: 0,
+      stdout:
+        args[0] === 'show'
+          ? '[verify]\nscript = "repo-ops/script/verify"'
+          : args[0] === 'ls-tree'
+            ? `100755 blob ${'d'.repeat(40)}\t${args.at(-1)}`
+            : '',
+      stderr: ''
+    }),
+    resolveBase: async () => ({
+      ok: true,
+      base: branch,
+      declared: true,
+      remote: 'origin',
+      remote_ref: 'refs/remotes/origin/' + branch,
+      base_oid: base_sha,
+      local_only: false
+    }),
+    runner: /** @type {never} */ ({
+      start,
+      readMarker: () => ({
+        exit_code: exit,
+        raw_exit_code: exit,
+        signal: null,
+        started_at: 1,
+        finished_at: 2
+      }),
+      readLaunchMarker: () => null,
+      processController: { probe: () => ({ state: 'gone' }) }
+    }),
+    transition: /** @type {never} */ ({
+      reclaim: () => {},
+      materialize: async () => ({ ok: true, path: path.join(home, 'script') })
+    }),
+    verifyCheckout: /** @type {never} */ ({
+      materialize: async () => ({ ok: true, path: checkout, tree_sha }),
+      cleanup: async () => {}
+    })
+  });
+  await coordinator.reconcile(repo);
+  return { coordinator, start };
+}
+
+test.each(['run record', 'request'])(
+  'holds the operation of a PR check that never got a seat by its %s',
+  async (evidence) => {
+    const { home, host, target, take } = await landing();
+    takeSeats(home);
+    const first = await take('one');
+
+    const exit = first.run('test');
+    if (evidence === 'request') {
+      fs.rmSync(
+        path.join(home, '.local/state/verification-resources/v1/runs'),
+        { recursive: true }
+      );
+    }
+    const { coordinator } = await settleVerify(home, target, 'one', exit);
+    const operation = coordinator.observe('one');
+
+    expect(exit).toBe(124);
+    expect(runCount(home)).toBe(0);
+    expect(await first.row('test')).toMatchObject({
+      state: 'paused',
+      reason: 'seat_wait',
+      attempts: 0
+    });
+    expect(await host.call('status', first.turn.token)).toMatchObject({
+      state: 'paused',
+      reason: 'check_seat_wait'
+    });
+    expect(operation).toMatchObject({
+      state: 'cancelled',
+      cancellation_reason: 'seat_wait_expired',
+      retry: null
+    });
+  },
+  60000
+);
+
+test('continues a held PR check on the turn acquired again for a person', async () => {
+  const { home, take, acquire, open } = await landing();
+  const free = takeSeats(home);
+  const first = await take('one');
+  expect(first.run('typecheck')).toBe(124);
+  const held = await first.row('typecheck');
+  free();
+
+  const second = await open('two', await acquire(), {
+    resubmit_id: 'answer-1'
+  });
+  const exits = [second.run('typecheck'), second.run('test')];
+
+  expect(exits).toEqual([0, 0]);
+  expect(second.turn.token.fence).toBeGreaterThan(first.turn.token.fence);
+  expect(await second.row('typecheck')).toMatchObject({
+    ticket: held.ticket,
+    state: 'finished',
+    attempts: 1
+  });
+  expect(runCount(home)).toBe(2);
+}, 60000);
+
+test('installs again for a person whose held PR check follows an installation', async () => {
+  const { home, checkout, take, acquire, open, renewCheckout } =
+    await landing();
+  const installed = path.join(checkout, 'node_modules');
+  const install = {
+    exit: 0,
+    run: `fs.mkdirSync(${JSON.stringify(installed)})`
+  };
+  planVitest(home, checkout, [install, install, { exit: 0 }]);
+  const first = await take('one');
+  expect(first.run('install')).toBe(0);
+  const free = takeSeats(home);
+  expect(first.run('test')).toBe(124);
+  free();
+  renewCheckout();
+
+  const second = await open('two', await acquire(), {
+    resubmit_id: 'answer-1'
+  });
+  second.run('install');
+  const ready = fs.existsSync(installed);
+  const exit = second.run('test');
+
+  expect(ready).toBe(true);
+  expect(exit).toBe(0);
+  expect(runCount(home)).toBe(3);
+}, 60000);
+
+test('keeps the new requests of one retry when its turn is lost', async () => {
+  const { home, take, lose, acquire, open } = await landing();
+  const first = await take('one');
+  first.run('typecheck');
+  const free = takeSeats(home);
+  first.run('test');
+  free();
+  const answer = { resubmit_id: 'answer-1' };
+  const second = await open('two', await acquire(), answer);
+  second.run('typecheck');
+  second.run('test');
+  await lose(second.turn);
+
+  const third = await open('three', await acquire(), answer);
+  const exits = [third.run('typecheck'), third.run('test')];
+
+  expect(exits).toEqual([0, 0]);
+  expect(third.request_id).toBe('two');
+  expect(runCount(home)).toBe(3);
+}, 60000);
+
+test('starts no new requests by itself after a continued PR check ran', async () => {
+  const { home, take, lose, acquire, open } = await landing();
+  const free = takeSeats(home);
+  expect((await take('one')).run('typecheck')).toBe(124);
+  free();
+  const answer = { resubmit_id: 'answer-1' };
+  const second = await open('two', await acquire(), answer);
+  expect(second.run('typecheck')).toBe(0);
+  await lose(second.turn);
+
+  const next = open('three', await acquire(), answer);
+
+  await expect(next).rejects.toMatchObject({ code: 'landing_check_exhausted' });
+  expect(second.request_id).toBe('one');
+  expect(runCount(home)).toBe(1);
+}, 60000);
+
+test('starts over for a person whose script retry was held after a finished check', async () => {
+  const { home, acquire, open, startRetry } = await landing();
+  const first = await open('one', await acquire());
+  expect(first.run('typecheck')).toBe(0);
+  const free = takeSeats(home);
+  expect(startRetry(first.file, 'one')).toBe(124);
+  free();
+
+  const second = await open('two', await acquire(), {
+    resubmit_id: 'answer-1'
+  });
+  const exits = [second.run('typecheck'), second.run('test')];
+
+  expect(exits).toEqual([0, 0]);
+  expect(second.request_id).toBe('two');
+  expect(runCount(home)).toBe(3);
+}, 60000);
+
+test('starts over for a person whose held dotfiles check follows a finished one', async () => {
+  const { createLandingTurns, operationTurn, operationContext } =
+    await import('./verification-turns.js');
+  const { privateRecord } = await import('./verification-queue.js');
+  const { env, home, repo, git, host, candidate, tip } = await isolated(
+    'dotfiles',
+    INSTALLED
+  );
+  const target = candidate(1);
+  const tree = git('write-tree');
+  const acquire = () =>
+    createLandingTurns(repo, host).acquire({
+      ...target,
+      authority_key: 'approval',
+      approved_head_sha: target.head_sha,
+      refresh: async () => tip()
+    });
+  /**
+   * @param {string} id
+   * @param {Awaited<ReturnType<typeof acquire>>} turn
+   * @param {Record<string,unknown>} [extra]
+   */
+  async function open(id, turn, extra = {}) {
+    operationTurn(
+      id,
+      { token: turn.token, checkout: repo, tree, priority_required: true },
+      host
+    );
+    const file = await operationContext(
+      id,
+      {
+        repo_id: repo,
+        deploy_worktree: repo,
+        attempt_id: 'attempt',
+        target_sha: target.head_sha,
+        target_base: target.branch,
+        effective_base_sha: target.base_sha,
+        target_tree: tree,
+        subjects: [{ bead_id: target.bead_id, merged_sha: target.head_sha }],
+        ...extra
+      },
+      host
+    );
+    return privateRecord(String(file)).reference;
+  }
+  /**
+   * @param {any} token
+   * @param {string} request_id
+   * @param {string} stage
+   * @param {string} scope
+   */
+  function start(token, request_id, stage, scope) {
+    const file = path.join(home, stage + '.json');
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        ...token,
+        route: 'check',
+        turn: { ...token, head: target.head_sha },
+        attempt_id: 'attempt',
+        request_id: request_id + '/' + stage,
+        stage,
+        scope
+      }),
+      { mode: 0o600 }
+    );
+    return spawnSync(
+      host.path,
+      [
+        ...['run', '--workspace', 'dotfiles', '--kind', 'test'],
+        ...['--scope', scope, '--run-id', request_id + '/' + stage],
+        ...['--request-id', request_id + '/' + stage, '--requested', '1'],
+        ...['--queue-file', file, '--', 'true']
+      ],
+      { cwd: repo, env, encoding: 'utf8', timeout: 20000 }
+    ).status;
+  }
+  const first = await acquire();
+  const { request_id } = await open('one', first);
+  expect(start(first.token, request_id, 'bd-release-tier', 'full')).toBe(0);
+  const free = takeSeats(home);
+  expect(start(first.token, request_id, 'bd-release-guard', 'short')).toBe(124);
+  free();
+  await first.release();
+  const second = await acquire();
+
+  const reference = await open('two', second, { resubmit_id: 'answer-1' });
+  const exits = [
+    start(second.token, reference.request_id, 'bd-release-tier', 'full'),
+    start(second.token, reference.request_id, 'bd-release-guard', 'short')
+  ];
+
+  expect(reference.request_id).toBe('two');
+  expect(exits).toEqual([0, 0]);
+}, 60000);
+
+test.each([
+  ['runs a held PR check for the click of a person', [], 3, 0, 1],
+  [
+    'runs a held PR check that follows a finished one for the click of a person',
+    ['typecheck'],
+    3,
+    0,
+    2
+  ],
+  ['keeps a held PR check closed without a click', [], undefined, 124, 0]
+])(
+  '%s after its base moved',
+  async (_name, finished, retry_requested_at, expected, runs) => {
+    const { home, target, take, acquire, moveBase, runOf } = await landing();
+    const first = await take('one');
+    finished.forEach((kind) => first.run(kind));
+    const free = takeSeats(home);
+    const { coordinator, start } = await settleVerify(
+      home,
+      target,
+      'one',
+      first.run('test')
+    );
+    free();
+    moveBase();
+    const turn = await acquire();
+
+    const { ok } = await coordinator.ensureVerify({
+      turn,
+      repo: target.repo,
+      origin: 'origin',
+      target_base: target.branch,
+      base_sha: turn.token.base_sha,
+      head_sha: target.head_sha,
+      bead_id: target.bead_id,
+      pr_number: 1,
+      pr_url: target.pr_url,
+      script_path: 'repo-ops/script/verify',
+      retry_requested_at
+    });
+    const exit = runOf(start.mock.calls[0][0].verification_turn, 'test');
+
+    expect(ok).toBe(true);
+    expect(turn.token.base_sha).not.toBe(target.base_sha);
+    expect(exit).toBe(expected);
+    expect(runCount(home)).toBe(runs);
+  },
+  60000
+);
+
+test('gives a new approval of a held PR check requests of their own', async () => {
+  const { home, take, acquire, open } = await landing();
+  const free = takeSeats(home);
+  const first = await take('one');
+  expect(first.run('test')).toBe(124);
+  free();
+
+  const turn = await acquire({
+    authority_key: 'approval-2',
+    manual_key: 'click-2'
+  });
+  const second = await open('two', turn);
+  const exit = second.run('test');
+
+  expect(exit).toBe(0);
+  expect(turn.token.request_id).not.toBe(first.turn.token.request_id);
+  expect(await second.row('test')).toMatchObject({ attempts: 1, exit: 0 });
+  expect(await first.row('test')).toMatchObject({
+    state: 'paused',
+    reason: 'seat_wait'
+  });
+}, 60000);
+
+test('runs a PR check of its own after only the script retry was held', async () => {
+  const { home, acquire, open, startRetry } = await landing();
+  const free = takeSeats(home);
+  const first = await open('one', await acquire());
+  expect(startRetry(first.file, 'one')).toBe(124);
+  free();
+
+  const second = await open('two', await acquire(), {
+    resubmit_id: 'answer-1'
+  });
+  const exit = second.run('test');
+
+  expect(exit).toBe(0);
+  expect(runCount(home)).toBe(1);
+}, 60000);
+
+test.each([
+  ['without a person', undefined],
+  ['with an answer it already used', 'answer-1']
+])(
+  'keeps a held PR check closed %s',
+  async (_name, resubmit_id) => {
+    const { home, take, acquire, open } = await landing();
+    const free = takeSeats(home);
+    expect((await take('one')).run('test')).toBe(124);
+    if (resubmit_id) {
+      const answered = await open('two', await acquire(), { resubmit_id });
+      expect(answered.run('test')).toBe(124);
+    }
+    free();
+
+    const again = await open('three', await acquire(), { resubmit_id });
+    const exit = again.run('test');
+
+    expect(exit).toBe(124);
+    expect(runCount(home)).toBe(0);
+    expect(await again.row('test')).toMatchObject({
+      state: 'paused',
+      reason: 'seat_wait'
+    });
+  },
+  60000
+);
+
+test('leaves the consumer of a shared check that never got a seat waiting', async () => {
+  const { home, repo, host, quick, check } = await isolated(
+    'beads-ui',
+    INSTALLED
+  );
+  planVitest(home, repo, [{ exit: 0 }]);
+  takeSeats(home);
+  const request = { ...quick(1), obligation: 'automatic' };
+
+  const exits = [check(request), check(request)];
+
+  expect(exits).toEqual([124, 124]);
+  expect(runCount(home)).toBe(0);
+  expect(await host.call('status', request)).toMatchObject({
+    state: 'waiting',
+    attempts: 0
+  });
+}, 60000);
+
+test('runs a new request beside a shared check that waits for a person', async () => {
+  const { home, repo, quick, check } = await isolated('beads-ui', INSTALLED);
+  planVitest(home, repo, [{ exit: 0 }]);
+  const free = takeSeats(home);
+  expect(check({ ...quick(1), obligation: 'automatic' })).toBe(124);
+  free();
+
+  const exit = check({ ...quick(2), obligation: 'automatic' });
+
+  expect(exit).toBe(0);
+  expect(runCount(home)).toBe(1);
+}, 60000);
+
+test('runs a held shared check again on the resubmission of a person', async () => {
+  const { home, repo, quick, check } = await isolated('beads-ui', INSTALLED);
+  planVitest(home, repo, [{ exit: 0 }]);
+  const free = takeSeats(home);
+  const request = { ...quick(1), obligation: 'automatic' };
+  expect(check(request)).toBe(124);
+  free();
+
+  const exit = check(request, { VERIFICATION_RESUBMIT_ID: 'answer-1' });
+
+  expect(exit).toBe(0);
+  expect(runCount(home)).toBe(1);
 }, 60000);

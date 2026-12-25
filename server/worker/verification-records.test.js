@@ -99,6 +99,30 @@ test('sees a wait whose record the host replaces during the lookup', () => {
   expect(waited).toBe(0);
 });
 
+test.each(['bd-release-guard', 'bd-release-tier'])(
+  'sees the wait of the extra dotfiles stage %s',
+  (stage) => {
+    writeRun('run-1/' + stage, {
+      version: 1,
+      at_ms: NOW,
+      workspace: 'beads-ui',
+      run_id: 'run-1/' + stage,
+      target_sha: TARGET,
+      state: 'waiting',
+      since_ms: 1000
+    });
+
+    const waited = sinceSeatWait({
+      workspace: 'beads-ui',
+      run_id: 'run-1',
+      target_sha: TARGET,
+      clock: () => NOW
+    });
+
+    expect(waited).toBe(0);
+  }
+);
+
 test.each([
   ['repo_limit', {}],
   ['capacity', { reason: 'capacity' }],

@@ -167,6 +167,30 @@ describe('timelineEvents', () => {
     );
   });
 
+  test('renders a verify that never got a seat as 보류 with its cause', () => {
+    const mount = document.createElement('div');
+    const events = timelineEvents(
+      [
+        operation({
+          kind: 'verify',
+          state: 'cancelled',
+          cancellation_reason: 'seat_wait_expired',
+          failure: null
+        })
+      ],
+      []
+    );
+
+    render(repoOpsTimelineTemplate({ events, repo: '/repo' }), mount);
+
+    expect(mount.querySelector('.worker-ev__st--warn')?.textContent).toBe(
+      '보류'
+    );
+    expect(mount.querySelector('.worker-ev__why-line')?.textContent).toBe(
+      '자원 대기 만료 · 실행 안 됨'
+    );
+  });
+
   test('never offers a resolve entry on a stopped cleanup row', () => {
     const mount = document.createElement('div');
     const events = timelineEvents([], [cleanup()]);

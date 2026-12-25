@@ -1262,7 +1262,8 @@
  * @property {string} script_mode
  * @property {string} script_blob_sha
  * @property {'queued'|'running'|'succeeded'|'failed'|'retry_pending'|'cancelled'} state
- * @property {'user_request'|'deploy_skipped'|'newer_verify'|'forced_interrupt'} [cancellation_reason] - `forced_interrupt` is a run a forced request ended to go ahead of it (worker-force-api §2); it is never retried automatically.
+ * @property {'user_request'|'deploy_skipped'|'newer_verify'|'forced_interrupt'|'seat_wait_expired'} [cancellation_reason] - `forced_interrupt` is a run a forced request ended to go ahead of it (worker-force-api §2); it is never retried automatically.
+ * `seat_wait_expired` is the hold of a verify whose check never got a seat ({@link heldForSeat}).
  * @property {{at: number, pid: number, started_at: number}} [cancel_request] - A person asked to stop this running invocation (pid, started_at bind it). It forbids the automatic script retry and survives settlement as evidence.
  * @property {true} [deploy_evidence_invalid] - Normalization lost evidence needed by deploy cards.
  * @property {import('./deploy-exclusion.js').DeployReceipt} [deploy_exclusion]
@@ -1287,6 +1288,10 @@
  * @property {string} [retry_of] - The failed record this one re-runs on a
  * person's cleanup retry (UI-btsr §3.2), and part of its operation id. Absent
  * on every other record, so their ids and shapes stay as they were.
+ * @property {string} [resubmit_id] - What one person's retry of a check held
+ * for a seat ({@link heldForSeat}) is known by. The common runner opens the
+ * held request for a value once, so a recovery that sends it again opens
+ * nothing.
  * @property {'base_only'} [target] - A verify of the pinned base alone, with no
  * PR head squashed in (UI-ty6k §3 결정 2). Absent on every other record.
  * @property {RepoOperationRecovery} [recovery]
@@ -1319,7 +1324,8 @@
  * @property {number} [wait_notice_at] - When the one wait notification of a
  * `condition_wait` chain was claimed (dotfiles-rnyd9
  * `first_exit_75_notification`), on the chain head. Absent until then, so a
- * restart or a re-settlement of the same run sends nothing again.
+ * restart or a re-settlement of the same run sends nothing again. A verify held
+ * for a seat claims its one notice here too.
  */
 /**
  * @typedef {Object} DiscardOperation
@@ -1741,6 +1747,7 @@ import {
   isImplementationAttempt,
   isWithdrawnAttempt
 } from '../../app/utils/active-attempts.js';
+import { SEAT_WAIT_EXPIRED } from '../../app/utils/failure-sentences.js';
 import {
   GITHUB_FAILURE_CLASS_LABELS,
   GITHUB_WAIT_POINT_LABELS,
@@ -2383,7 +2390,8 @@ export const REPO_OPERATION_CANCELLATIONS = Object.freeze([
   'user_request',
   'deploy_skipped',
   'newer_verify',
-  'forced_interrupt'
+  'forced_interrupt',
+  SEAT_WAIT_EXPIRED
 ]);
 
 /** @type {ReadonlyArray<InteractiveSession['kind']>} */
@@ -8419,6 +8427,11 @@ function normalizeRepoOperation(value) {
     ...(typeof value.retry_of === 'string' && value.retry_of.length > 0
       ? { retry_of: value.retry_of }
       : {}),
+    ...(value.kind === 'verify' &&
+    typeof value.resubmit_id === 'string' &&
+    value.resubmit_id.length > 0
+      ? { resubmit_id: value.resubmit_id }
+      : {}),
     ...(value.kind === 'verify' && value.target === 'base_only'
       ? { target: /** @type {const} */ ('base_only') }
       : {}),
@@ -10527,6 +10540,21 @@ function withdrawManualDeploy(request, at) {
  */
 export function heldWithoutBead(operation) {
   return !!operation.execution_hold && !!operation.dismissed;
+}
+
+/**
+ * Whether a verify is held because its check never got a seat. It is stored as
+ * a cancel, not as an `execution_hold`: nothing of it can still be running, so
+ * it blocks no other operation, and like every cancel it carries no verdict and
+ * only a person runs it again.
+ *
+ * @param {RepoOperation|null|undefined} operation
+ */
+export function heldForSeat(operation) {
+  return (
+    operation?.state === 'cancelled' &&
+    operation.cancellation_reason === SEAT_WAIT_EXPIRED
+  );
 }
 
 /**
@@ -15787,7 +15815,7 @@ export function createQueueStore(options = {}) {
      * record the coordinator must receive before it asks the runner to spawn.
      *
      * @param {string} workspace
-     * @param {{ operation_id: string, repo_id: string, kind: 'verify'|'deploy'|'job', subjects: { bead_id: string, merged_sha: string }[], effective_base_sha: string, target_base: string, target_sha?: string, target_tree?: string, verify_head_sha?: string, verify_stage?: 'pre_merge'|'post_merge', verify_turn_required?: boolean, verify_wait_timeout_ms?: number, timeout_mode?: 'progress'|'total', timeout_ms?: number, deploy_worktree?: string, script_object_type?: string, script_path?: string, script_mode: string, script_blob_sha: string, attempt_id?: string, source?: 'automatic'|'manual', manual_run_id?: number, manual_request?: string, retry_of?: string, target?: 'base_only', auto_proceed?: true, force_request?: string, pr_verification?: { bead_id: string, binding: import('./pr-verification-display.js').PrVerificationDisplay } }} input
+     * @param {{ operation_id: string, repo_id: string, kind: 'verify'|'deploy'|'job', subjects: { bead_id: string, merged_sha: string }[], effective_base_sha: string, target_base: string, target_sha?: string, target_tree?: string, verify_head_sha?: string, verify_stage?: 'pre_merge'|'post_merge', verify_turn_required?: boolean, verify_wait_timeout_ms?: number, timeout_mode?: 'progress'|'total', timeout_ms?: number, deploy_worktree?: string, script_object_type?: string, script_path?: string, script_mode: string, script_blob_sha: string, attempt_id?: string, source?: 'automatic'|'manual', manual_run_id?: number, manual_request?: string, retry_of?: string, resubmit_id?: string, target?: 'base_only', auto_proceed?: true, force_request?: string, pr_verification?: { bead_id: string, binding: import('./pr-verification-display.js').PrVerificationDisplay } }} input
      * @returns {QueueOpResult}
      */
     ensureRepoOperation(workspace, input) {
@@ -16032,6 +16060,9 @@ export function createQueueStore(options = {}) {
           ...(typeof input.retry_of === 'string' && input.retry_of.length > 0
             ? { retry_of: input.retry_of }
             : {}),
+          ...(input.kind === 'verify' && input.resubmit_id
+            ? { resubmit_id: input.resubmit_id }
+            : {}),
           ...(input.kind === 'verify' && input.target === 'base_only'
             ? { target: /** @type {const} */ ('base_only') }
             : {}),
@@ -16175,6 +16206,41 @@ export function createQueueStore(options = {}) {
         delete operation.execution_hold;
         delete operation.hold_reason;
         delete operation.deploy_launch_requested_at;
+        return true;
+      });
+    },
+
+    /**
+     * Hold a verify whose check never got a seat until a person runs it again
+     * ({@link heldForSeat}). Nothing ran, so it settles no verdict and leaves
+     * the retry record as it was.
+     *
+     * @param {string} workspace
+     * @param {{operation_id: string, attempt_id: string, log_digest: string|null, finished_at: number}} input
+     * @returns {QueueOpResult}
+     */
+    holdRepoOperationForSeat(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        const operation = next.repo_operations[input.operation_id];
+        if (
+          operation?.kind !== 'verify' ||
+          operation.attempt_id !== input.attempt_id ||
+          operation.state !== 'running' ||
+          operation.cancel_request ||
+          operation.superseded_by
+        ) {
+          return false;
+        }
+        operation.state = 'cancelled';
+        operation.cancellation_reason = SEAT_WAIT_EXPIRED;
+        operation.exit_code = 124;
+        operation.signal = null;
+        operation.log_digest = input.log_digest ?? operation.log_digest;
+        operation.finished_at = input.finished_at;
+        operation.process_identity = null;
+        delete operation.patched;
+        delete operation.execution_hold;
+        delete operation.hold_reason;
         return true;
       });
     },
@@ -16712,9 +16778,10 @@ export function createQueueStore(options = {}) {
 
     /**
      * Claim the one wait notification of a `[deploy]` condition-wait chain
-     * (dotfiles-rnyd9) on its head record, before it is sent. Refused when the
-     * record is not a settled `condition_wait` or the claim was already made —
-     * a re-settlement, a restart's second pass, or a repeat exit 75.
+     * (dotfiles-rnyd9) on its head record, or of a verify held for a seat,
+     * before it is sent. Refused when the record is neither or the claim was
+     * already made — a re-settlement, a restart's second pass, or a repeat
+     * exit 75.
      *
      * @param {string} workspace
      * @param {{ operation_id: string }} input
@@ -16725,8 +16792,9 @@ export function createQueueStore(options = {}) {
         const operation = next.repo_operations[input.operation_id];
         if (
           !operation ||
-          operation.state !== 'failed' ||
-          operation.failure?.code !== 'condition_wait' ||
+          (!heldForSeat(operation) &&
+            (operation.state !== 'failed' ||
+              operation.failure?.code !== 'condition_wait')) ||
           typeof operation.wait_notice_at === 'number'
         ) {
           return false;
@@ -23385,9 +23453,22 @@ export function createQueueStore(options = {}) {
               // request on the same authority: a verify that failed since the
               // first click is one the person has now seen, so the click time
               // moves and it runs once more (UI-6i6ws). A duplicate click that
-              // changes nothing else stays the no-op it was.
-              if (clicked_at !== null && changed > 0) {
+              // changes nothing else stays the no-op it was, unless a verify of
+              // this head waits for exactly this click: without it a row that no
+              // completion intent drives could not submit the check again.
+              const held = Object.values(next.repo_operations).some(
+                (operation) =>
+                  heldForSeat(operation) &&
+                  !operation.superseded_by &&
+                  operation.verify_stage === 'pre_merge' &&
+                  operation.verify_head_sha === head_sha.toLowerCase() &&
+                  operation.subjects.some(
+                    (subject) => subject.bead_id === bead_id
+                  )
+              );
+              if (clicked_at !== null && (changed > 0 || held)) {
                 existing.authority.clicked_at = clicked_at;
+                changed += 1;
               }
               granted.set(bead_id, {
                 authority_id: existing.authority.id,
@@ -24564,7 +24645,10 @@ export function createQueueStore(options = {}) {
         if (!applyCompletionPhase(intent, 'holding')) {
           return false;
         }
-        const first_hold = intent.hold?.head_sha !== normalized.head_sha;
+        // A hold nobody was told about, one without a seat, counts as none.
+        const first_hold =
+          intent.hold?.head_sha !== normalized.head_sha ||
+          intent.hold.comment_at === null;
         if (!first_hold && intent.hold) {
           normalized.comment_at = intent.hold.comment_at;
           normalized.verify_repair ??= intent.hold.verify_repair;
