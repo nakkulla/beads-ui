@@ -109,6 +109,35 @@ export function normalizeResolutions(raw) {
 }
 
 /**
+ * The cleanup record of a row that stopped on one repository operation after
+ * the row's completion had already ended, or null.
+ *
+ * A person's cleanup rerun leaves the old terminal in place and writes only
+ * this record, and a base that moved in between starts a run no `retry_of`
+ * chain links to the old one. The times alone tell which failure is current: an
+ * equal time, a record that names two operations, and a time the store could
+ * not read (kept as 0) decide nothing.
+ *
+ * @param {any} queue
+ * @param {string} row
+ * @returns {any}
+ */
+export function cleanupStoppedAgain(queue, row) {
+  const intent = queue?.completion_intents?.[row];
+  const stop = queue?.cleanup_failed?.[row];
+  const ended_at =
+    intent?.phase === 'needs_human' ? intent.terminal_reason?.at : null;
+  return stop?.step === 'repo_operations' &&
+    !stop.deploy_operation_id !== !stop.verify_operation_id &&
+    Number.isFinite(ended_at) &&
+    ended_at > 0 &&
+    Number.isFinite(stop.at) &&
+    stop.at > ended_at
+    ? stop
+    : null;
+}
+
+/**
  * A terminal stage alone never identifies an operation. Resolve via a pinned
  * hold, cleanup receipt, landing or explicit diagnosis request.
  *
@@ -162,7 +191,7 @@ export function resolutionItem(queue, repo, row, stage, early_id = null) {
     ) {
       return null;
     }
-  } else if (terminal?.op_id) {
+  } else if (terminal?.op_id && !cleanupStoppedAgain(queue, row)) {
     const operation = queue.repo_operations[terminal.op_id];
     if (
       !operation ||

@@ -177,6 +177,82 @@ function holdVerify(store) {
   };
 }
 
+/** @typedef {ReturnType<typeof createQueueStore>} Store */
+
+/**
+ * One failed check of the held head. A person's rerun names the forced request
+ * that made it.
+ *
+ * @param {Store} store
+ * @param {string} operation_id
+ * @param {{ retry_of?: string, force_request?: string }} [rerun]
+ */
+function failedCheck(store, operation_id, rerun = {}) {
+  const { head_sha, base_sha } = intent().subject;
+  store.ensureRepoOperation(DRIVER_WS, {
+    operation_id,
+    repo_id: DRIVER_WS,
+    kind: 'verify',
+    subjects: [{ bead_id: 'UI-root', merged_sha: head_sha }],
+    effective_base_sha: base_sha,
+    target_base: 'main',
+    target_sha: head_sha,
+    verify_head_sha: head_sha,
+    verify_stage: 'pre_merge',
+    script_mode: '100755',
+    script_blob_sha: 'c'.repeat(40),
+    ...rerun
+  });
+  const { attempt_id } =
+    store.snapshot(DRIVER_WS).repo_operations[operation_id];
+  store.startRepoOperation(DRIVER_WS, {
+    operation_id,
+    attempt_id,
+    process_identity: { pid: 2, pgid: 2, started_at: 2 },
+    log_path: `/logs/${operation_id}.log`
+  });
+  store.settleRepoOperation(DRIVER_WS, {
+    operation_id,
+    attempt_id,
+    exit_code: 1,
+    signal: null,
+    failure: {
+      code: 'script_failed',
+      fingerprint: '',
+      detail: '',
+      interrupted: false,
+      summary: `${operation_id} said why`
+    }
+  });
+}
+
+/** @param {string} operation_id */
+function gateOf(operation_id) {
+  return holdGate({
+    evidence: {
+      verify: {
+        output_tail: 'build failed',
+        log_path: `/logs/${operation_id}.log`
+      }
+    }
+  });
+}
+
+/**
+ * One pass over the roots, with or without a row in the merge queue.
+ *
+ * @param {ReturnType<typeof createQueueStore>} store
+ * @param {ReturnType<typeof createCompletionActionDriver>} driver
+ */
+function offQueuePass(store, driver) {
+  return createCompletionIntentCoordinator({
+    workspace: DRIVER_WS,
+    store,
+    observe: driver.observe,
+    onAction: driver.onAction
+  }).reconcile();
+}
+
 /** The gate of a PR whose check waits for its landing turn. */
 function deferredGate() {
   return holdGate({
@@ -396,6 +472,88 @@ describe('completion verify hold', () => {
     expect(comment).not.toHaveBeenCalled();
     expect(hold).not.toHaveBeenCalled();
     expect(append).not.toHaveBeenCalled();
+  });
+
+  test('announces the check a person ran again once more when it fails on the same commit', async () => {
+    const { store, driver, hold, completionGate } = holdHarness();
+    failedCheck(store, 'verify-one');
+    await driveOnce(store, driver);
+    failedCheck(store, 'verify-again', {
+      retry_of: 'verify-one',
+      force_request: 'person-1'
+    });
+    completionGate.mockResolvedValue(gateOf('verify-again'));
+
+    await driveOnce(store, driver);
+    await driveOnce(store, driver);
+
+    expect(
+      /** @type {any[][]} */ (hold.mock.calls).map(
+        ([input]) => input.reason_detail
+      )
+    ).toEqual(['verify-one said why', 'verify-again said why']);
+  });
+
+  test.each([true, false])(
+    'announces a failed rerun of a held commit without a queue row, also after a restart (auto merge %s)',
+    async (on) => {
+      const { store, driver, hold } = holdHarness();
+      failedCheck(store, 'verify-one');
+      await driveOnce(store, driver);
+      if (!on) {
+        store.toggleAutoMerge(DRIVER_WS, {
+          expected_revision: store.snapshot(DRIVER_WS).revision,
+          on: false
+        });
+        await offQueuePass(store, driver);
+      }
+      failedCheck(store, 'verify-again', {
+        retry_of: 'verify-one',
+        force_request: 'person-1'
+      });
+      const before = hold.mock.calls.length;
+
+      await offQueuePass(store, driver);
+      await offQueuePass(store, driver);
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-hold-rerun-'));
+      tmp_dirs.push(dir);
+      const file = path.join(dir, 'queue.json');
+      fs.writeFileSync(file, JSON.stringify(store.snapshot(DRIVER_WS)));
+      const restarted = createQueueStore({ filePathFor: () => file });
+      await offQueuePass(
+        restarted,
+        actionDriver(restarted, {
+          prActions: { completionGate: async () => gateOf('verify-again') },
+          bd: { comment: commentSpy() },
+          notify: { hold }
+        })
+      );
+
+      expect(before).toBe(1);
+      expect(hold).toHaveBeenCalledTimes(2);
+      expect(hold).toHaveBeenLastCalledWith(
+        expect.objectContaining({ reason_detail: 'verify-again said why' })
+      );
+      expect(
+        restarted.snapshot(DRIVER_WS).completion_intents['UI-root']
+      ).toMatchObject({
+        phase: on ? 'holding' : 'paused',
+        hold: { operation_id: 'verify-again' }
+      });
+    }
+  );
+
+  test('stays silent when the same commit is checked again without a person', async () => {
+    const { store, driver, hold, completionGate } = holdHarness();
+    failedCheck(store, 'verify-one');
+    await driveOnce(store, driver);
+    failedCheck(store, 'verify-again', { retry_of: 'verify-one' });
+    completionGate.mockResolvedValue(gateOf('verify-again'));
+
+    await driveOnce(store, driver);
+    await offQueuePass(store, driver);
+
+    expect(hold).toHaveBeenCalledTimes(1);
   });
 
   test.each([
@@ -1854,6 +2012,33 @@ describe('verify-failure hold conversation (UI-gske §3.5)', () => {
       );
     }
   );
+
+  test('announces an auto reverify once when a person ran the same check again', async () => {
+    const { store, driver, hold } = holdHarness();
+    failedCheck(store, 'verify-one');
+    await driveOnce(store, driver);
+    const { restarted, basis } = storeWithReverifyUse(store);
+    restarted.enqueueAutoReverify(DRIVER_WS, 'UI-root', basis, 'main');
+    failedCheck(restarted, 'verify-again', {
+      retry_of: 'verify-one',
+      force_request: 'person-1'
+    });
+    const next = actionDriver(restarted, {
+      prActions: { completionGate: async () => gateOf('verify-again') },
+      bd: { comment: commentSpy() },
+      notify: { hold }
+    });
+
+    await driveOnce(restarted, next);
+    await offQueuePass(restarted, next);
+    await settleLaunches();
+
+    expect(
+      restarted.snapshot(DRIVER_WS).completion_intents['UI-root']
+        .reverify_results
+    ).toMatchObject([{ outcome: 'held' }]);
+    expect(hold).toHaveBeenCalledTimes(2);
+  });
 
   test('announces no failure when the check of an auto reverify never got a seat', async () => {
     const conversation = makeConversation();
@@ -7842,6 +8027,29 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
     expect(h.hold).toHaveBeenCalledTimes(1);
     expect(h.comment).toHaveBeenCalledTimes(1);
     expect(h.conversation.launchForBead).toHaveBeenCalledTimes(1);
+  });
+
+  test('announces the wait return once when the check a person ran again failed meanwhile', async () => {
+    const h = await reverifyWithLiveLink();
+    await driveOnce(h.store, h.driver);
+    const parked = rootIntent(h).phase;
+    failedCheck(h.store, 'verify-again', {
+      retry_of: 'verify-one',
+      force_request: 'person-1'
+    });
+    h.issues['UI-fix1'] = { id: 'UI-fix1', status: 'closed' };
+
+    await h.driver.onIssuesChanged();
+    await settle();
+    await coordinatorOver(h).reconcile();
+    await settle();
+
+    expect(parked).toBe('waiting_followup');
+    expect(rootIntent(h)).toMatchObject({
+      phase: 'holding',
+      hold: { operation_id: 'verify-again' }
+    });
+    expect(h.hold).toHaveBeenCalledTimes(1);
   });
 
   test('parks a red-base failure in waiting_followup while a linked follow-up is live', async () => {

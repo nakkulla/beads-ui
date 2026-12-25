@@ -40,6 +40,7 @@ import {
 } from './foreign-handoff.js';
 import { FOREIGN_HANDOFF_CLASS } from './foreign-target.js';
 import { GH_CALL_TIMEOUT_MS } from './gh.js';
+import { failedPersonRerun, personRanAgain } from './halt-actions-rerun.js';
 import { hubWindowPending } from './hub-attempt.js';
 import { isPrHoldReason, prHoldOf } from './merge-gate.js';
 import { VERIFY_REPAIR_CAP } from './merge-queue.js';
@@ -869,7 +870,7 @@ function decideFollowupWait(intent, fact) {
  * `receipt_unbacked`/`review_receipt_missing` are exactly how the surviving
  * metadata-watch and automatic-review lanes are entered.
  *
- * @typedef {{ kind: 'gate'|'hold'|'enter_cleanup'|'resume_intent'|'merge_subject'|'retry_cleanup'|'reconcile_op'|'resume_metadata_check'|'retry_failed_op'|'check_followup'|'observe_hold_links'|'launch_hold_return'|'cancel_reverify'|'pause'|'needs_human'|'announce_end'|'end_retries'|'complete'|'github_wait'|'leave_queue', fact?: ObservedCompletionFact, reason?: string, terminal?: boolean }} CompletionAction
+ * @typedef {{ kind: 'gate'|'hold'|'enter_cleanup'|'resume_intent'|'merge_subject'|'retry_cleanup'|'reconcile_op'|'resume_metadata_check'|'retry_failed_op'|'check_followup'|'observe_hold_links'|'launch_hold_return'|'hold_rerun'|'cancel_reverify'|'pause'|'needs_human'|'announce_end'|'end_retries'|'complete'|'github_wait'|'leave_queue', fact?: ObservedCompletionFact, reason?: string, terminal?: boolean }} CompletionAction
  */
 
 /**
@@ -1251,6 +1252,23 @@ export function createCompletionIntentCoordinator(deps) {
         String(end.reason).startsWith('retry_exhausted:')
       ) {
         await onAction(root_bead_id, { kind: 'announce_end' }, intent);
+      }
+      // A check a person ran again for a held head, whether merging is on or
+      // off (UI-n22x). A root in the queue has its gate for this.
+      if (
+        (intent?.phase === 'holding' || intent?.phase === 'paused') &&
+        !intent.worker_decision &&
+        !queue.merge_queue?.some(
+          (/** @type {any} */ entry) => entry.bead_id === root_bead_id
+        ) &&
+        failedPersonRerun(
+          queue.repo_operations ?? {},
+          intent.hold?.operation_id
+        ) !== null
+      ) {
+        await onAction(root_bead_id, { kind: 'hold_rerun' }, intent);
+        queue = deps.store.snapshot(workspace);
+        intents = queue.completion_intents;
       }
     }
     if (deps.recoverConflict) {
@@ -3786,15 +3804,47 @@ export function createCompletionActionDriver(deps) {
   }
 
   /**
-   * @typedef {{ head_sha: string, base_sha: string|null, reason: string, operation_id: string|null, log_path: string|null, summary: string|null, verify_repair?: string, reverify_cancelled?: boolean }} HoldInput
+   * @typedef {{ head_sha: string, base_sha: string|null, reason: string, operation_id: string|null, log_path: string|null, summary: string|null, verify_repair?: string, reverify_cancelled?: boolean, rerun?: boolean }} HoldInput
+   * `rerun` renews the hold of a root that is out of the queue, paused ones
+   * included.
    */
+
+  /**
+   * Send the one `⏸️ 머지 보류` push of a hold. Fire-and-forget: the hold is
+   * already written.
+   *
+   * @param {string} root_bead_id
+   * @param {any} intent
+   * @param {any} hold
+   */
+  function pushHold(root_bead_id, intent, hold) {
+    if (typeof failure_notify?.hold !== 'function') {
+      return;
+    }
+    try {
+      Promise.resolve(
+        failure_notify.hold({
+          bead_id: root_bead_id,
+          failure_class: PRE_MERGE_HOLD_NOTIFY_LABEL,
+          reason: hold.reason,
+          reason_detail: hold.summary,
+          next_action: '수정 커밋 push(자동 재검증) 또는 [세션에서 이어가기]',
+          pr_url: intent.subject.pr_url,
+          repo: deps.repo ?? null
+        })
+      ).catch((err) => log('hold notify failed for %s: %o', root_bead_id, err));
+    } catch (err) {
+      log('hold notify failed for %s: %o', root_bead_id, err);
+    }
+  }
 
   /**
    * Write one verify-failure hold and, the first time for its head, announce
    * it: one timeline line, one Bead comment, one `⏸️ 머지 보류` push and the
    * conversation (UI-gske §3.5). Every hold goes through here — a gate
    * verdict and each end of a red-base wait alike — so the hold-entry
-   * announcement stays exactly what it was (UI-ty6k §3, `first_hold`).
+   * announcement stays exactly what it was (UI-ty6k §3, `first_hold`). The same
+   * head held again by a check a person ran again gets the push alone.
    *
    * @param {string} root_bead_id
    * @param {HoldInput} input
@@ -3815,7 +3865,13 @@ export function createCompletionActionDriver(deps) {
       current.hold.head_sha !== head_sha ||
       current.hold.comment_at === null;
     const at = now();
-    const operation_id = input.operation_id;
+    // A check a person ran again can fail while the root waits elsewhere. The
+    // hold names that last run, so it is not announced apart from this one. A
+    // Worker that decides for itself tells nobody and counts its own runs.
+    const rerun_id = current.worker_decision
+      ? null
+      : failedPersonRerun(queue.repo_operations ?? {}, input.operation_id);
+    const operation_id = rerun_id ?? input.operation_id;
     const hold = {
       class: /** @type {const} */ ('pre_merge_hold'),
       cause: /** @type {const} */ ('verify_failure'),
@@ -3826,7 +3882,9 @@ export function createCompletionActionDriver(deps) {
           : queue.repo_operations?.[operation_id]?.failure?.summary) ??
         input.summary,
       operation_id,
-      log_path: input.log_path,
+      log_path: rerun_id
+        ? queue.repo_operations[rerun_id].log_path
+        : input.log_path,
       head_sha,
       base_sha: input.base_sha,
       ...(input.verify_repair ? { verify_repair: input.verify_repair } : {}),
@@ -3837,7 +3895,8 @@ export function createCompletionActionDriver(deps) {
       root_bead_id,
       hold,
       repair_attempt_id,
-      reverify_cancelled: input.reverify_cancelled
+      reverify_cancelled: input.reverify_cancelled,
+      rerun: input.rerun
     });
     if (!written.ok) {
       return;
@@ -3870,6 +3929,23 @@ export function createCompletionActionDriver(deps) {
       return;
     }
     if (!first_hold) {
+      if (
+        personRanAgain(
+          queue.repo_operations ?? {},
+          current.hold.operation_id,
+          operation_id
+        )
+      ) {
+        // What a person asked for stopped again (UI-n22x). The hold names this
+        // run from now on, so the next look at it says nothing.
+        recordTimeline(
+          root_bead_id,
+          'merge_step',
+          `hold-rerun:${operation_id}`,
+          `머지 보류 — 다시 실행한 검증 실패 · ${hold.reason}`
+        );
+        pushHold(root_bead_id, current, hold);
+      }
       return;
     }
     recordTimeline(
@@ -3882,30 +3958,44 @@ export function createCompletionActionDriver(deps) {
       root_bead_id,
       completionHoldComment(current, queue, hold)
     );
-    if (typeof failure_notify?.hold === 'function') {
-      try {
-        Promise.resolve(
-          failure_notify.hold({
-            bead_id: root_bead_id,
-            failure_class: PRE_MERGE_HOLD_NOTIFY_LABEL,
-            reason: hold.reason,
-            reason_detail: hold.summary,
-            next_action: '수정 커밋 push(자동 재검증) 또는 [세션에서 이어가기]',
-            pr_url: current.subject.pr_url,
-            repo: deps.repo ?? null
-          })
-        ).catch((err) =>
-          log('hold notify failed for %s: %o', root_bead_id, err)
-        );
-      } catch (err) {
-        log('hold notify failed for %s: %o', root_bead_id, err);
-      }
-    }
+    pushHold(root_bead_id, current, hold);
     if (hold.cause === 'verify_failure') {
       launchHoldReturn(root_bead_id).catch((err) => {
         log('hold conversation launch failed for %s: %o', root_bead_id, err);
       });
     }
+  }
+
+  /**
+   * Hold a root again on the failed check a person had asked for (UI-n22x). The
+   * root left the merge queue with its first hold, so no gate looks at it and
+   * only the operation says that the rerun is over.
+   *
+   * @param {string} root_bead_id
+   */
+  function holdFailedRerun(root_bead_id) {
+    const queue = deps.store.snapshot(deps.workspace);
+    const intent = queue.completion_intents[root_bead_id];
+    const operation_id = failedPersonRerun(
+      queue.repo_operations,
+      intent?.hold?.operation_id
+    );
+    const operation = operation_id && queue.repo_operations[operation_id];
+    if (
+      !operation ||
+      !operation.verify_head_shas.includes(intent.hold.head_sha)
+    ) {
+      return;
+    }
+    writeHold(root_bead_id, {
+      head_sha: intent.hold.head_sha,
+      base_sha: operation.effective_base_sha,
+      reason: operation.failure?.code || 'verify_failed',
+      operation_id,
+      log_path: operation.log_path,
+      summary: null,
+      rerun: true
+    });
   }
 
   /**
@@ -3961,25 +4051,7 @@ export function createCompletionActionDriver(deps) {
       root_bead_id,
       completionHoldComment(current, queue, hold)
     );
-    if (typeof failure_notify?.hold === 'function') {
-      try {
-        Promise.resolve(
-          failure_notify.hold({
-            bead_id: root_bead_id,
-            failure_class: PRE_MERGE_HOLD_NOTIFY_LABEL,
-            reason: hold.reason,
-            reason_detail: hold.summary,
-            next_action: '수정 커밋 push(자동 재검증) 또는 [세션에서 이어가기]',
-            pr_url: current.subject.pr_url,
-            repo: deps.repo ?? null
-          })
-        ).catch((err) =>
-          log('hold exit notify failed for %s: %o', root_bead_id, err)
-        );
-      } catch (err) {
-        log('hold exit notify failed for %s: %o', root_bead_id, err);
-      }
-    }
+    pushHold(root_bead_id, current, hold);
     launchHoldReturn(root_bead_id).catch((err) => {
       log('hold return launch failed for %s: %o', root_bead_id, err);
     });
@@ -5426,6 +5498,10 @@ export function createCompletionActionDriver(deps) {
     }
     if (action.kind === 'cancel_reverify') {
       cancelReverify(root_bead_id, action.reason ?? AUTO_REVERIFY_CANCELLED);
+      return;
+    }
+    if (action.kind === 'hold_rerun') {
+      holdFailedRerun(root_bead_id);
       return;
     }
     const fact = action.fact || facts.get(root_bead_id) || { state: 'waiting' };

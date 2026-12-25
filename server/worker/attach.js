@@ -1466,6 +1466,17 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       latestImplementationAttempts(
         runtime.queueStore.snapshot(workspace_root).attempts
       ).get(id),
+    queue: () => runtime.queueStore.snapshot(workspace_root),
+    facts: (bead_id) => ({
+      repo,
+      foreign:
+        runtime.prObservations.get(keyFor(workspace_root), bead_id)?.foreign ??
+        null
+    }),
+    humanWait: (bead_id) =>
+      runtime.humanWaitStore.blocks(keyFor(workspace_root), bead_id),
+    ownerRefusal: (bead_id) =>
+      workerSessionOwnerRefusal(workspace_root, bead_id),
     notifier: historyFeed.withNotifier(notifier),
     feed: historyFeed
   });
@@ -2161,6 +2172,8 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     getClientCount: () => 1,
     onTick: () => {
       const ws_key = keyFor(workspace_root);
+      // Ahead of the delivery, which carries what this writes to the hub.
+      noticeOwner.observe();
       void workerDelivery
         .refresh()
         .catch(() => log('Worker delivery status unavailable'));
@@ -4006,6 +4019,14 @@ async function startMigratedAttachment(att, key, start_pr_poller) {
   }
   // Before anything below can hold or resume an attempt.
   att.startProviderNotices?.();
+  // The halts are read off the migrated queue (UI-n22x).
+  att.noticeOwner?.start((listener) =>
+    onQueueChanged((changed) => {
+      if (keyFor(changed) === key) {
+        listener();
+      }
+    })
+  );
   await retireRepairLanes(att, key);
   await retireKindAttempts(att, key);
   try {

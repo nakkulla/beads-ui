@@ -65,6 +65,7 @@ import {
 import { conditionWaitPolicy } from './repo-operation-policy.js';
 import {
   bridgeProjection,
+  cleanupStoppedAgain,
   currentResolutionItem,
   remainingDeployBlock,
   resolutionItem,
@@ -858,7 +859,9 @@ function cleanupFailureContext(cleanup) {
  * The order is most-terminal first. A ladder step's failure writes BOTH a
  * `cleanup_failed` record and — once the ladder is spent — a `needs_human`
  * completion terminal; the terminal is the wall the person actually hit, and
- * the cleanup record is the cursor position on the way there. A bead with
+ * the cleanup record is the cursor position on the way there. A cleanup that
+ * stopped again on a repository operation after that terminal is the newer
+ * wall, and its own record speaks ({@link cleanupStoppedAgain}). A bead with
  * neither is not a failure row at all, and the caller refuses the click rather
  * than starting a session that could not say what it is for.
  *
@@ -1112,6 +1115,10 @@ function baseFailureContext(queue, bead_id, foreign) {
         : {}),
       exit: 'fix_commit_push'
     };
+  }
+  const stopped_again = cleanupStoppedAgain(queue, bead_id);
+  if (stopped_again) {
+    return cleanupFailureContext(stopped_again);
   }
   if (intent && intent.phase === 'needs_human') {
     const terminal = intent.terminal_reason || null;
@@ -1601,6 +1608,110 @@ export function interactiveTmuxSessionName(getConfig, log) {
 }
 
 /**
+ * Whether a failure's conversation is the repository's shared one rather than
+ * the row's own. A foreign handoff can share the cleanup's stage.
+ *
+ * @param {ResolveFailureContext} failure
+ */
+function opensShared(failure) {
+  return (
+    ['verify', 'repo_operations', 'deploy', 'deployment_request'].includes(
+      failure.stage ?? ''
+    ) && failure.failure_class !== FOREIGN_HANDOFF_NOTIFY_LABEL
+  );
+}
+
+/**
+ * An ordinary cleanup stop without a repository operation, which keeps its
+ * original path although its stage reads like a shared one.
+ *
+ * @param {any} queue
+ * @param {string} row
+ * @param {ResolveFailureContext} failure
+ */
+function cleanupWithoutOperation(queue, row, failure) {
+  const stop = queue.cleanup_failed[row];
+  return (
+    failure.stage === 'repo_operations' &&
+    !queue.completion_intents[row]?.terminal_reason?.op_id &&
+    !stop?.deploy_operation_id &&
+    !stop?.verify_operation_id &&
+    !landingDeployFailure(queue, row) &&
+    failure.failure_class === CLEANUP_INTERRUPTION_NOTIFY_LABEL
+  );
+}
+
+/**
+ * The failures of a group that still stand, oldest first.
+ *
+ * @param {import('./queue-store.js').Queue} queue
+ * @param {import('./repo-resolution.js').RepoResolution} group
+ */
+function pendingFailures(queue, group) {
+  return group.pending.filter(
+    (item) =>
+      !group.active?.closed.includes(item.row) &&
+      currentResolutionItem(queue, group, item)
+  );
+}
+
+/**
+ * Whether something already stands where a window for `item` would open: the
+ * group's own opening, a window from before the groups, another conversation of
+ * the row, or a failure that came first.
+ *
+ * @param {import('./queue-store.js').Queue} queue
+ * @param {Pick<import('./repo-resolution.js').RepoResolution, 'active'|'pending'>} group
+ * @param {import('./repo-resolution.js').ResolutionItem} item
+ */
+function openingPlace(queue, group, item) {
+  const windows = Object.values(queue.interactive_sessions);
+  const other_owner = windows.some(
+    (record) =>
+      record.kind !== 'resolve' &&
+      record.bead_id === item.row &&
+      record.settled_at === null
+  );
+  const legacy = windows.find((record) => {
+    if (record.kind !== 'resolve') {
+      return false;
+    }
+    if (record.bead_id === item.row && record.settled_at === null) {
+      return true;
+    }
+    if (record.shared_kind) {
+      return false;
+    }
+    const key = record.bead_id;
+    const old = repoOperationIdOf(key);
+    const stop = queue.cleanup_failed[key];
+    const operation_id =
+      old ||
+      stop?.deploy_operation_id ||
+      stop?.verify_operation_id ||
+      landingDeployFailure(queue, key)?.operation_id;
+    return operation_id
+      ? queue.repo_operations[operation_id]?.kind === item.kind
+      : (item.kind === 'verify' && verifyHoldOf(queue, key) !== null) ||
+          (item.kind === 'deploy' &&
+            [
+              LANDING_FAILURE_CLASS,
+              MANUAL_DEPLOY_FAILURE_CLASS,
+              '배포 실패'
+            ].includes(record.failure_class || ''));
+  });
+  const taken =
+    !!group.active ||
+    !!legacy ||
+    other_owner ||
+    Object.values(queue.repo_resolutions).some(
+      (other) => other.kind !== item.kind && other.active?.item.row === item.row
+    ) ||
+    group.pending[0]?.pin !== item.pin;
+  return { taken, legacy };
+}
+
+/**
  * Build the resolution-session launcher.
  *
  * @param {ResolveSessionDeps} deps
@@ -1951,18 +2062,6 @@ export function createResolveSession(deps) {
   }
 
   /**
-   * @param {import('./queue-store.js').Queue} queue
-   * @param {import('./repo-resolution.js').RepoResolution} group
-   */
-  function pendingFailures(queue, group) {
-    return group.pending.filter(
-      (item) =>
-        !group.active?.closed.includes(item.row) &&
-        currentResolutionItem(queue, group, item)
-    );
-  }
-
-  /**
    * @param {string} workspace
    * @param {any} bridge
    */
@@ -2038,10 +2137,7 @@ export function createResolveSession(deps) {
       !store?.snapshot ||
       !store.saveResolution ||
       !failure.stage ||
-      !['verify', 'repo_operations', 'deploy', 'deployment_request'].includes(
-        failure.stage
-      ) ||
-      failure.failure_class === FOREIGN_HANDOFF_NOTIFY_LABEL
+      !opensShared(failure)
     ) {
       return null;
     }
@@ -2077,19 +2173,9 @@ export function createResolveSession(deps) {
       tmux_window: record?.tmux_window || null
     });
     if (!requested) {
-      // An ordinary cleanup stop without a repository operation keeps its original path.
-      const stop = queue.cleanup_failed[row];
-      if (
-        failure.stage === 'repo_operations' &&
-        !queue.completion_intents[row]?.terminal_reason?.op_id &&
-        !stop?.deploy_operation_id &&
-        !stop?.verify_operation_id &&
-        !landingDeployFailure(queue, row) &&
-        failure.failure_class === CLEANUP_INTERRUPTION_NOTIFY_LABEL
-      ) {
-        return null;
-      }
-      return refused('resolution_target_unconfirmed');
+      return cleanupWithoutOperation(queue, row, failure)
+        ? null
+        : refused('resolution_target_unconfirmed');
     }
     const prior = queue.repo_resolutions[requested.kind];
     if (prior && prior.repo !== repo) {
@@ -2221,51 +2307,8 @@ export function createResolveSession(deps) {
     if (!registered) {
       group.pending.push(requested);
     }
-    const windows = Object.values(latest.interactive_sessions);
-    const other_owner = windows.some(
-      (record) =>
-        record.kind !== 'resolve' &&
-        record.bead_id === row &&
-        record.settled_at === null
-    );
-    const legacy = windows.find((record) => {
-      if (record.kind !== 'resolve') {
-        return false;
-      }
-      if (record.bead_id === row && record.settled_at === null) {
-        return true;
-      }
-      if (record.shared_kind) {
-        return false;
-      }
-      const key = record.bead_id;
-      const old = repoOperationIdOf(key);
-      const stop = latest.cleanup_failed[key];
-      const operation_id =
-        old ||
-        stop?.deploy_operation_id ||
-        stop?.verify_operation_id ||
-        landingDeployFailure(latest, key)?.operation_id;
-      return operation_id
-        ? latest.repo_operations[operation_id]?.kind === item.kind
-        : (item.kind === 'verify' && verifyHoldOf(latest, key) !== null) ||
-            (item.kind === 'deploy' &&
-              [
-                LANDING_FAILURE_CLASS,
-                MANUAL_DEPLOY_FAILURE_CLASS,
-                '배포 실패'
-              ].includes(record.failure_class || ''));
-    });
-    if (
-      existing ||
-      legacy ||
-      other_owner ||
-      Object.values(latest.repo_resolutions).some(
-        (other) => other.kind !== item.kind && other.active?.item.row === row
-      ) ||
-      group.pending[0]?.pin !== item.pin ||
-      (automatic && group.blocked)
-    ) {
+    const { taken, legacy } = openingPlace(latest, group, item);
+    if (taken || (automatic && group.blocked)) {
       if (
         (!registered || joined) &&
         !store.saveResolution(workspace, group, latest.revision)
@@ -2896,6 +2939,169 @@ function newConversation(failure, verify_hold = null) {
  */
 
 /**
+ * @param {string} reason
+ * @returns {AutoLaunchOutcome}
+ */
+function notLaunched(reason) {
+  return {
+    session: 'not_launched',
+    reason,
+    tmux_session: null,
+    tmux_window: null
+  };
+}
+
+/**
+ * The gate a row's existing records put before a launch, or null.
+ *
+ * @param {any} queue
+ * @param {string} row_key
+ * @returns {AutoLaunchOutcome|null}
+ */
+function rowGate(queue, row_key) {
+  const operation_id = repoOperationIdOf(row_key);
+  const operation =
+    operation_id !== null ? queue.repo_operations?.[operation_id] : null;
+  const repair_wait =
+    queue.fix_waits?.[row_key] ||
+    (operation_id !== null
+      ? Object.entries(queue.fix_waits || {}).find(([key, value]) => {
+          const row = /** @type {import('./queue-store.js').FixWait} */ (value);
+          const repaired =
+            queue.repo_operations?.[repoOperationIdOf(key) || ''];
+          return (
+            repoOperationIdOf(key) !== null &&
+            repaired?.repo_id === operation?.repo_id &&
+            repaired?.kind === operation?.kind &&
+            ['waiting', 'rerunning'].includes(row.state) &&
+            // Checks fail independently: a repair speaks for its own rerun
+            // and for the same failure, never for another one.
+            (operation?.kind !== 'verify' ||
+              row.rerun_operation_id === operation_id ||
+              (!!row.rerun_request_id &&
+                manualVerifyOperationId(
+                  operation.repo_id,
+                  row.rerun_request_id
+                ) === operation_id) ||
+              row.failure_identity ===
+                operationIncidentFingerprint(
+                  row.failure_repo || operation.repo_id,
+                  operation
+                ))
+          );
+        })?.[1]
+      : null);
+  if (['waiting', 'rerunning'].includes(repair_wait?.state)) {
+    return notLaunched('fix_wait');
+  }
+  const records = Object.values(queue?.interactive_sessions || {}).filter(
+    (/** @type {any} */ record) =>
+      record?.bead_id === row_key && record.settled_at === null
+  );
+  if (records.some((record) => holdsHandoffReservation(record))) {
+    return notLaunched('handoff_pending');
+  }
+  const live = records.find(
+    (/** @type {any} */ record) => record.state === 'live'
+  );
+  return live
+    ? {
+        session: 'already_running',
+        reason: null,
+        tmux_session: live.tmux_session ?? null,
+        tmux_window: live.tmux_window ?? null,
+        ...(live.provider === 'codex' &&
+        live.mode === 'fork' &&
+        live.session_id === null
+          ? {
+              startup: {
+                state: /** @type {const} */ ('unconfirmed'),
+                reason: 'already_running_unverified'
+              }
+            }
+          : {})
+      }
+    : null;
+}
+
+/**
+ * Whether the launcher would open a window on this Bead's present failure now.
+ * It reads one snapshot and changes nothing (UI-n22x), with the very checks
+ * the automatic launch makes before it reserves a place, except the
+ * repository's own switch for opening them unasked: a person asks here.
+ *
+ * `failure` is what to hand to `resolve` for that window. `beads` are the issues
+ * the conversation would be about, and `operation_id` the failed run it would
+ * name, when the failure is one of a repository.
+ *
+ * @param {import('./queue-store.js').Queue} queue
+ * @param {string} repo
+ * @param {string} bead_id
+ * @param {any} [foreign] - As in {@link resolveFailureContext}.
+ * @returns {{ ok: true, failure: ResolveFailureContext, beads: string[], operation_id: string|null }|{ ok: false, reason: string }}
+ */
+export function failureOpening(queue, repo, bead_id, foreign = null) {
+  const gate = rowGate(queue, bead_id);
+  if (gate) {
+    return { ok: false, reason: gate.reason ?? gate.session };
+  }
+  if (
+    queue.completion_intents[bead_id]?.worker_decision &&
+    !verificationStop(queue, bead_id)
+  ) {
+    return { ok: false, reason: 'technical_wait' };
+  }
+  const failure = resolveFailureContext(queue, bead_id, foreign, repo);
+  if (!failure) {
+    return { ok: false, reason: 'no_terminal_failure' };
+  }
+  const alone = {
+    ok: /** @type {const} */ (true),
+    failure,
+    beads: [bead_id],
+    operation_id: null
+  };
+  if (!opensShared(failure)) {
+    return alone;
+  }
+  const root = resolutionRoot(repo);
+  const item = resolutionItem(queue, root, bead_id, failure.stage ?? '', null);
+  if (!item) {
+    return cleanupWithoutOperation(queue, bead_id, failure)
+      ? alone
+      : { ok: false, reason: 'resolution_target_unconfirmed' };
+  }
+  const prior = queue.repo_resolutions?.[item.kind];
+  if (prior && prior.repo !== root) {
+    return { ok: false, reason: 'resolution_owner_unconfirmed' };
+  }
+  if (prior?.active) {
+    return { ok: false, reason: 'resolution_active' };
+  }
+  if (prior?.blocked) {
+    return { ok: false, reason: 'resolution_blocked' };
+  }
+  const pending = prior ? pendingFailures(queue, prior) : [];
+  const queued = pending.some((entry) => entry.id === item.id);
+  if (!queued && prior?.history.some((entry) => entry.item.id === item.id)) {
+    return { ok: false, reason: 'resolution_handled' };
+  }
+  const { taken } = openingPlace(
+    queue,
+    { active: null, pending: queued ? pending : [...pending, item] },
+    item
+  );
+  return taken
+    ? { ok: false, reason: 'resolution_pending' }
+    : {
+        ok: true,
+        failure,
+        beads: item.beads,
+        operation_id: item.operation_id
+      };
+}
+
+/**
  * Build the automatic failure-conversation launch (UI-jbl1 §3.1): the SAME
  * resolution launcher a `[세션에서 이어가기]` click reaches, called once per
  * terminal failure by the coordinator that wrote it, in the detached
@@ -2945,94 +3151,6 @@ export function createFailureConversationLauncher(deps) {
       log('conversation switch read failed: %o', err);
       return false;
     }
-  }
-
-  /**
-   * @param {string} reason
-   * @returns {AutoLaunchOutcome}
-   */
-  function notLaunched(reason) {
-    return {
-      session: 'not_launched',
-      reason,
-      tmux_session: null,
-      tmux_window: null
-    };
-  }
-
-  /**
-   * The gate a row's existing records put before a launch, or null.
-   *
-   * @param {any} queue
-   * @param {string} row_key
-   * @returns {AutoLaunchOutcome|null}
-   */
-  function rowGate(queue, row_key) {
-    const operation_id = repoOperationIdOf(row_key);
-    const operation =
-      operation_id !== null ? queue.repo_operations?.[operation_id] : null;
-    const repair_wait =
-      queue.fix_waits?.[row_key] ||
-      (operation_id !== null
-        ? Object.entries(queue.fix_waits || {}).find(([key, value]) => {
-            const row = /** @type {import('./queue-store.js').FixWait} */ (
-              value
-            );
-            const repaired =
-              queue.repo_operations?.[repoOperationIdOf(key) || ''];
-            return (
-              repoOperationIdOf(key) !== null &&
-              repaired?.repo_id === operation?.repo_id &&
-              repaired?.kind === operation?.kind &&
-              ['waiting', 'rerunning'].includes(row.state) &&
-              // Checks fail independently: a repair speaks for its own rerun
-              // and for the same failure, never for another one.
-              (operation?.kind !== 'verify' ||
-                row.rerun_operation_id === operation_id ||
-                (!!row.rerun_request_id &&
-                  manualVerifyOperationId(
-                    operation.repo_id,
-                    row.rerun_request_id
-                  ) === operation_id) ||
-                row.failure_identity ===
-                  operationIncidentFingerprint(
-                    row.failure_repo || operation.repo_id,
-                    operation
-                  ))
-            );
-          })?.[1]
-        : null);
-    if (['waiting', 'rerunning'].includes(repair_wait?.state)) {
-      return notLaunched('fix_wait');
-    }
-    const records = Object.values(queue?.interactive_sessions || {}).filter(
-      (/** @type {any} */ record) =>
-        record?.bead_id === row_key && record.settled_at === null
-    );
-    if (records.some((record) => holdsHandoffReservation(record))) {
-      return notLaunched('handoff_pending');
-    }
-    const live = records.find(
-      (/** @type {any} */ record) => record.state === 'live'
-    );
-    return live
-      ? {
-          session: 'already_running',
-          reason: null,
-          tmux_session: live.tmux_session ?? null,
-          tmux_window: live.tmux_window ?? null,
-          ...(live.provider === 'codex' &&
-          live.mode === 'fork' &&
-          live.session_id === null
-            ? {
-                startup: {
-                  state: /** @type {const} */ ('unconfirmed'),
-                  reason: 'already_running_unverified'
-                }
-              }
-            : {})
-        }
-      : null;
   }
 
   /**

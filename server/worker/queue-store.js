@@ -24608,10 +24608,12 @@ export function createQueueStore(options = {}) {
     },
 
     /**
-     * Release the queue position while preserving a per-head hold claim.
+     * Release the queue position while preserving a per-head hold claim. With
+     * `rerun` the hold is renewed by the check a person ran again (UI-n22x); a
+     * root paused while merging is off takes that too and stays paused.
      *
      * @param {string} workspace
-     * @param {{ root_bead_id: string, hold: CompletionHold, repair_attempt_id?: string, reverify_cancelled?: boolean }} input
+     * @param {{ root_bead_id: string, hold: CompletionHold, repair_attempt_id?: string, reverify_cancelled?: boolean, rerun?: boolean }} input
      * @returns {QueueOpResult & { reverified?: boolean }}
      */
     holdCompletionIntent(workspace, input) {
@@ -24624,6 +24626,11 @@ export function createQueueStore(options = {}) {
         const repair = intent?.subject.pr_url
           ? next.verify_repairs[intent.subject.pr_url]
           : null;
+        const paused =
+          input.rerun === true &&
+          intent?.phase === 'paused' &&
+          !!intent.hold &&
+          intent.hold.head_sha === normalized?.head_sha;
         if (
           !intent ||
           !normalized ||
@@ -24633,7 +24640,8 @@ export function createQueueStore(options = {}) {
           (intent.phase !== 'gating' &&
             intent.phase !== 'holding' &&
             intent.phase !== 'retrying' &&
-            intent.phase !== 'waiting_followup')
+            intent.phase !== 'waiting_followup' &&
+            !paused)
         ) {
           return false;
         }
@@ -24642,7 +24650,7 @@ export function createQueueStore(options = {}) {
           repair.reservation = null;
         }
         intent.auto_resolution = null;
-        if (!applyCompletionPhase(intent, 'holding')) {
+        if (!paused && !applyCompletionPhase(intent, 'holding')) {
           return false;
         }
         // A hold nobody was told about, one without a seat, counts as none.

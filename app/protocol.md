@@ -1728,6 +1728,30 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   again and answers 404 for a receipt it never stored. An accepted answer stays
   `accepted: true` after the resume, unless the hub ended the reservation before
   it was sent.
+- `GET /api/worker/notice-owner/actions?root_dir=&key=` says what a notice
+  without a window asks for and which actions its card would take right now
+  (UI-n22x). `key` is the `refs.notice_key` of its `notice_request`. The query
+  changes nothing. The reply is
+  `{ version: 1, key, state, title, cause, note, next, actions }`. `title` names
+  the step that stopped and `cause` the one line it left. `note` tells how a
+  retry right before this notice ended and why an action is missing. `next` says
+  what happens or what to do when `actions` is empty. Each line is a public one,
+  masked like the channel post, of at most 200 characters or `null`. `actions`
+  holds up to two of `{ id, label, description }` with `id` `retry` or
+  `session`; a run no issue asked for has none. `state` is `open`, or `closed`
+  with no actions and an `outcome`, which is the `reason` below. The caller
+  check is that of `session-reply`: a direct connection from the same host, else
+  403 `unverified_worker`. An unknown key answers 404 `unknown_notice`, and a
+  queue that cannot be read 503.
+- The history writes one `notice_closed` when the halt of such a notice ends,
+  wherever it was handled: `state: 'resolved'`, the issue, `refs.notice_key` and
+  a `reason`. `retried` is a new run of what stopped, told when it starts and
+  not when it ends. `session` is a conversation opened for this very failure,
+  not one for another failure of the repository. `replaced` is another stop of
+  the same issue, and `settled` its end or a stop that is gone. The event is
+  never written without its number, because a reader that finds none would end
+  every open notice of the issue. A notice whose window opened with the failure
+  gets no such event. An open notice is kept for as long as it is open.
 - `worker-attempt-pause` payload: `{ attempt_id, require_durable? }` — pauses
   (⏸) a running attempt while preserving its resumable state. On a closed wait
   whose reserved resume has not started, a plain pause ends the reservation with
