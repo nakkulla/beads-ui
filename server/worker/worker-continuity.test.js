@@ -5032,6 +5032,32 @@ describe('an action chosen in an issue thread (UI-n22x)', () => {
       }
     );
 
+    test('accepts a click that arrives after the same hold opened automatically', async () => {
+      const issue = await haltedIssue('check');
+      const data = issue.click('session');
+      issue.store.recordInteractiveSession(
+        issue.workspace,
+        conversationRecord({
+          bead_id: BEAD,
+          automatic: true,
+          launched_at: Date.now(),
+          failure_class: '머지 전 검증 실패',
+          conversation: {
+            stop: 'verify',
+            verify_hold: { pr_url: PR_URL, head_sha: HEAD_SHA }
+          }
+        })
+      );
+      const before = await issue.att.noticeOwner.actions(issue.key);
+
+      await issue.send(data);
+      const answer = await issue.settled(data);
+
+      expect(before?.state).toBe('open');
+      expect(answer).toEqual({ ...pending(data), accepted: true });
+      expect(issue.terminal.opened).toEqual([]);
+    });
+
     test('is the one already open for this halt', async () => {
       const issue = await haltedIssue('deploy');
       const first = issue.click('session');

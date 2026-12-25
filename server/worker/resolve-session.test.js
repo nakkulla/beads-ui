@@ -1317,6 +1317,7 @@ describe('createResolveSession (UI-jw27 §4)', () => {
     expect(recordInteractiveSession).toHaveBeenCalledExactlyOnceWith(REPO, {
       bead_id: BEAD,
       kind: 'resolve',
+      automatic: false,
       provider: 'claude',
       opening_id: expect.any(String),
       session_id: launch_id,
@@ -3508,6 +3509,82 @@ describe('remaining deployment failures in the situation (UI-43ls)', () => {
       block: start < 0 ? null : situation.slice(start + 1)
     };
   }
+
+  test('opens one detached deployment conversation for a person beside a finished implementation', async () => {
+    const root = fs.realpathSync(codex_home);
+    const file = queueFilePath(root);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const bead_id = 'UI-open';
+    const attempt_id = 'UI-open-1';
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        repo_ops_auto_resolve: true,
+        repo_operations: { open: deploy('open', bead_id, at(59)) },
+        cleanup_failed: {
+          [bead_id]: {
+            step: 'repo_operations',
+            reason: 'script_failed',
+            at: at(59),
+            deploy_operation_id: 'open'
+          }
+        },
+        attempts: {
+          [attempt_id]: {
+            attempt_id,
+            bead_id,
+            status: 'done',
+            repo: root,
+            started_at: 1,
+            finished_at: 5
+          }
+        },
+        interactive_sessions: {
+          [bead_id + ':session_lane']: {
+            bead_id,
+            attempt_id,
+            kind: 'session_lane',
+            provider: 'claude',
+            state: 'live',
+            settled_at: null,
+            turn_state: 'idle',
+            launched_at: 1,
+            tmux_session: 'work',
+            tmux_window: bead_id,
+            pane_id: '%1'
+          }
+        }
+      })
+    );
+    const store = createQueueStore();
+    const { resolver, tmux } = makeLauncher({ store });
+    const launcher = createFailureConversationLauncher({
+      resolveSession: resolver,
+      snapshot: store.snapshot,
+      autoLaunchEnabled: () => true,
+      getConfig: () => ({ worker_direction_inquiry: { enabled: true } })
+    });
+    const input = { workspace: root, repo: root, bead_id };
+
+    const automatic = await launcher.launchForBead(input);
+    const clicked = await launcher.launchForPerson({
+      ...input,
+      confirm: () => {}
+    });
+
+    expect(automatic.session).toBe('already_running');
+    expect(clicked.session).toBe('launched');
+    expect(tmux.names().filter((name) => name === 'open')).toHaveLength(1);
+    expect(tmux.names()).not.toContain('focus');
+    expect(
+      createQueueStore().snapshot(root).interactive_sessions[
+        bead_id + ':resolve'
+      ]
+    ).toMatchObject({
+      automatic: false,
+      shared_kind: 'deploy'
+    });
+  });
 
   test('prints the installed document example verbatim', async () => {
     const retried = new Date(2026, 11, 22, 10, 26).getTime();

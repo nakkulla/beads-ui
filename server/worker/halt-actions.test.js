@@ -714,6 +714,182 @@ function sharedDeploy({ operation_id, row, beads }) {
 }
 
 describe('the conversation of a shared failure', () => {
+  test.each(['rerun', 'held commit'])(
+    'preserves the shared opening of a %s for a session click',
+    (basis) => {
+      const at = halted('check_before_merge', (fields) => {
+        fields.repo_operations.again = check({
+          attempt_id: 'run-2',
+          retry_of: 'check'
+        });
+        fields.completion_intents[BEAD].hold.operation_id = 'again';
+        const window = conversation({
+          shared_kind: 'verify',
+          failure_class: '머지 전 검증 실패'
+        });
+        fields.interactive_sessions = { [BEAD + ':resolve']: window };
+        fields.repo_resolutions = {
+          verify: {
+            repo: root,
+            kind: 'verify',
+            active: {
+              item: {
+                kind: 'verify',
+                stage: 'verify',
+                row: BEAD,
+                beads: [BEAD],
+                operation_id: 'again',
+                summary: { head: HEAD },
+                id: 'held',
+                pin: 'held-pin',
+                early: false
+              },
+              opening_id: window.opening_id,
+              provider: window.provider,
+              session_id: window.session_id,
+              launched_at: window.launched_at,
+              recovered: false,
+              closed: []
+            },
+            pending: [],
+            history: [],
+            links: []
+          }
+        };
+      });
+      const halt =
+        basis === 'rerun' ? at.halt : { ...at.halt, operation_id: null };
+
+      const found = haltConversation(at.queue, BEAD, halt, 10);
+      const open = haltConversation(at.queue, BEAD, halt, 0, { open: true });
+      const watched = haltConversation(at.queue, BEAD, halt, 0, {
+        open: true,
+        strict: true
+      });
+
+      expect(found?.opening_id).toBe('opening-1');
+      expect(open?.opening_id).toBe('opening-1');
+      expect(watched?.opening_id).toBe('opening-1');
+    }
+  );
+
+  test('preserves a legacy individual opening without a failure mark', () => {
+    const at = halted('deploy', (fields) => {
+      fields.interactive_sessions = { [BEAD + ':resolve']: conversation() };
+    });
+
+    const result = noticeOutcome(at.queue, {
+      key: 'notice',
+      bead_id: BEAD,
+      first_requested_at: 10,
+      input: at.call.input,
+      halt: at.halt
+    });
+
+    expect(result).toBe('session');
+    expect(haltConversation(at.queue, BEAD, at.halt, 10)?.opening_id).toBe(
+      'opening-1'
+    );
+  });
+
+  test('recognizes an automatic opening when recovering a session click', () => {
+    const at = halted('check_before_merge', (fields) => {
+      fields.interactive_sessions = {
+        [BEAD + ':resolve']: conversation({
+          automatic: true,
+          failure_class: '머지 전 검증 실패',
+          conversation: {
+            stop: 'verify',
+            verify_hold: { pr_url: PR, head_sha: HEAD }
+          }
+        })
+      };
+    });
+
+    const result = haltConversation(at.queue, BEAD, at.halt, 10);
+
+    expect(result?.opening_id).toBe('opening-1');
+  });
+
+  test.each([
+    ['automatic', true, null],
+    ['clicked', false, 'session'],
+    ['legacy', undefined, 'session']
+  ])(
+    'judges a %s hold conversation by who opened it',
+    (_origin, automatic, expected) => {
+      const at = halted('check_before_merge', (fields) => {
+        fields.interactive_sessions = {
+          [BEAD + ':resolve']: conversation({
+            automatic,
+            failure_class: '머지 전 검증 실패',
+            conversation: {
+              stop: 'verify',
+              verify_hold: { pr_url: PR, head_sha: HEAD }
+            }
+          })
+        };
+      });
+
+      const result = noticeOutcome(at.queue, {
+        key: 'notice',
+        bead_id: BEAD,
+        first_requested_at: 10,
+        input: at.call.input,
+        halt: at.halt
+      });
+
+      expect(result).toBe(expected);
+    }
+  );
+
+  test.each([
+    ['idle', 'done', true],
+    ['running', 'done', false],
+    ['question', 'done', false],
+    ['idle', 'running', false]
+  ])(
+    'checks a %s implementation window of a %s attempt before offering a session',
+    (turn_state, status, allowed) => {
+      const at = halted('deploy', (fields) => {
+        fields.attempts['UI-1-1'].status = status;
+        fields.interactive_sessions = {
+          [BEAD + ':session_lane']: conversation({
+            kind: 'session_lane',
+            attempt_id: 'UI-1-1',
+            turn_state
+          })
+        };
+      });
+
+      const offer = offered(at);
+
+      expect(ids(offer).includes('session')).toBe(allowed);
+      if (!allowed) {
+        expect(offer.note).toBeTruthy();
+      }
+    }
+  );
+
+  test('keeps the earlier conversation reservation ahead of a session click', () => {
+    const at = halted('deploy', (fields) => {
+      fields.interactive_sessions = {
+        [BEAD + ':resolve']: conversation({
+          state: 'exiting',
+          conversation: {
+            stop: 'deploy',
+            handoff: { source: 'button', reserved_at: 60, line: '인계' }
+          }
+        })
+      };
+    });
+
+    const offer = offered(at);
+
+    expect(ids(offer)).not.toContain('session');
+    expect(offer.note).toBeTruthy();
+  });
+
   test('is left out while another failure of the repository is looked into', () => {
     const at = halted('deploy', (queue) => {
       Object.assign(

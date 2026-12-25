@@ -58,6 +58,7 @@ import {
 import { isImplementationSource } from './implementation-attempt.js';
 import { sanitizeOutput } from './output-sanitize.js';
 import {
+  TERMINAL_ATTEMPT_STATUSES,
   conflictAttemptOwns,
   holdsHandoffReservation,
   sameReverifyPair
@@ -83,6 +84,7 @@ import { resultRecordEnv } from './result-record.js';
 import { agyConversationArgs } from './runner/agy.js';
 import { UNKNOWN_RUNNER } from './runner/index.js';
 import { sessionInquiryIdOf } from './session-inquiry/contract.js';
+import { SESSION_LANE_KIND, sessionLaneAwaitsAnswer } from './session-lane.js';
 import { launchOnActiveLogin } from './session-launch-accounts.js';
 import {
   codexSessionDirectory,
@@ -1665,6 +1667,28 @@ function pendingFailures(queue, group) {
 }
 
 /**
+ * Only a detached human click can leave a finished implementation in place.
+ *
+ * @param {import('./queue-store.js').Queue} queue
+ * @param {import('./queue-store.js').InteractiveSession} record
+ */
+function finishedImplementation(queue, record) {
+  const attempt = record.attempt_id && queue.attempts[record.attempt_id];
+  return (
+    record.kind === SESSION_LANE_KIND &&
+    !!attempt &&
+    attempt.bead_id === record.bead_id &&
+    isImplementationSource(attempt) &&
+    TERMINAL_ATTEMPT_STATUSES.has(String(attempt.status)) &&
+    record.turn_state !== 'running' &&
+    !sessionLaneAwaitsAnswer(record.turn_state, record.last_message) &&
+    !attempt.continuity?.question &&
+    !attempt.interactive?.awaiting_answer &&
+    !holdsHandoffReservation(record)
+  );
+}
+
+/**
  * Whether something already stands where a window for `item` would open: the
  * group's own opening, a window from before the groups, another conversation of
  * the row, or a failure that came first.
@@ -1672,14 +1696,16 @@ function pendingFailures(queue, group) {
  * @param {import('./queue-store.js').Queue} queue
  * @param {Pick<import('./repo-resolution.js').RepoResolution, 'active'|'pending'>} group
  * @param {import('./repo-resolution.js').ResolutionItem} item
+ * @param {boolean} detached_click
  */
-function openingPlace(queue, group, item) {
+function openingPlace(queue, group, item, detached_click) {
   const windows = Object.values(queue.interactive_sessions);
   const other_owner = windows.some(
     (record) =>
       record.kind !== 'resolve' &&
       record.bead_id === item.row &&
-      record.settled_at === null
+      record.settled_at === null &&
+      !(detached_click && finishedImplementation(queue, record))
   );
   const legacy = windows.find((record) => {
     if (record.kind !== 'resolve') {
@@ -2319,7 +2345,7 @@ export function createResolveSession(deps) {
     if (!registered) {
       group.pending.push(requested);
     }
-    const { taken, legacy } = openingPlace(latest, group, item);
+    const { taken, legacy } = openingPlace(latest, group, item, !!confirm);
     if (taken || (automatic && group.blocked)) {
       if (confirm) {
         return refused('resolution_pending');
@@ -2374,6 +2400,7 @@ export function createResolveSession(deps) {
     delete group.blocked;
     group.active = {
       item,
+      automatic: automatic && !confirm,
       provider: runner,
       session_id,
       opening_id,
@@ -2438,6 +2465,7 @@ export function createResolveSession(deps) {
     const launch = {
       bead_id: row,
       kind: 'resolve',
+      automatic: automatic && !confirm,
       shared_kind: item.kind,
       provider: runner,
       session_id,
@@ -2636,8 +2664,12 @@ export function createResolveSession(deps) {
           ? freshArgs(runner, launch_session_id, prompt)
           : forkArgs(fork_runner, session_id, prompt, launch_session_id, cwd);
       const opened_at = deps.now ? deps.now() : Date.now();
-      const failure_intent = deps.store?.snapshot?.(input.workspace)
-        .completion_intents?.[input.bead_id];
+      const queue = deps.store?.snapshot?.(input.workspace);
+      const failure_intent = queue?.completion_intents?.[input.bead_id];
+      const identity =
+        queue && !input.failure.auto_proceed_basis && !input.verify_hold
+          ? failureRowIdentity(queue, input.bead_id)
+          : null;
       const conflict_target =
         failure_intent?.terminal_reason?.stage === 'conflict_resolution' &&
         failure_intent.terminal_reason.reason === input.failure.reason
@@ -2648,6 +2680,8 @@ export function createResolveSession(deps) {
           : null;
       const launch_record = {
         opening_id,
+        automatic: input.placement === 'inquiry' && !input.confirm,
+        ...(identity ? { failure_identity: identity } : {}),
         provider: runner,
         session_id: launch_session_id,
         session_id_source: launch_session_id === null ? null : 'launch',
@@ -2850,6 +2884,7 @@ export function createResolveSession(deps) {
       const opened_at = deps.now ? deps.now() : Date.now();
       const launch_record = {
         opening_id,
+        automatic: input.placement === 'inquiry',
         provider: runner,
         session_id: launch_session_id,
         session_id_source: launch_session_id === null ? null : 'launch',
@@ -2984,9 +3019,10 @@ function notLaunched(reason) {
  *
  * @param {any} queue
  * @param {string} row_key
+ * @param {boolean} [detached_click]
  * @returns {AutoLaunchOutcome|null}
  */
-function rowGate(queue, row_key) {
+function rowGate(queue, row_key, detached_click = false) {
   const operation_id = repoOperationIdOf(row_key);
   const operation =
     operation_id !== null ? queue.repo_operations?.[operation_id] : null;
@@ -3030,7 +3066,9 @@ function rowGate(queue, row_key) {
     return notLaunched('handoff_pending');
   }
   const live = records.find(
-    (/** @type {any} */ record) => record.state === 'live'
+    (/** @type {any} */ record) =>
+      record.state === 'live' &&
+      !(detached_click && finishedImplementation(queue, record))
   );
   return live
     ? {
@@ -3069,7 +3107,7 @@ function rowGate(queue, row_key) {
  * @returns {{ ok: true, failure: ResolveFailureContext, beads: string[], operation_id: string|null }|{ ok: false, reason: string }}
  */
 export function failureOpening(queue, repo, bead_id, foreign = null) {
-  const gate = rowGate(queue, bead_id);
+  const gate = rowGate(queue, bead_id, true);
   if (gate) {
     return { ok: false, reason: gate.reason ?? gate.session };
   }
@@ -3117,7 +3155,8 @@ export function failureOpening(queue, repo, bead_id, foreign = null) {
   const { taken } = openingPlace(
     queue,
     { active: null, pending: queued ? pending : [...pending, item] },
-    item
+    item,
+    true
   );
   return taken
     ? { ok: false, reason: 'resolution_pending' }
