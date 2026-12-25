@@ -1212,6 +1212,7 @@ export function createDirectionInquiry(deps) {
         const record = {
           bead_id,
           kind: 'inquiry',
+          automatic: false,
           provider: runner,
           session_id,
           session_id_source: 'launch',
