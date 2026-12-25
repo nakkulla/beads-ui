@@ -9,8 +9,11 @@ import { manualReviewGate } from './session-review.js';
 import {
   SPEC_DRAFT_IDLE_LIMIT_HOURS,
   createSpecAuthoring,
+  followupPlacementOf,
+  projectDirectPlacement,
   projectSpecAuthoring,
   reserveToolRepair,
+  specAuthoringEvidence,
   specAuthoringState,
   specDraftInProgress,
   specDraftLimitAt
@@ -39,6 +42,13 @@ const APPROVED_PLAN = {
   plan_approval: `user@${'b'.repeat(40)}`
 };
 const FAST_TRACK_PLAN = { ...PLAN_REVIEW, workflow_mode: 'fast_track' };
+
+/** A repository that never chose, on an installation that opens nothing. */
+const CLOSED = {
+  getConfig: () => ({
+    worker_direction_inquiry: { enabled: false, tmux_session: 'inquiry' }
+  })
+};
 
 function repairFixture() {
   /** @type {Map<string, any>} */
@@ -359,6 +369,27 @@ describe('follow-up spec authoring', () => {
     }
   );
 
+  test('opens by the choice of the repository that owns the follow-up', async () => {
+    const h = followup();
+    turn(h, true, other);
+
+    await h.create(CLOSED).observeFollowups(ROOT, source);
+
+    expect(h.launcher.launch).toHaveBeenCalledTimes(1);
+  });
+
+  test('stays closed by the choice of the repository that owns the follow-up', async () => {
+    const h = followup();
+    turn(h, false, other);
+
+    await h.authoring.observeFollowups(ROOT, source);
+
+    expect(h.launcher.launch).not.toHaveBeenCalled();
+    expect(
+      h.store.snapshot(other).followup_spec_authoring_launches[B].reason
+    ).toBe('disabled');
+  });
+
   test('skips a labeled long wait without a request record', async () => {
     const h = followup({ labels: ['long-wait'] });
 
@@ -467,12 +498,10 @@ describe('follow-up spec authoring', () => {
     expect(h.store.snapshot(ROOT).followup_spec_authoring_launches).toEqual({});
   });
 
-  test('notifies without launching when the shared switch is off', async () => {
+  test('notifies without launching when the switch is off', async () => {
     const h = followup();
 
-    await h
-      .create({ autoLaunchEnabled: () => false })
-      .observeFollowups(ROOT, source);
+    await h.create(CLOSED).observeFollowups(ROOT, source);
 
     expect(h.launcher.launch).not.toHaveBeenCalled();
     expect(h.notifier.conversationConfirm).toHaveBeenCalledExactlyOnceWith(
@@ -717,8 +746,8 @@ describe('automatic prerequisite spec conversations', () => {
     });
   });
 
-  test('notifies once without launching when the shared switch is off', async () => {
-    const h = fixture({ autoLaunchEnabled: () => false });
+  test('notifies once without launching when the switch is off', async () => {
+    const h = fixture(CLOSED);
 
     await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
     await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
@@ -738,7 +767,7 @@ describe('automatic prerequisite spec conversations', () => {
   ])(
     'silently skips a live $source conversation with auto launch $enabled',
     async ({ source, enabled }) => {
-      const h = fixture({ autoLaunchEnabled: () => enabled });
+      const h = fixture(enabled ? {} : CLOSED);
       if (source === 'row') {
         h.store.recordInteractiveSession(ROOT, {
           bead_id: B,
@@ -1091,7 +1120,7 @@ describe('deferring a draft that is still being written', () => {
   });
 
   test('skips the disabled notification while the draft is in progress', async () => {
-    const h = draftFixture({ autoLaunchEnabled: () => false });
+    const h = draftFixture(CLOSED);
 
     await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
 
@@ -1231,7 +1260,7 @@ describe('deferring a draft that is still being written', () => {
   });
 
   test('notifies only for an unreadable draft while the switch is off', async () => {
-    const h = draftFixture({ autoLaunchEnabled: () => false });
+    const h = draftFixture(CLOSED);
     h.issues[B] = draft({ updated_at: 'garbled' });
 
     await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
@@ -1280,7 +1309,7 @@ describe('spec conversation clicks', () => {
   });
 
   test('opens without an attempt while the automatic switch is off', async () => {
-    const h = fixture({ autoLaunchEnabled: () => false });
+    const h = fixture(CLOSED);
 
     const result = await h.authoring.launchForClick({
       workspace: ROOT,
@@ -1298,8 +1327,8 @@ describe('spec conversation clicks', () => {
     expect(h.notifier.conversationConfirm).not.toHaveBeenCalled();
   });
 
-  test('opens after an automatic record has already been consumed', async () => {
-    const h = fixture({ autoLaunchEnabled: () => false });
+  test('notes the click on the record of an opening the switch refused', async () => {
+    const h = fixture(CLOSED);
     await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
 
     const result = await h.authoring.launchForClick({
@@ -1308,9 +1337,39 @@ describe('spec conversation clicks', () => {
     });
 
     expect(result.launched).toBe(true);
-    expect(h.store.snapshot(ROOT).spec_authoring_launches[B].reason).toBe(
-      'disabled'
-    );
+    expect(h.store.snapshot(ROOT).spec_authoring_launches[B]).toEqual({
+      at: 1000,
+      session: 'not_launched',
+      reason: 'disabled',
+      clicked_at: 1000
+    });
+  });
+
+  test('leaves the record alone when the click opens nothing', async () => {
+    const h = fixture(CLOSED);
+    await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
+    h.launcher.launch.mockRejectedValueOnce(new Error('spawn failed'));
+
+    await h.authoring.launchForClick({ workspace: ROOT, bead_id: B });
+
+    expect(
+      h.store.snapshot(ROOT).spec_authoring_launches[B]
+    ).not.toHaveProperty('clicked_at');
+  });
+
+  test('refuses a click whose window an automatic opening filled during its review check', async () => {
+    const h = fixture();
+    const review = vi.fn(async () => {
+      await h.create().observe({ workspace: ROOT, blockers: BLOCKERS });
+      return {};
+    });
+
+    await expect(
+      h.authoring.launchForClick({ workspace: ROOT, bead_id: B, review })
+    ).rejects.toMatchObject({
+      payload: { launched: false, reason: 'live_conversation' }
+    });
+    expect(h.launcher.launch).toHaveBeenCalledOnce();
   });
 
   test('refuses a live conversation of another kind on B', async () => {
@@ -1447,7 +1506,822 @@ describe('spec conversation clicks', () => {
   });
 });
 
+/**
+ * Take the original out of the queue, so that it waits for nothing.
+ *
+ * @param {any} h
+ */
+function endWait(h) {
+  h.store.remove(ROOT, {
+    bead_id: O,
+    expected_revision: h.store.snapshot(ROOT).revision
+  });
+}
+
+/**
+ * @param {ReturnType<typeof fixture>} h
+ * @param {boolean} enabled
+ * @param {string} [root]
+ */
+function turn(h, enabled, root = ROOT) {
+  h.store.setSpecAuthoringAutoOpen(root, {
+    expected_revision: h.store.snapshot(root).revision,
+    enabled
+  });
+}
+
+describe('the switch of one repository', () => {
+  const foreign = '/tmp/spec-authoring-foreign';
+  const FOREIGN_BLOCKERS = [{ id: B, rig: 'foreign', status: 'open' }];
+
+  /** A queued original of ROOT that waits for a prerequisite of `foreign`. */
+  function foreignFixture() {
+    const h = fixture({
+      resolveForeign: async () => ({ ok: true, owner_root: foreign })
+    });
+    h.store.recordAdmission(ROOT, {
+      bead_id: O,
+      reason: 'prerequisite_unmet',
+      blockers: FOREIGN_BLOCKERS
+    });
+    return h;
+  }
+
+  test('opens while the conversation switch is off', async () => {
+    const h = fixture({ ...CLOSED, autoLaunchEnabled: () => false });
+    turn(h, true);
+
+    await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
+
+    expect(h.launcher.launch).toHaveBeenCalledOnce();
+  });
+
+  test('keeps the window closed while the conversation switch is on', async () => {
+    const h = fixture({ autoLaunchEnabled: () => true });
+    turn(h, false);
+
+    await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
+
+    expect(h.launcher.launch).not.toHaveBeenCalled();
+  });
+
+  test('ignores a conversation switch that is off when it was never set', async () => {
+    const h = fixture({ autoLaunchEnabled: () => false });
+
+    await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
+
+    expect(h.launcher.launch).toHaveBeenCalledOnce();
+  });
+
+  test('leaves a prerequisite of another repository to that repository', async () => {
+    const h = foreignFixture();
+    turn(h, true);
+    turn(h, false, foreign);
+
+    await h.authoring.observe({ workspace: ROOT, blockers: FOREIGN_BLOCKERS });
+
+    expect(h.launcher.launch).not.toHaveBeenCalled();
+    expect(h.store.snapshot(foreign).spec_authoring_launches[B].reason).toBe(
+      'disabled'
+    );
+  });
+
+  test('opens a prerequisite of another repository that is on', async () => {
+    const h = foreignFixture();
+    turn(h, false);
+    turn(h, true, foreign);
+
+    await h.authoring.observe({ workspace: ROOT, blockers: FOREIGN_BLOCKERS });
+
+    expect(h.launcher.launch).toHaveBeenCalledWith(
+      expect.objectContaining({ cwd: foreign, key: B })
+    );
+  });
+});
+
+describe('the repair of a tool failure', () => {
+  const FIX = 'UI-fix';
+  const BOTH = [{ id: FIX, rig: null, status: 'open' }, ...BLOCKERS];
+
+  /** An original that waits for its own repair and for an ordinary issue. */
+  function repairing(overrides = {}) {
+    const h = fixture(overrides);
+    h.store.appendAttempt(ROOT, {
+      expected_revision: h.store.snapshot(ROOT).revision,
+      attempt: {
+        attempt_id: 'broken',
+        bead_id: O,
+        repo: ROOT,
+        status: 'waiting',
+        cause: 'prerequisite_unmet',
+        cause_detail: { tool_fix_id: FIX, blockers: BOTH }
+      }
+    });
+    h.store.recordAdmission(ROOT, {
+      bead_id: O,
+      reason: 'prerequisite_unmet',
+      blockers: BOTH
+    });
+    h.issues[FIX] = issue({ id: FIX, metadata: {} });
+    return h;
+  }
+
+  /** @param {ReturnType<typeof fixture>} h */
+  const opened = (h) =>
+    h.launcher.launch.mock.calls.map(([input]) => input.key);
+
+  test('opens by the conversation switch while the repository is off', async () => {
+    const h = repairing({ autoLaunchEnabled: () => true });
+    turn(h, false);
+
+    await h.authoring.observe({ workspace: ROOT, blockers: BOTH });
+
+    expect(opened(h)).toEqual([FIX]);
+  });
+
+  test('stays closed with the conversation switch while the repository is on', async () => {
+    const h = repairing({ autoLaunchEnabled: () => false });
+    turn(h, true);
+
+    await h.authoring.observe({ workspace: ROOT, blockers: BOTH });
+
+    expect(opened(h)).toEqual([B]);
+  });
+
+  test('keeps the exception while another original waits for the same issue', async () => {
+    const h = repairing({ autoLaunchEnabled: () => true });
+    h.store.place(ROOT, {
+      bead_id: 'UI-second',
+      expected_revision: h.store.snapshot(ROOT).revision
+    });
+    h.store.recordAdmission(ROOT, {
+      bead_id: 'UI-second',
+      reason: 'prerequisite_unmet',
+      blockers: [BOTH[0]]
+    });
+    turn(h, false);
+
+    await h.authoring.observe({ workspace: ROOT, blockers: [BOTH[0]] });
+
+    expect(opened(h)).toEqual([FIX]);
+  });
+
+  test('stays closed when the repository switch comes back on', async () => {
+    const h = repairing({ autoLaunchEnabled: () => false });
+    turn(h, false);
+    await h.authoring.observe({ workspace: ROOT, blockers: BOTH });
+    turn(h, true);
+
+    await h.create({ autoLaunchEnabled: () => true }).reopenDisabled(ROOT);
+
+    expect(opened(h)).toEqual([B]);
+  });
+});
+
+describe('turning the switch back on', () => {
+  /** B was seen while the switch was off, and the switch is on again. */
+  async function leftClosed(overrides = {}) {
+    const h = fixture(overrides);
+    turn(h, false);
+    await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
+    turn(h, true);
+    h.notifier.conversationConfirm.mockClear();
+    return h;
+  }
+
+  /** @param {ReturnType<typeof fixture>} h */
+  const record = (h) => h.store.snapshot(ROOT).spec_authoring_launches[B];
+
+  test('opens a prerequisite it had kept closed', async () => {
+    const h = await leftClosed();
+
+    await h.authoring.reopenDisabled(ROOT);
+
+    expect(h.launcher.launch).toHaveBeenCalledOnce();
+    expect(record(h)).toMatchObject({ session: 'launched', reason: null });
+  });
+
+  test('opens one window for overlapping sweeps, an observation and a restart', async () => {
+    const h = await leftClosed();
+
+    await Promise.all([
+      h.authoring.reopenDisabled(ROOT),
+      h.create().reopenDisabled(ROOT),
+      h.create().observe({ workspace: ROOT, blockers: BLOCKERS })
+    ]);
+    const restarted = h.create({ store: createQueueStore() });
+    await restarted.reopenDisabled(ROOT);
+    await restarted.observe({ workspace: ROOT, blockers: BLOCKERS });
+
+    expect(h.launcher.launch).toHaveBeenCalledOnce();
+    expect(h.notifier.conversationConfirm).toHaveBeenCalledOnce();
+  });
+
+  test('changes nothing while the switch is still off', async () => {
+    const h = await leftClosed();
+    turn(h, false);
+    const before = record(h);
+
+    await h.authoring.reopenDisabled(ROOT);
+
+    expect(record(h)).toEqual(before);
+    expect(h.notifier.conversationConfirm).not.toHaveBeenCalled();
+  });
+
+  test.each(
+    /** @type {Array<[string, (h: any) => Promise<void>|void]>} */ ([
+      [
+        'closed since',
+        (h) => {
+          h.issues[B] = issue({ status: 'closed' });
+        }
+      ],
+      [
+        'blocking nothing any more',
+        (h) => {
+          h.store.remove(ROOT, {
+            bead_id: O,
+            expected_revision: h.store.snapshot(ROOT).revision
+          });
+        }
+      ],
+      [
+        'opened from the card before',
+        async (h) => {
+          await h.authoring.launchForClick({ workspace: ROOT, bead_id: B });
+          h.store.removeInteractiveSession(ROOT, `${B}:spec_authoring`);
+          h.launcher.launch.mockClear();
+        }
+      ],
+      [
+        'talked about in a live window',
+        (h) => {
+          h.launcher.listPanes.mockResolvedValue({
+            ok: true,
+            rows: [{ key: B, dead: '0' }]
+          });
+        }
+      ]
+    ])
+  )('leaves a prerequisite %s closed', async (_name, change) => {
+    const h = await leftClosed();
+    await change(h);
+
+    await h.authoring.reopenDisabled(ROOT);
+
+    expect(h.launcher.launch).not.toHaveBeenCalled();
+    expect(record(h).reason).toBe('disabled');
+  });
+
+  test.each([
+    ['pending', { session: 'pending', reason: null }],
+    ['failed', { session: 'not_launched', reason: 'mux_unavailable' }],
+    ['of unknown outcome', { session: 'unconfirmed', reason: null }]
+  ])('leaves an opening %s alone', async (_name, outcome) => {
+    const h = fixture();
+    h.store.claimSpecAuthoring(ROOT, B);
+    h.store.finishSpecAuthoring(ROOT, B, outcome);
+
+    await h.authoring.reopenDisabled(ROOT);
+
+    expect(h.launcher.launch).not.toHaveBeenCalled();
+    expect(record(h)).toMatchObject(outcome);
+  });
+
+  test('leaves a follow-up to its card button', async () => {
+    const h = fixture();
+    h.store.remove(ROOT, {
+      bead_id: O,
+      expected_revision: h.store.snapshot(ROOT).revision
+    });
+    h.store.claimSpecAuthoring(ROOT, B, true);
+    h.store.finishSpecAuthoring(
+      ROOT,
+      B,
+      { session: 'not_launched', reason: 'disabled' },
+      true
+    );
+
+    await h.authoring.reopenDisabled(ROOT);
+
+    expect(h.launcher.launch).not.toHaveBeenCalled();
+  });
+
+  test('leaves an unread prerequisite to the next observation', async () => {
+    const h = await leftClosed();
+    h.deps.readIssue.mockRejectedValueOnce(new Error('rig unreadable'));
+
+    await h.authoring.reopenDisabled(ROOT);
+    const unread = record(h);
+    await h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
+
+    expect(unread.reason).toBe('disabled');
+    expect(h.launcher.launch).toHaveBeenCalledOnce();
+  });
+
+  test('keeps the record when the last wait ends while the windows are listed', async () => {
+    const h = await leftClosed();
+    h.launcher.listPanes.mockImplementation(async () => {
+      endWait(h);
+      return { ok: true, rows: [] };
+    });
+
+    await h.authoring.reopenDisabled(ROOT);
+
+    expect(h.launcher.launch).not.toHaveBeenCalled();
+    expect(record(h).reason).toBe('disabled');
+  });
+
+  test('keeps the record while the window list cannot be read', async () => {
+    const h = await leftClosed();
+    h.launcher.listPanes.mockResolvedValue(/** @type {any} */ ({ ok: false }));
+
+    await h.authoring.reopenDisabled(ROOT);
+
+    expect(record(h).reason).toBe('disabled');
+    expect(h.notifier.conversationConfirm).not.toHaveBeenCalled();
+  });
+
+  test('waits for a draft someone is writing and opens it once afterwards', async () => {
+    const clock = { now: UPDATED_MS + 60_000 };
+    const onDraftDeferred = vi.fn();
+    const h = await leftClosed({ now: () => clock.now, onDraftDeferred });
+    h.issues[B] = draft();
+
+    await h.authoring.reopenDisabled(ROOT);
+    const during = h.launcher.launch.mock.calls.length;
+    clock.now = LIMIT_MS;
+    const [{ workspace, blocker }] = onDraftDeferred.mock.calls[0];
+    await h.authoring.observe({ workspace, blockers: [blocker] });
+    await h.authoring.observe({ workspace, blockers: [blocker] });
+
+    expect(during).toBe(0);
+    expect(h.launcher.launch).toHaveBeenCalledOnce();
+  });
+});
+
+describe('a small prerequisite nobody queued', () => {
+  /** @param {Record<string, any>} [overrides] */
+  function unplaced(overrides = {}) {
+    const readFollowupPlacement = vi.fn(
+      /** @returns {Promise<boolean|null>} */ async () => false
+    );
+    const h = fixture({ readFollowupPlacement, ...overrides });
+    h.issues[B] = issue({ metadata: { route: 'quick_fix' } });
+    return { ...h, readFollowupPlacement };
+  }
+
+  /** @param {any} h */
+  const observe = (h) =>
+    h.authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
+  /** @param {any} h */
+  const notices = (h) => h.store.snapshot(ROOT).direct_placement_notices;
+
+  test('is reported once with what it blocks', async () => {
+    const h = unplaced();
+
+    await observe(h);
+    await observe(h);
+    await h
+      .create({ store: createQueueStore() })
+      .observe({ workspace: ROOT, blockers: BLOCKERS });
+
+    expect(h.notifier.conversationConfirm).toHaveBeenCalledExactlyOnceWith({
+      bead_id: B,
+      repo: ROOT,
+      direct_placement: { originals: [O] }
+    });
+    expect(notices(h)).toEqual({ [B]: { at: 1000 } });
+  });
+
+  test('is reported once for two originals observed together', async () => {
+    const h = unplaced();
+
+    await Promise.all([observe(h), observe(h)]);
+
+    expect(h.notifier.conversationConfirm).toHaveBeenCalledOnce();
+  });
+
+  test('is not reported again when the first notice failed', async () => {
+    const h = unplaced();
+    h.notifier.conversationConfirm.mockRejectedValueOnce(new Error('lost'));
+
+    await observe(h);
+    await observe(h);
+
+    expect(h.notifier.conversationConfirm).toHaveBeenCalledOnce();
+  });
+
+  test.each([
+    ['on', async () => true],
+    ['unread', async () => null],
+    [
+      'failing',
+      async () => {
+        throw new Error('bd is down');
+      }
+    ]
+  ])(
+    'leaves no notice while the setting is %s',
+    async (_name, readFollowupPlacement) => {
+      const h = unplaced({ readFollowupPlacement });
+
+      await observe(h);
+
+      expect(h.notifier.conversationConfirm).not.toHaveBeenCalled();
+      expect(notices(h)).toEqual({});
+    }
+  );
+
+  test('is reported once the setting can be read', async () => {
+    const h = unplaced();
+    h.readFollowupPlacement.mockResolvedValueOnce(null);
+
+    await observe(h);
+    await observe(h);
+
+    expect(h.notifier.conversationConfirm).toHaveBeenCalledOnce();
+  });
+
+  test.each(
+    /** @type {Array<[string, (h: any) => void]>} */ ([
+      [
+        'is spec_backed',
+        (h) => {
+          h.issues[B] = issue({
+            spec_id: 'spec.md',
+            metadata: {
+              route: 'spec_backed',
+              spec_review: `self@${'b'.repeat(40)}`
+            }
+          });
+        }
+      ],
+      [
+        'is deferred',
+        (h) => {
+          h.issues[B].defer = 'later';
+        }
+      ],
+      [
+        'is a gate',
+        (h) => {
+          h.issues[B].issue_type = 'gate';
+        }
+      ],
+      [
+        'waits for a person',
+        (h) => {
+          h.issues[B].metadata.awaiting_user = 'choice';
+        }
+      ],
+      [
+        'is closed',
+        (h) => {
+          h.issues[B].status = 'closed';
+        }
+      ],
+      [
+        'is queued',
+        (h) => {
+          h.store.place(ROOT, {
+            bead_id: B,
+            expected_revision: h.store.snapshot(ROOT).revision
+          });
+        }
+      ],
+      [
+        'is running',
+        (h) => {
+          h.store.appendAttempt(ROOT, {
+            expected_revision: h.store.snapshot(ROOT).revision,
+            attempt: { attempt_id: 'run', bead_id: B, status: 'running' }
+          });
+        }
+      ],
+      [
+        'has a live window',
+        (h) => {
+          h.launcher.listPanes.mockResolvedValue({
+            ok: true,
+            rows: [{ key: B, dead: '0' }]
+          });
+        }
+      ],
+      [
+        'blocks nothing any more',
+        (h) => {
+          h.store.remove(ROOT, {
+            bead_id: O,
+            expected_revision: h.store.snapshot(ROOT).revision
+          });
+        }
+      ]
+    ])
+  )('is left alone when it %s', async (_name, change) => {
+    const h = unplaced();
+    change(h);
+
+    await observe(h);
+
+    expect(h.notifier.conversationConfirm).not.toHaveBeenCalled();
+    expect(notices(h)).toEqual({});
+  });
+
+  test.each(['pr_wait', 'followup_requests'])(
+    'is left alone while its %s record stands',
+    async (field) => {
+      const h = unplaced();
+      const real = h.store.snapshot(ROOT);
+      const held = {
+        ...real,
+        ...(field === 'pr_wait'
+          ? { pr_wait: [{ bead_id: B, added_at: 1 }] }
+          : { followup_requests: { [B]: { bead_id: B, state: 'pending' } } })
+      };
+      const claimDirectPlacementNotice = vi.fn();
+      const authoring = h.create({
+        store: {
+          ...h.store,
+          snapshot: () => held,
+          claimDirectPlacementNotice
+        }
+      });
+
+      await authoring.observe({ workspace: ROOT, blockers: BLOCKERS });
+
+      expect(claimDirectPlacementNotice).not.toHaveBeenCalled();
+    }
+  );
+
+  test('keeps its notice for a later wait when this one ends during the reads', async () => {
+    const h = unplaced();
+    h.readFollowupPlacement.mockImplementationOnce(async () => {
+      endWait(h);
+      return false;
+    });
+
+    await observe(h);
+
+    expect(notices(h)).toEqual({});
+    expect(h.notifier.conversationConfirm).not.toHaveBeenCalled();
+  });
+
+  test('names only the work that still waits', async () => {
+    const h = unplaced();
+    h.store.place(ROOT, {
+      bead_id: 'UI-other-original',
+      expected_revision: h.store.snapshot(ROOT).revision
+    });
+    h.store.recordAdmission(ROOT, {
+      bead_id: 'UI-other-original',
+      reason: 'prerequisite_unmet',
+      blockers: BLOCKERS
+    });
+    h.readFollowupPlacement.mockImplementationOnce(async () => {
+      endWait(h);
+      return false;
+    });
+
+    await observe(h);
+
+    expect(h.notifier.conversationConfirm).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        direct_placement: { originals: ['UI-other-original'] }
+      })
+    );
+  });
+
+  test('is left alone when a placement is accepted during the reads', async () => {
+    const h = unplaced();
+    h.readFollowupPlacement.mockImplementation(async () => {
+      h.store.place(ROOT, {
+        bead_id: B,
+        expected_revision: h.store.snapshot(ROOT).revision
+      });
+      return false;
+    });
+
+    await observe(h);
+
+    expect(h.notifier.conversationConfirm).not.toHaveBeenCalled();
+  });
+
+  test('asks the repository that owns it', async () => {
+    const owner = '/tmp/spec-authoring-owner';
+    const blockers = [{ id: B, rig: 'owner', status: 'open' }];
+    const h = unplaced({
+      resolveForeign: async () => ({ ok: true, owner_root: owner })
+    });
+    h.store.recordAdmission(ROOT, {
+      bead_id: O,
+      reason: 'prerequisite_unmet',
+      blockers
+    });
+
+    await h.authoring.observe({ workspace: ROOT, blockers });
+
+    expect(h.readFollowupPlacement).toHaveBeenCalledWith(owner);
+    expect(
+      Object.keys(h.store.snapshot(owner).direct_placement_notices)
+    ).toEqual([B]);
+    expect(notices(h)).toEqual({});
+  });
+});
+
+describe('what a repository says about queueing small follow-ups', () => {
+  test.each(
+    /** @type {Array<[string, any, boolean|null]>} */ ([
+      [
+        'off',
+        { ok: true, found: true, value: { followup_auto_placement: false } },
+        false
+      ],
+      [
+        'on',
+        { ok: true, found: true, value: { followup_auto_placement: true } },
+        true
+      ],
+      ['on when absent', { ok: true, found: false, value: undefined }, true],
+      [
+        'on for a value that is no boolean',
+        { ok: true, found: true, value: { followup_auto_placement: 'false' } },
+        true
+      ],
+      ['nothing when the read fails', { ok: false, error: 'busy' }, null],
+      [
+        'nothing for a record that is no JSON object',
+        { ok: true, found: true, warning: 'kv_value_unparsable' },
+        null
+      ],
+      ['nothing without a reader', undefined, null]
+    ])
+  )('reads %s', (_name, read, expected) => {
+    const answer = followupPlacementOf(read);
+
+    expect(answer).toBe(expected);
+  });
+});
+
+describe('the list an original keeps while it waits in its window', () => {
+  const kept = {
+    attempt_id: 'kept',
+    bead_id: O,
+    repo: ROOT,
+    status: 'running',
+    started_at: 1,
+    continuity: {
+      phase: 'waiting',
+      slot: false,
+      wait: 'prerequisite',
+      stop_id: 'stop-1'
+    },
+    prerequisite_wait: { stop_id: 'stop-1', blockers: BLOCKERS }
+  };
+
+  /** @param {Record<string, any>} [patch] */
+  const evidence = (patch = {}) =>
+    specAuthoringEvidence(ROOT, {
+      queue: [],
+      attempts: { kept: { ...kept, ...patch } }
+    });
+
+  test('names the prerequisites with the attempt that waits', () => {
+    const found = evidence();
+
+    expect(found).toEqual([
+      { workspace: ROOT, bead_id: O, blockers: BLOCKERS, attempt: kept }
+    ]);
+  });
+
+  test.each(
+    /** @type {Array<[string, Record<string, any>]>} */ ([
+      ['works again', { continuity: { phase: 'work', slot: true } }],
+      ['is paused', { continuity: { ...kept.continuity, phase: 'paused' } }],
+      [
+        'waits for something else',
+        { continuity: { ...kept.continuity, wait: 'authority' } }
+      ],
+      [
+        'waits at another stop',
+        { continuity: { ...kept.continuity, stop_id: 'stop-2' } }
+      ],
+      ['has ended', { status: 'done' }],
+      ['was withdrawn', { withdrawn: { at: 1, from_status: 'running' } }]
+    ])
+  )('counts for nothing once the window %s', (_name, patch) => {
+    const found = evidence(patch);
+
+    expect(found).toEqual([]);
+  });
+
+  test('leaves the attempt before the latest one out', () => {
+    const queue = {
+      queue: [],
+      attempts: {
+        kept,
+        next: {
+          attempt_id: 'next',
+          bead_id: O,
+          status: 'running',
+          started_at: 2
+        }
+      }
+    };
+
+    const found = specAuthoringEvidence(ROOT, queue);
+
+    expect(found).toEqual([]);
+  });
+});
+
 describe('spec card projections', () => {
+  /** @param {ReturnType<typeof fixture>} h */
+  const projected = (h, target = issue({ metadata: { route: 'quick_fix' } })) =>
+    projectDirectPlacement({
+      workspace: ROOT,
+      roots: [ROOT],
+      snapshot: () => h.store.snapshot(ROOT),
+      issue: () => target,
+      owner: () => ROOT
+    });
+
+  test('shows a reported prerequisite on its card and on the original', () => {
+    const h = fixture();
+    h.store.claimDirectPlacementNotice(ROOT, B);
+
+    const projection = projected(h);
+
+    const entry = {
+      bead_id: B,
+      root_dir: ROOT,
+      originals: [{ bead_id: O, root_dir: ROOT }]
+    };
+    expect(projection).toEqual({ [B]: [entry], [O]: [entry] });
+  });
+
+  test('shows nothing that was never reported', () => {
+    const h = fixture();
+
+    const projection = projected(h);
+
+    expect(projection).toEqual({});
+  });
+
+  test('drops the mark once the prerequisite is queued', () => {
+    const h = fixture();
+    h.store.claimDirectPlacementNotice(ROOT, B);
+    h.store.place(ROOT, {
+      bead_id: B,
+      expected_revision: h.store.snapshot(ROOT).revision
+    });
+
+    const projection = projected(h);
+
+    expect(projection).toEqual({});
+  });
+
+  test('drops the mark once the prerequisite closes', () => {
+    const h = fixture();
+    h.store.claimDirectPlacementNotice(ROOT, B);
+
+    const projection = projected(
+      h,
+      issue({ status: 'closed', metadata: { route: 'quick_fix' } })
+    );
+
+    expect(projection).toEqual({});
+  });
+
+  test('names each original of another repository on the prerequisite', () => {
+    const h = fixture();
+    const second = '/tmp/spec-authoring-second';
+    h.store.place(second, {
+      bead_id: 'SE-one',
+      expected_revision: h.store.snapshot(second).revision
+    });
+    h.store.recordAdmission(second, {
+      bead_id: 'SE-one',
+      reason: 'prerequisite_unmet',
+      blockers: [{ id: B, rig: 'UI', status: 'open' }]
+    });
+    h.store.claimDirectPlacementNotice(ROOT, B);
+
+    const projection = projectDirectPlacement({
+      workspace: ROOT,
+      roots: [ROOT, second],
+      snapshot: (root) => h.store.snapshot(root),
+      issue: () => issue({ metadata: { route: 'quick_fix' } }),
+      owner: () => ROOT
+    });
+
+    expect(Object.keys(projection).sort()).toEqual([B, O].sort());
+    expect(projection[B][0].originals).toEqual([
+      { bead_id: O, root_dir: ROOT },
+      { bead_id: 'SE-one', root_dir: second }
+    ]);
+  });
+
   test('projects spec_needed on B and the queued original', () => {
     const h = fixture();
 

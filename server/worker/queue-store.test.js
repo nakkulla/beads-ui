@@ -14519,6 +14519,189 @@ describe('worker/queue-store — external OPEN PR 레인 reconcile (UI-75xw)', (
   });
 });
 
+describe('worker/queue-store spec_authoring_auto_open (UI-ntsg §2)', () => {
+  /**
+   * Rewrite the queue file as another writer left it, and load it afresh.
+   *
+   * @param {Record<string, unknown>} patch
+   */
+  function reloaded(patch) {
+    const raw = JSON.parse(fs.readFileSync(queueFilePath(WS), 'utf8'));
+    fs.writeFileSync(queueFilePath(WS), JSON.stringify({ ...raw, ...patch }));
+    return createQueueStore().snapshot(WS);
+  }
+
+  /** A store whose switch refused the automatic opening of `B1`. */
+  function refusedStore() {
+    const store = createQueueStore({ now: () => 7 });
+    store.claimSpecAuthoring(WS, 'B1');
+    store.finishSpecAuthoring(WS, 'B1', {
+      session: 'not_launched',
+      reason: 'disabled'
+    });
+    return store;
+  }
+
+  test.each([true, false])('keeps %s across a restart', (enabled) => {
+    const store = createQueueStore();
+
+    store.setSpecAuthoringAutoOpen(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      enabled
+    });
+
+    const restored = createQueueStore();
+    expect(restored.snapshot(WS).spec_authoring_auto_open).toBe(enabled);
+  });
+
+  test('keeps the choice of one workspace out of another', () => {
+    const store = createQueueStore();
+
+    store.setSpecAuthoringAutoOpen(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      enabled: false
+    });
+
+    expect(store.snapshot(WS + '-other')).not.toHaveProperty(
+      'spec_authoring_auto_open'
+    );
+  });
+
+  test.each(['false', 0, null, {}])(
+    'reads a stored %j as no choice',
+    (value) => {
+      refusedStore();
+
+      const queue = reloaded({ spec_authoring_auto_open: value });
+
+      expect(queue).not.toHaveProperty('spec_authoring_auto_open');
+    }
+  );
+
+  test('refuses a value that is no boolean without a write', () => {
+    const store = createQueueStore();
+    const { revision } = store.snapshot(WS);
+
+    const result = store.setSpecAuthoringAutoOpen(WS, {
+      expected_revision: revision,
+      enabled: /** @type {any} */ ('true')
+    });
+
+    expect(result).toMatchObject({ ok: false, conflict: false });
+    expect(store.snapshot(WS).revision).toBe(revision);
+  });
+
+  test('takes a refused opening back only once', () => {
+    const store = refusedStore();
+
+    const first = store.reopenSpecAuthoring(WS, 'B1');
+    const second = store.reopenSpecAuthoring(WS, 'B1');
+
+    expect([first.ok, second.ok]).toEqual([true, false]);
+    expect(store.snapshot(WS).spec_authoring_launches.B1).toEqual({
+      at: 7,
+      session: 'pending',
+      reason: null
+    });
+  });
+
+  test('remembers a click on the opening across a restart', () => {
+    const store = refusedStore();
+
+    store.markSpecAuthoringClick(WS, 'B1');
+
+    const restored = createQueueStore();
+    expect(restored.snapshot(WS).spec_authoring_launches.B1.clicked_at).toBe(7);
+    expect(restored.reopenSpecAuthoring(WS, 'B1').ok).toBe(false);
+  });
+
+  test('makes no record for a click without an automatic opening', () => {
+    const store = createQueueStore();
+
+    const result = store.markSpecAuthoringClick(WS, 'B1');
+
+    expect(result.ok).toBe(false);
+    expect(store.snapshot(WS).spec_authoring_launches).toEqual({});
+  });
+});
+
+describe('worker/queue-store direct_placement_notices (UI-ntsg §4)', () => {
+  test('reserves one notice per prerequisite across a restart', () => {
+    const store = createQueueStore({ now: () => 7 });
+
+    const first = store.claimDirectPlacementNotice(WS, 'B1');
+    const restored = createQueueStore();
+    const second = restored.claimDirectPlacementNotice(WS, 'B1');
+
+    expect([first.ok, second.ok]).toEqual([true, false]);
+    expect(restored.snapshot(WS).direct_placement_notices).toEqual({
+      B1: { at: 7 }
+    });
+  });
+
+  test('forgets the notice when the Bead is cleared', () => {
+    const store = createQueueStore();
+    store.claimDirectPlacementNotice(WS, 'B1');
+
+    store.forceClearBead(WS, 'B1');
+
+    expect(store.snapshot(WS).direct_placement_notices).toEqual({});
+  });
+});
+
+describe('worker/queue-store prerequisite_wait (UI-ntsg §4)', () => {
+  const wait = {
+    stop_id: 'stop-1',
+    blockers: [{ id: 'B2', rig: null, status: 'open' }]
+  };
+
+  /** @param {any} prerequisite_wait */
+  function windowAttempt(prerequisite_wait) {
+    return makeAttempt({
+      attempt_id: 'a1',
+      bead_id: 'B1',
+      status: 'running',
+      transport: 'hub',
+      prerequisite_wait
+    });
+  }
+
+  test('survives a later write of the same attempt and a restart', () => {
+    const store = createQueueStore();
+    store.appendAttempt(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      attempt: windowAttempt(wait)
+    });
+
+    store.updateAttempt(WS, {
+      attempt_id: 'a1',
+      patch: { continuity: { phase: 'waiting', slot: false } }
+    });
+
+    const restored = createQueueStore();
+    expect(restored.snapshot(WS).attempts.a1.prerequisite_wait).toEqual(wait);
+  });
+
+  test.each([
+    ['without a stop', { blockers: wait.blockers }],
+    ['without a list', { stop_id: 'stop-1' }],
+    ['of another type', 'stop-1']
+  ])('drops a record %s', (_name, value) => {
+    const attempt = windowAttempt(value);
+
+    expect(attempt).not.toHaveProperty('prerequisite_wait');
+  });
+
+  test('drops the entries of the list that name no issue', () => {
+    const attempt = windowAttempt({
+      ...wait,
+      blockers: [null, { id: '' }, ...wait.blockers]
+    });
+
+    expect(attempt.prerequisite_wait).toEqual(wait);
+  });
+});
+
 describe('worker/queue-store repo_ops_opt_out (UI-lsti §1)', () => {
   test('persists automatic resolution only for the opted-in workspace', () => {
     const store = createQueueStore();

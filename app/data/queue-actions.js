@@ -9,6 +9,7 @@ const GUARDED = new Set([
   'worker-queue-set-placement-strategy',
   'worker-queue-set-orchestration-defaults',
   'worker-queue-set-repo-ops-auto-resolve',
+  'worker-queue-set-spec-authoring-auto-open',
   'worker-repo-ops-opt-out-toggle',
   'worker-provider-limit-policy-set',
   'worker-merge-auto-toggle',

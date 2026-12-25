@@ -106,7 +106,10 @@ import {
   peekClaudeAccounts
 } from '../routes/claude-usage.js';
 import { peekCodexAccounts } from '../routes/codex-usage.js';
-import { normalizeSessionDefaults } from '../session-defaults.js';
+import {
+  SESSION_DEFAULTS_KV_KEY,
+  normalizeSessionDefaults
+} from '../session-defaults.js';
 import {
   onTimingSettingsChanged,
   timingLadder,
@@ -461,6 +464,7 @@ import {
 import { readSharedGroup } from './shared-spec.js';
 import {
   createSpecAuthoring,
+  followupPlacementOf,
   readSpecAuthoringIssue,
   readSpecAuthoringReady,
   reserveToolRepair
@@ -2324,6 +2328,7 @@ function unsettledAnswerAt(record) {
  *   recoverControls: (workspace: string) => Promise<void>,
  *   onIssuesChanged: (workspace: string) => Promise<void>,
  *   rescanWaiting: (workspace: string) => Promise<{ checked: number, returned: number }>,
+ *   reopenDisabledSpecs: (workspace: string) => Promise<void>,
  *   reconcile: (workspace: string) => Promise<void>,
  *   pollVerification: (workspace:string) => Promise<void>,
  *   onConditionRecheck: (listener: (workspace: string) => Promise<unknown>) => () => void,
@@ -2564,6 +2569,8 @@ export function createScheduler(deps) {
   // re-observes with.
   /** @type {Map<string, ReturnType<typeof setTimeout>>} */
   const spec_draft_timers = new Map();
+  /** @type {Set<string>} Attempts whose kept prerequisites are observed now. */
+  const kept_observations = new Set();
   /** @type {ReturnType<typeof createExternalWaitSessionResume>|null} */
   let external_wait_session_resume = null;
 
@@ -2588,6 +2595,8 @@ export function createScheduler(deps) {
         root === workspace && !followup
           ? ((await deps.bd.readyBeadIds?.())?.has(bead_id) ?? null)
           : readSpecAuthoringReady(root, bead_id),
+      readFollowupPlacement: async (root) =>
+        followupPlacementOf(await deps.kvGet?.(root, SESSION_DEFAULTS_KV_KEY)),
       currentRunner: (root, issue) => {
         const resolved = deps.execPresetCoordinator.resolveForDispatch(
           root,
@@ -2619,6 +2628,82 @@ export function createScheduler(deps) {
    */
   async function observePrerequisiteSpecs(workspace, blockers) {
     await specAuthoringFor(workspace).observe({ workspace, blockers });
+  }
+
+  /**
+   * Open the spec windows this workspace's switch kept closed while it was off.
+   *
+   * @param {string} workspace
+   */
+  async function reopenDisabledSpecs(workspace) {
+    await specAuthoringFor(workspace).reopenDisabled(workspace);
+  }
+
+  /**
+   * The one way every wait that keeps its window reaches the prerequisite
+   * observation, whichever way it began. Each regular check brings what it just
+   * read, so a wait older than this record, one whose earlier read failed and
+   * one whose prerequisites changed meanwhile all come right at the next check.
+   * The window's own continuation never depends on it. `read` is what is still
+   * open, as the caller's check read it; without it this reads it.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {string|undefined} stop_id - The stop the check began at. The window
+   * can go on and stop elsewhere during the reads, and the list is not that one's.
+   * @param {Array<{ id: string, rig: string|null, status: string }>} [read]
+   */
+  async function observeKeptPrerequisites(workspace, attempt, stop_id, read) {
+    const { attempt_id, bead_id } = attempt;
+    try {
+      let blockers = read;
+      if (!blockers) {
+        const issue = await deps.bd.readIssue?.(bead_id);
+        if (issue?.id !== bead_id) {
+          return;
+        }
+        blockers = (await unresolvedBlockersOf(workspace, issue, true)) || [];
+      }
+      const current = deps.store.snapshot(workspace).attempts[attempt_id];
+      const continuity = current?.continuity;
+      if (
+        continuity?.phase !== 'waiting' ||
+        continuity.wait !== 'prerequisite' ||
+        !stop_id ||
+        continuity.stop_id !== stop_id
+      ) {
+        return;
+      }
+      const wait = { stop_id, blockers };
+      if (
+        (current.prerequisite_wait || blockers.length > 0) &&
+        !isDeepStrictEqual(current.prerequisite_wait, wait)
+      ) {
+        if (
+          !deps.store.updateAttempt(workspace, {
+            attempt_id,
+            patch: { prerequisite_wait: wait }
+          }).ok
+        ) {
+          return;
+        }
+        notifyChanged(workspace);
+      }
+      if (blockers.length > 0 && !kept_observations.has(attempt_id)) {
+        // The check that brought this list goes through the windows one by one,
+        // so a slow read or opening here must not hold up the next window.
+        kept_observations.add(attempt_id);
+        void observePrerequisiteSpecs(workspace, blockers)
+          .catch((err) => {
+            log('kept prerequisites unobserved for %s: %o', attempt_id, err);
+          })
+          .finally(() => {
+            kept_observations.delete(attempt_id);
+          });
+      }
+    } catch (err) {
+      log('kept prerequisites unread for %s: %o', attempt_id, err);
+    }
   }
 
   /**
@@ -20228,6 +20313,9 @@ export function createScheduler(deps) {
           ...(go ? { handoff: 'prerequisite:' + row.turn } : {})
         });
       }
+      if (waits) {
+        await observeKeptPrerequisites(workspace, attempt, row.stop_id, open);
+      }
       return waits || waiting;
     } catch (err) {
       log('fixes unreadable for %s: %o', attempt_id, err);
@@ -20448,6 +20536,8 @@ export function createScheduler(deps) {
       if (current.prerequisite_requests?.length) {
         const checked = await checkPrerequisiteReturn(workspace, current);
         if (!checked.ok) {
+          // The return is refused for as long as a prerequisite stays open.
+          await observeKeptPrerequisites(workspace, current, row.stop_id);
           return;
         }
         instructions = checked.block;
@@ -20479,6 +20569,14 @@ export function createScheduler(deps) {
             : {}),
           expected: row
         });
+      }
+      if (issue?.id === bead_id) {
+        await observeKeptPrerequisites(
+          workspace,
+          current,
+          row.stop_id,
+          blockers || []
+        );
       }
       return;
     }
@@ -47801,6 +47899,7 @@ export function createScheduler(deps) {
     recoverControls,
     onIssuesChanged,
     rescanWaiting,
+    reopenDisabledSpecs,
     reconcile,
     pollVerification,
     onConditionRecheck,

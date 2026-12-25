@@ -6883,3 +6883,73 @@ describe('a stop a person may continue (UI-npf7)', () => {
     );
   });
 });
+
+describe('a tile that waits in its own window for prerequisites (UI-ntsg §4)', () => {
+  const ITEM = {
+    id: 'UI-a',
+    root_dir: '/repo',
+    title: '원래 작업',
+    attempt_id: 'att-a',
+    run_state: 'running',
+    started_at: 1000,
+    continuity: { phase: 'waiting', slot: false, reason: 'prerequisite' }
+  };
+  const CHIPS = {
+    predecessors: [
+      { id: 'UI-b', label: '⛓ UI-b', title: '선행', openable: true },
+      { id: 'UI-c', label: '⛓ UI-c', title: '선행', openable: true }
+    ]
+  };
+
+  /** @param {Record<string, any>} item */
+  function drawTile(item) {
+    const host = document.createElement('div');
+    render(
+      runningGridTemplate(
+        [runningTileInput(item, { dependency_chips: CHIPS })],
+        2000
+      ),
+      host
+    );
+    return /** @type {HTMLElement} */ (host.querySelector('.rtile'));
+  }
+
+  test('marks each prerequisite and offers the spec window', () => {
+    const tile = drawTile({
+      ...ITEM,
+      unplaced_prerequisites: ['UI-b'],
+      spec_authoring_actions: [
+        {
+          bead_id: 'UI-c',
+          root_dir: '/repo',
+          expected_revision: 3,
+          live: false,
+          self: false,
+          session: null
+        }
+      ]
+    });
+
+    expect(
+      Array.from(tile.querySelectorAll('.worker-dep--pred'), (chip) =>
+        chip.textContent?.trim()
+      )
+    ).toEqual(['⛓ UI-b 📥', '⛓ UI-c ✍️']);
+    expect(
+      tile
+        .querySelector('.rtile__foot .worker-spec-authoring')
+        ?.getAttribute('data-bead-id')
+    ).toBe('UI-c');
+  });
+
+  test('draws the plain chips without material', () => {
+    const tile = drawTile(ITEM);
+
+    expect(
+      Array.from(tile.querySelectorAll('.worker-dep--pred'), (chip) =>
+        chip.textContent?.trim()
+      )
+    ).toEqual(['⛓ UI-b', '⛓ UI-c']);
+    expect(tile.querySelector('.worker-spec-authoring')).toBeNull();
+  });
+});

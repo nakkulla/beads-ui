@@ -71,7 +71,8 @@ export const WORKSPACE_KV_KEYS = [
   ...QUICK_FIX_KV_KEYS,
   'base_sync_accept_local_commits',
   'side_agent',
-  'authoring_auto_placement'
+  'authoring_auto_placement',
+  'followup_auto_placement'
 ];
 
 /**
@@ -89,7 +90,8 @@ export const SIDE_AGENTS = ['claude', 'codex', 'agy'];
  */
 const BOOLEAN_DEFAULTS = {
   base_sync_accept_local_commits: false,
-  authoring_auto_placement: true
+  authoring_auto_placement: true,
+  followup_auto_placement: true
 };
 export const SESSION_DEFAULT_BOOLEAN_KEYS = Object.keys(BOOLEAN_DEFAULTS);
 
