@@ -1507,6 +1507,18 @@ describe('spec conversation clicks', () => {
 });
 
 /**
+ * Take the original out of the queue, so that it waits for nothing.
+ *
+ * @param {any} h
+ */
+function endWait(h) {
+  h.store.remove(ROOT, {
+    bead_id: O,
+    expected_revision: h.store.snapshot(ROOT).revision
+  });
+}
+
+/**
  * @param {ReturnType<typeof fixture>} h
  * @param {boolean} enabled
  * @param {string} [root]
@@ -1807,6 +1819,19 @@ describe('turning the switch back on', () => {
     expect(h.launcher.launch).toHaveBeenCalledOnce();
   });
 
+  test('keeps the record when the last wait ends while the windows are listed', async () => {
+    const h = await leftClosed();
+    h.launcher.listPanes.mockImplementation(async () => {
+      endWait(h);
+      return { ok: true, rows: [] };
+    });
+
+    await h.authoring.reopenDisabled(ROOT);
+
+    expect(h.launcher.launch).not.toHaveBeenCalled();
+    expect(record(h).reason).toBe('disabled');
+  });
+
   test('keeps the record while the window list cannot be read', async () => {
     const h = await leftClosed();
     h.launcher.listPanes.mockResolvedValue(/** @type {any} */ ({ ok: false }));
@@ -2028,6 +2053,44 @@ describe('a small prerequisite nobody queued', () => {
       expect(claimDirectPlacementNotice).not.toHaveBeenCalled();
     }
   );
+
+  test('keeps its notice for a later wait when this one ends during the reads', async () => {
+    const h = unplaced();
+    h.readFollowupPlacement.mockImplementationOnce(async () => {
+      endWait(h);
+      return false;
+    });
+
+    await observe(h);
+
+    expect(notices(h)).toEqual({});
+    expect(h.notifier.conversationConfirm).not.toHaveBeenCalled();
+  });
+
+  test('names only the work that still waits', async () => {
+    const h = unplaced();
+    h.store.place(ROOT, {
+      bead_id: 'UI-other-original',
+      expected_revision: h.store.snapshot(ROOT).revision
+    });
+    h.store.recordAdmission(ROOT, {
+      bead_id: 'UI-other-original',
+      reason: 'prerequisite_unmet',
+      blockers: BLOCKERS
+    });
+    h.readFollowupPlacement.mockImplementationOnce(async () => {
+      endWait(h);
+      return false;
+    });
+
+    await observe(h);
+
+    expect(h.notifier.conversationConfirm).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        direct_placement: { originals: ['UI-other-original'] }
+      })
+    );
+  });
 
   test('is left alone when a placement is accepted during the reads', async () => {
     const h = unplaced();

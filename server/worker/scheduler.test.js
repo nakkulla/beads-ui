@@ -61111,11 +61111,13 @@ else:
           pane_id: '%99',
           placement: input.placement
         }));
+        /** @type {Promise<void>[]} */
+        const observations = [];
         const real = specAuthoring.createSpecAuthoring;
         const spy = vi
           .spyOn(specAuthoring, 'createSpecAuthoring')
-          .mockImplementation((deps) =>
-            real({
+          .mockImplementation((deps) => {
+            const authoring = real({
               ...deps,
               launcher: /** @type {any} */ ({
                 listPanes: async () => ({ ok: true, rows: [] }),
@@ -61132,13 +61134,27 @@ else:
                 () => ({ fresh_runtime: 'claude' })
               ),
               existsSync: () => false
-            })
-          );
+            });
+            return {
+              ...authoring,
+              observe: (input) => {
+                const observation = authoring.observe(input);
+                observations.push(observation);
+                return observation;
+              }
+            };
+          });
         onTestFinished(() => spy.mockRestore());
         const linked_later = [
           'a handoff that names it',
           'a link made after the stop'
         ].includes(entry);
+        /** @type {() => Promise<any>} */
+        let answer = async () => ({
+          ok: true,
+          found: true,
+          value: { followup_auto_placement: placement }
+        });
         const s = await stopped({
           reason: linked_later ? 'authority' : 'prerequisite',
           ...(entry === 'a blocks report'
@@ -61146,13 +61162,7 @@ else:
             : {}),
           linked: linked_later ? {} : { [PRE]: 'open' },
           metadata: { [PRE]: metadata },
-          seams: {
-            kvGet: async () => ({
-              ok: true,
-              found: true,
-              value: { followup_auto_placement: placement }
-            })
-          }
+          seams: { kvGet: () => answer() }
         });
         if (entry === 'a handoff that names it') {
           await handOff(s);
@@ -61162,6 +61172,16 @@ else:
         }
         return {
           ...s,
+          /** One check, which does not wait for the observation it starts. */
+          check: s.pass,
+          pass: async () => {
+            await s.pass();
+            await Promise.all(observations);
+          },
+          /** @param {() => Promise<any>} read */
+          answerPlacement: (read) => {
+            answer = read;
+          },
           open,
           queue: () => s.env.store.snapshot(WS),
           notices: () =>
@@ -61328,6 +61348,68 @@ else:
 
         expect(during).toBe(0);
         expect(s.open).toHaveBeenCalledOnce();
+      });
+
+      test.each(['a blocks report', 'a link made after the stop'])(
+        'drops the list when the window stopped elsewhere during the read after %s',
+        async (entry) => {
+          const s = await waiting(/** @type {any} */ (entry));
+          const before = s.attempt().prerequisite_wait;
+          s.links.set('S1-more', 'open');
+          const read = s.env.bd.readStatus;
+          s.env.bd.readStatus = async (/** @type {string} */ id) => {
+            const { continuity } = s.attempt();
+            s.rewrite((row) => {
+              row.stop_id = 'the next stop';
+            });
+            s.env.store.updateAttempt(WS, {
+              attempt_id: s.attempt_id,
+              patch: {
+                continuity: /** @type {any} */ ({
+                  ...continuity,
+                  stop_id: 'the next stop'
+                })
+              }
+            });
+            return read(id);
+          };
+
+          await s.pass();
+
+          expect(s.attempt().prerequisite_wait).toEqual(before);
+        }
+      );
+
+      test('continues the window while an opening does not answer', async () => {
+        const s = await waiting('a blocks report');
+        /** @type {(outcome: any) => void} */
+        let answer = () => {};
+        s.open.mockReturnValue(
+          new Promise((resolve) => {
+            answer = resolve;
+          })
+        );
+        onTestFinished(() => answer({ session: 'not_launched', reason: 'x' }));
+        await s.check();
+        await vi.waitFor(() => expect(s.open).toHaveBeenCalledOnce());
+        s.links.set(PRE, 'closed');
+
+        await s.check();
+
+        expect(s.actions).toEqual(['resume']);
+      });
+
+      test('starts no second observation while one does not answer', async () => {
+        const s = await waiting('a blocks report', { metadata: SMALL });
+        const kvGet = vi.fn(() => new Promise(() => {}));
+        s.answerPlacement(kvGet);
+        await s.check();
+        await vi.waitFor(() => expect(kvGet).toHaveBeenCalledOnce());
+
+        await s.check();
+        await flush();
+
+        expect(kvGet).toHaveBeenCalledOnce();
       });
 
       test.each(['a blocks report', 'a link made after the stop'])(

@@ -5988,16 +5988,10 @@ export function refreshConversationSwitch() {
 }
 
 /**
- * Push the current queue snapshot to every subscriber of a workspace.
- *
- * Exported since UI-04vo: the analysis submit path converges through the same
- * queue CAS and must publish the result on the SAME channel, rather than
- * growing a second push with its own decoration.
- *
  * @param {string} workspace_key
  * @param {Record<string, unknown>} queue
  */
-export function fanout(workspace_key, queue) {
+function pushQueue(workspace_key, queue) {
   try {
     const body = {
       root_dir: workspace_key,
@@ -6017,6 +6011,45 @@ export function fanout(workspace_key, queue) {
   }
 }
 
+/**
+ * Push the current queue snapshot to every subscriber of a workspace, and that
+ * of every other workspace whose work waits for a prerequisite of this one: its
+ * card shows how far the prerequisite got, and nothing in its own queue moves.
+ *
+ * Exported since UI-04vo: the analysis submit path converges through the same
+ * queue CAS and must publish the result on the SAME channel, rather than
+ * growing a second push with its own decoration.
+ *
+ * @param {string} workspace_key
+ * @param {Record<string, unknown>} queue
+ */
+export function fanout(workspace_key, queue) {
+  pushQueue(workspace_key, queue);
+  for (const [root, subscribers] of SUBSCRIBERS) {
+    if (root === workspace_key || subscribers.size === 0) {
+      continue;
+    }
+    try {
+      const waiting = queueStore().snapshot(root);
+      const ids = new Set(
+        specAuthoringEvidence(root, waiting).flatMap(({ blockers }) =>
+          blockers.filter((blocker) => blocker.rig).map((blocker) => blocker.id)
+        )
+      );
+      if (
+        ids.size > 0 &&
+        Object.values(ownerRootsForBlockerIds(ids, root)).includes(
+          workspace_key
+        )
+      ) {
+        pushQueue(root, waiting);
+      }
+    } catch (err) {
+      log('foreign prerequisite push failed for %s: %o', root, err);
+    }
+  }
+}
+
 // Autonomous scheduler transitions (dispatch, admission refusal, done/fail)
 // emit queue-events; fan the fresh snapshot out so clients see them without
 // waiting for their next own mutation (worker-autorun-policy §6).
@@ -6025,28 +6058,6 @@ onQueueChanged((workspace) => {
     fanout(workspace, queueStore().snapshot(workspace));
   } catch (err) {
     log('queue-changed fanout failed for %s: %o', workspace, err);
-  }
-  // Foreign draft progress changes the waiting card without moving its queue revision.
-  for (const [root, subscribers] of SUBSCRIBERS) {
-    if (root === workspace || subscribers.size === 0) {
-      continue;
-    }
-    try {
-      const queue = queueStore().snapshot(root);
-      const ids = new Set(
-        specAuthoringEvidence(root, queue).flatMap(({ blockers }) =>
-          blockers.filter((blocker) => blocker.rig).map((blocker) => blocker.id)
-        )
-      );
-      if (
-        ids.size > 0 &&
-        Object.values(ownerRootsForBlockerIds(ids, root)).includes(workspace)
-      ) {
-        fanout(root, queue);
-      }
-    } catch (err) {
-      log('foreign spec authoring fanout failed for %s: %o', root, err);
-    }
   }
 });
 

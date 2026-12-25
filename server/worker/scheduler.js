@@ -2569,6 +2569,8 @@ export function createScheduler(deps) {
   // re-observes with.
   /** @type {Map<string, ReturnType<typeof setTimeout>>} */
   const spec_draft_timers = new Map();
+  /** @type {Set<string>} Attempts whose kept prerequisites are observed now. */
+  const kept_observations = new Set();
   /** @type {ReturnType<typeof createExternalWaitSessionResume>|null} */
   let external_wait_session_resume = null;
 
@@ -2647,9 +2649,11 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {Attempt} attempt
+   * @param {string|undefined} stop_id - The stop the check began at. The window
+   * can go on and stop elsewhere during the reads, and the list is not that one's.
    * @param {Array<{ id: string, rig: string|null, status: string }>} [read]
    */
-  async function observeKeptPrerequisites(workspace, attempt, read) {
+  async function observeKeptPrerequisites(workspace, attempt, stop_id, read) {
     const { attempt_id, bead_id } = attempt;
     try {
       let blockers = read;
@@ -2665,11 +2669,12 @@ export function createScheduler(deps) {
       if (
         continuity?.phase !== 'waiting' ||
         continuity.wait !== 'prerequisite' ||
-        !continuity.stop_id
+        !stop_id ||
+        continuity.stop_id !== stop_id
       ) {
         return;
       }
-      const wait = { stop_id: continuity.stop_id, blockers };
+      const wait = { stop_id, blockers };
       if (
         (current.prerequisite_wait || blockers.length > 0) &&
         !isDeepStrictEqual(current.prerequisite_wait, wait)
@@ -2684,11 +2689,20 @@ export function createScheduler(deps) {
         }
         notifyChanged(workspace);
       }
-      if (blockers.length > 0) {
-        await observePrerequisiteSpecs(workspace, blockers);
+      if (blockers.length > 0 && !kept_observations.has(attempt_id)) {
+        // The check that brought this list goes through the windows one by one,
+        // so a slow read or opening here must not hold up the next window.
+        kept_observations.add(attempt_id);
+        void observePrerequisiteSpecs(workspace, blockers)
+          .catch((err) => {
+            log('kept prerequisites unobserved for %s: %o', attempt_id, err);
+          })
+          .finally(() => {
+            kept_observations.delete(attempt_id);
+          });
       }
     } catch (err) {
-      log('kept prerequisites unobserved for %s: %o', attempt_id, err);
+      log('kept prerequisites unread for %s: %o', attempt_id, err);
     }
   }
 
@@ -20300,7 +20314,7 @@ export function createScheduler(deps) {
         });
       }
       if (waits) {
-        await observeKeptPrerequisites(workspace, attempt, open);
+        await observeKeptPrerequisites(workspace, attempt, row.stop_id, open);
       }
       return waits || waiting;
     } catch (err) {
@@ -20523,7 +20537,7 @@ export function createScheduler(deps) {
         const checked = await checkPrerequisiteReturn(workspace, current);
         if (!checked.ok) {
           // The return is refused for as long as a prerequisite stays open.
-          await observeKeptPrerequisites(workspace, current);
+          await observeKeptPrerequisites(workspace, current, row.stop_id);
           return;
         }
         instructions = checked.block;
@@ -20557,7 +20571,12 @@ export function createScheduler(deps) {
         });
       }
       if (issue?.id === bead_id) {
-        await observeKeptPrerequisites(workspace, current, blockers || []);
+        await observeKeptPrerequisites(
+          workspace,
+          current,
+          row.stop_id,
+          blockers || []
+        );
       }
       return;
     }

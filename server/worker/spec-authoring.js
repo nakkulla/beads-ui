@@ -1060,6 +1060,23 @@ export function createSpecAuthoring(deps) {
     return { launched: false, session: 'not_launched', reason };
   }
 
+  /**
+   * The originals that still wait for this Bead. A wait can end during the
+   * reads that led here, and nothing may be reserved for one that did.
+   *
+   * @param {string} bead_id
+   * @param {SpecEvidence[]} originals
+   */
+  function stillWaiting(bead_id, originals) {
+    return originals.flatMap(({ workspace, bead_id: original_id }) =>
+      specAuthoringEvidence(workspace, deps.store.snapshot(workspace)).filter(
+        (evidence) =>
+          evidence.bead_id === original_id &&
+          evidence.blockers.some((blocker) => blocker.id === bead_id)
+      )
+    );
+  }
+
   /** @param {string} root */
   function repositoryOpens(root) {
     return specAuthoringOpensAutomatically(
@@ -1465,11 +1482,17 @@ export function createSpecAuthoring(deps) {
     if (!due()) {
       return;
     }
-    const { issue, originals } = await find();
+    const { issue, originals: found } = await find();
     if (
       !isPlaceable(issue) ||
       (await placementOf(root)) !== false ||
-      (await conversationGate(root, bead_id)) ||
+      (await conversationGate(root, bead_id))
+    ) {
+      return;
+    }
+    const originals = stillWaiting(bead_id, found);
+    if (
+      originals.length === 0 ||
       // A placement accepted during the reads above is being finished.
       !due() ||
       !deps.store.claimDirectPlacementNotice(root, bead_id).ok
@@ -1515,13 +1538,17 @@ export function createSpecAuthoring(deps) {
     }
     in_flight.add(key);
     try {
-      const { target, unread } = await judgeTarget(root, bead_id, find());
-      if (reopens && target && repairsTool(bead_id, target)) {
+      const { target: judged, unread } = await judgeTarget(
+        root,
+        bead_id,
+        find()
+      );
+      if (reopens && judged && repairsTool(bead_id, judged)) {
         return;
       }
       const until_ms =
-        target?.state === 'spec_needed'
-          ? specDraftLimitAt(target.issue, now())
+        judged?.state === 'spec_needed'
+          ? specDraftLimitAt(judged.issue, now())
           : null;
       if (until_ms !== null) {
         deps.onDraftDeferred?.({ workspace, root, blocker, until_ms });
@@ -1531,7 +1558,7 @@ export function createSpecAuthoring(deps) {
       if (!unread) {
         deps.onDraftSettled?.({ root, bead_id });
       }
-      if (!target || target.state !== 'spec_needed') {
+      if (!judged || judged.state !== 'spec_needed') {
         return;
       }
       /** @type {Awaited<ReturnType<typeof conversationGate>>} */
@@ -1544,6 +1571,13 @@ export function createSpecAuthoring(deps) {
       // A first opening records an unreadable window list as its failure. A
       // taken-back one still has its record and waits for a readable list.
       if (gate && (reopens || gate.reason === 'live_conversation')) {
+        return;
+      }
+      const target = {
+        ...judged,
+        originals: stillWaiting(bead_id, judged.originals)
+      };
+      if (target.originals.length === 0) {
         return;
       }
       const opens = opensAutomatically(root, bead_id, target);

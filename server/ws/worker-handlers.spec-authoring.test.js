@@ -46,6 +46,7 @@ const {
 const { setConnWorkspace } = await import('./context.js');
 const {
   decorateQueue,
+  fanout,
   handleSubscribeWorkerQueue,
   handleWorkerSpecAuthoringAutoOpen,
   handleWorkerSpecAuthoringSession,
@@ -239,6 +240,31 @@ test('pushes foreign prerequisite turn updates to the original workspace subscri
   expect(socket.send.mock.calls).toEqual([
     [expect.stringContaining('다음 범위를 확인해 주세요.')]
   ]);
+});
+
+test('pushes the card of the original when its foreign prerequisite is placed', async () => {
+  const { owner, blocker, store } = await seedForeignSpecAuthoring();
+  /** @type {any} */
+  const socket = { send: vi.fn(), readyState: 1, OPEN: 1 };
+  setConnWorkspace(socket, { root_dir: ROOT, db_path: '' });
+  handleSubscribeWorkerQueue(socket, {
+    id: 'subscribe-place',
+    type: 'subscribe-worker-queue',
+    payload: { id: 'spec' }
+  });
+  socket.send.mockClear();
+  const placed = store.place(owner, {
+    bead_id: blocker,
+    expected_revision: store.snapshot(owner).revision
+  });
+
+  fanout(owner, /** @type {any} */ (placed.queue));
+
+  expect(socket.send).toHaveBeenCalledOnce();
+  expect(
+    /** @type {any} */ (decorateQueue(ROOT, store.snapshot(ROOT)))
+      .spec_authoring
+  ).toEqual({});
 });
 
 /**
