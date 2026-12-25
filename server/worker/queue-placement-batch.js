@@ -11,6 +11,7 @@ import { waitingLayout } from '../../app/utils/placement/compute.js';
 import { debug } from '../logging.js';
 import { writePrerequisites } from '../placement/prerequisites.js';
 import {
+  batchReplanDrops,
   checkedBatchReplan,
   fanout,
   laneBlocksEdges
@@ -358,7 +359,13 @@ async function inspect(turn, ids) {
       ids.map((id) => (checked.has(id) ? check(id) : { ok: true }))
     );
     const declined = checks.find((a) => !a.ok && !retryable(a.reason));
-    if (declined || checks.every((a) => a.ok) || turn.attempt === CHECK_LIMIT) {
+    // A decline refuses an append group whole. A replan only leaves that bead
+    // out, so the failed reads of the others still get their attempts.
+    if (
+      (declined && input.mode === 'append') ||
+      !checks.some((a) => !a.ok && retryable(a.reason)) ||
+      turn.attempt === CHECK_LIMIT
+    ) {
       return checks;
     }
   }
@@ -385,7 +392,7 @@ function commit(turn, queue, input, ids, admissions, waits) {
   // read of an earlier bead only timed out.
   const declined = admissions.findIndex((a) => !a.ok && !retryable(a.reason));
   const given = declined === -1 ? admissions.findIndex((a) => !a.ok) : declined;
-  if (given !== -1) {
+  if (input.mode === 'append' && given !== -1) {
     const reason = admissions[given].reason || 'git_error';
     edit(turn, (r, u) =>
       settleBatchUnit(
@@ -403,15 +410,55 @@ function commit(turn, queue, input, ids, admissions, waits) {
     );
     return;
   }
-  const added = input.mode === 'append' ? ids : input.chosen;
-  for (const [i, id] of ids.entries()) {
-    const refusal = registrationRefusal(admissions[i], id);
-    if (added.includes(id) && refusal) {
-      reject(turn, refusal);
+  /** @type {Set<string>} */
+  let changed = new Set();
+  /** @type {Map<string,string>} */
+  let dropped = new Map();
+  if (input.mode === 'append') {
+    for (const [i, id] of ids.entries()) {
+      const refusal = registrationRefusal(admissions[i], id);
+      if (refusal) {
+        reject(turn, refusal);
+        return;
+      }
+    }
+  } else {
+    if (!validReplanSelection(queue, input)) {
+      reject(turn, 'layout_changed');
       return;
     }
+    changed = replanChanges(waitingLayout(queue), input);
+    dropped = batchReplanDrops(
+      root,
+      queue,
+      input,
+      changed,
+      new Map(ids.map((id, i) => [id, admissions[i]]))
+    );
   }
-  const edges = ids.flatMap((id, i) => registrationEdges(id, admissions[i]));
+  /** @param {string} id
+   * @returns {Item} */
+  const untouched = (id) => {
+    const reason = dropped.get(id);
+    return reason
+      ? { id, state: 'rejected', reason }
+      : {
+          id,
+          state: 'unchanged',
+          position: registeredPosition(queue, id) || undefined
+        };
+  };
+  // Nothing passed, so not even the strategy is saved (UI-rj2g).
+  if (dropped.size && dropped.size === changed.size) {
+    edit(turn, (r, u) => settleBatchUnit(r, u, ids.map(untouched)));
+    return;
+  }
+  const added = (input.mode === 'append' ? ids : input.chosen).filter(
+    (id) => !dropped.has(id)
+  );
+  const edges = ids.flatMap((id, i) =>
+    dropped.has(id) ? [] : registrationEdges(id, admissions[i])
+  );
   const stale = ids.filter(
     (id, i) => admissions[i].stale && added.includes(id)
   );
@@ -443,6 +490,9 @@ function commit(turn, queue, input, ids, admissions, waits) {
     }
     /** @type {Item[]} */
     const items = ids.map((id) => {
+      if (dropped.has(id)) {
+        return untouched(id);
+      }
       const before = registeredPosition(queue, id);
       const position =
         positions.find((p) => p.bead_id === id) || registeredPosition(next, id);
@@ -505,8 +555,9 @@ function commit(turn, queue, input, ids, admissions, waits) {
       root,
       queue,
       input,
+      changed,
+      dropped,
       edges,
-      admissions,
       waits
     );
     if (!plan) {
@@ -519,17 +570,7 @@ function commit(turn, queue, input, ids, admissions, waits) {
     if (canonicalJson(waitingLayout(queue)) === canonicalJson(layout)) {
       wake = false;
       if (!placement_strategy) {
-        edit(turn, (r, u) =>
-          settleBatchUnit(
-            r,
-            u,
-            ids.map((id) => ({
-              id,
-              state: 'unchanged',
-              position: registeredPosition(queue, id) || undefined
-            }))
-          )
-        );
+        edit(turn, (r, u) => settleBatchUnit(r, u, ids.map(untouched)));
         return;
       }
       result = store.setPlacementStrategy(root, {

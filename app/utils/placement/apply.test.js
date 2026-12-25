@@ -2140,3 +2140,65 @@ test('confirms a lost replan reply from the actual waiting order', async () => {
     'worker-placement-preview'
   ]);
 });
+
+describe('sendReplan with beads left out by the server', () => {
+  const skipped = [{ id: 'B', reason: 'plan_missing' }];
+
+  function automaticReplan() {
+    return {
+      ...computePlacement({
+        mode: 'replan',
+        queue: { revision: 4 },
+        chosen: ['A', 'B'],
+        relations: {},
+        display_order: ['A', 'B']
+      }),
+      auto_position: true
+    };
+  }
+
+  test('reports the seated and the left out beads', async () => {
+    const positions = [
+      { bead_id: 'A', lane: 'parallel', index: 0, source: 'recommended' }
+    ];
+    const transport = vi.fn().mockResolvedValue({
+      applied: true,
+      conflict: false,
+      positions,
+      skipped,
+      queue: { revision: 5, queue: [{ bead_id: 'A' }] }
+    });
+
+    const result = await sendReplan(
+      transport,
+      '/repo',
+      automaticReplan(),
+      vi.fn()
+    );
+
+    expect(result).toEqual({
+      placed: ['A'],
+      positions,
+      skipped,
+      stopped: null
+    });
+  });
+
+  test('reports only the left out beads when nothing changed', async () => {
+    const transport = vi.fn().mockResolvedValue({
+      applied: false,
+      conflict: false,
+      skipped,
+      queue: { revision: 4, queue: [] }
+    });
+
+    const result = await sendReplan(
+      transport,
+      '/repo',
+      automaticReplan(),
+      vi.fn()
+    );
+
+    expect(result).toEqual({ placed: [], skipped, stopped: null });
+  });
+});

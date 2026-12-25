@@ -24,6 +24,7 @@
  * @import { PlacementRefreshCounts, RequestEnvelope } from '../../app/protocol.js'
  * @import { Queue } from '../worker/queue-store.js'
  * @import { KeyedSubscriber } from './push-patch.js'
+ * @typedef {Extract<import('../worker/queue-placement-batch-records.js').Selection,{mode:'replan'}>} ReplanSelection
  */
 import { createHash, randomUUID } from 'node:crypto';
 import nodeFs from 'node:fs';
@@ -229,9 +230,11 @@ import {
 } from '../worker/queue-placement-batch.js';
 import {
   finalizeReplan,
+  reduceReplan,
+  registeredPosition,
   registrationEdges,
-  registrationRefusal,
   replanChanges,
+  replanDropReason,
   replanPositions,
   validAutoPosition,
   validReplanSelection
@@ -7554,6 +7557,8 @@ export function handleUnsubscribeWorkerQueue(ws, req) {
  * @param {import('../worker/queue-store.js').QueueOpResult} result
  * @param {boolean} [notify] - False when the shared body already fanned out.
  * @param {import('../../app/utils/placement/apply.js').Position[]} [positions]
+ * @param {Array<{id:string,reason:string}>} [skipped] - Beads an automatic
+ * replan left out.
  */
 function replyMutation(
   ws,
@@ -7561,7 +7566,8 @@ function replyMutation(
   workspace_key,
   result,
   notify = true,
-  positions
+  positions,
+  skipped = []
 ) {
   ws.send(
     JSON.stringify(
@@ -7569,6 +7575,7 @@ function replyMutation(
         applied: result.ok,
         ...result.batch,
         ...(positions ? { positions, revision: result.queue.revision } : {}),
+        ...(skipped.length ? { skipped } : {}),
         conflict: result.conflict,
         queue: decorateQueue(workspace_key, /** @type {any} */ (result.queue))
       })
@@ -8164,17 +8171,23 @@ export async function handleWorkerQueueReplan(ws, req) {
   const stale = [];
   /** @type {{blocker:string,blockee:string}[]} */
   const edges = [];
+  /** @type {Map<string,string>} */
+  const dropped = new Map();
   for (const id of changed) {
-    const admission = await checkWorkerQueueAdmission(key, id, automatic);
-    if (
-      !admission.ok ||
-      (automatic &&
-        p.chosen.includes(id) &&
-        (registrationRefusal(admission, id) ||
-          (!available.has(id) &&
-            (admission.issue?.id !== id ||
-              admission.issue?.status !== 'open'))))
-    ) {
+    /** @type {import('../worker/admission.js').AdmissionResult} */
+    const admission = automatic
+      ? await checkWorkerQueueAdmission(key, id, true).catch((err) => {
+          log('replan admission read for %s failed: %o', id, err);
+          return { ok: false, reason: /** @type {const} */ ('git_error') };
+        })
+      : await checkWorkerQueueAdmission(key, id, false);
+    if (automatic) {
+      const reason = replanDropReason(id, admission, p.chosen, available);
+      if (reason) {
+        dropped.set(id, reason);
+        continue;
+      }
+    } else if (!admission.ok) {
       refuse();
       return;
     }
@@ -8205,7 +8218,18 @@ export async function handleWorkerQueueReplan(ws, req) {
     queue.placement_waiting_status,
     strategy
   );
+  // A defer settled while the admissions were read wins over this request,
+  // also for a bead that passed while another one was left out (UI-rj2g).
+  const raw = snapshot();
+  const deferred =
+    automatic &&
+    [...changed].some(
+      (id) =>
+        revisionOf(p) <= (raw.followup_invalid_through[id] ?? -1) ||
+        revisionOf(p) <= (raw.placement_batches?.invalid_through?.[id] ?? -1)
+    );
   if (
+    deferred ||
     !matches() ||
     (!automatic &&
       (!queue.placement_status ||
@@ -8217,6 +8241,19 @@ export async function handleWorkerQueueReplan(ws, req) {
         )))
   ) {
     refuse();
+    return;
+  }
+  const skipped = [...dropped].map(([id, reason]) => ({ id, reason }));
+  if (dropped.size && dropped.size === changed.size) {
+    replyMutation(
+      ws,
+      req,
+      key,
+      { ok: false, conflict: false, queue: snapshot() },
+      false,
+      undefined,
+      skipped
+    );
     return;
   }
   const waiting = Object.keys(movablePositions(queue));
@@ -8244,54 +8281,73 @@ export async function handleWorkerQueueReplan(ws, req) {
     refuse();
     return;
   }
-  const plan = (automatic ? registrationPlan : computePlacement)({
-    mode: 'replan',
-    placement_strategy: strategy,
-    queue,
-    relations: queue.placement_relations,
-    chosen: p.chosen,
-    display_order: p.display_order,
-    priority: placementPriority(key, queue),
-    pins: p.pins
-  });
-  const layout = automatic ? plan.layout : p.layout;
-  if (
-    plan.blocked ||
-    (!automatic && canonicalJson(plan.layout) !== canonicalJson(p.layout)) ||
-    (automatic &&
-      !validateAutomaticLayout(
-        key,
-        queue,
-        plan,
-        p.layout,
-        edges,
+  const plan = automatic
+    ? automaticReplan(key, snapshot(), queue, {
+        selection: { ...p, placement_strategy: strategy },
         changed,
+        dropped,
+        edges,
         waits
-      ))
+      })
+    : computePlacement({
+        mode: 'replan',
+        placement_strategy: strategy,
+        queue,
+        relations: queue.placement_relations,
+        chosen: p.chosen,
+        display_order: p.display_order,
+        priority: placementPriority(key, queue),
+        pins: p.pins
+      });
+  if (
+    !plan ||
+    plan.blocked ||
+    (!automatic && canonicalJson(plan.layout) !== canonicalJson(p.layout))
   ) {
     refuse();
     return;
   }
+  const layout = automatic
+    ? /** @type {Record<string,string[]>} */ (plan.layout)
+    : p.layout;
+  /**
+   * The actual seats to report. A passed waiting bead the recalculation left
+   * in its seat is not in the plan's order, so its seat is added here.
+   *
+   * @param {import('../worker/queue-store.js').Queue} next
+   */
+  const seats = (next) => {
+    const positions = replanPositions(next, plan);
+    for (const id of dropped.size ? changed : []) {
+      const seat =
+        !dropped.has(id) &&
+        !positions.some((position) => position.bead_id === id) &&
+        registeredPosition(next, id);
+      if (seat) {
+        positions.push(seat);
+      }
+    }
+    return positions;
+  };
   if (canonicalJson(before) === canonicalJson(layout)) {
-    if (strategy !== queue.placement_strategy) {
-      replyMutation(
-        ws,
-        req,
-        key,
-        queueStore().setPlacementStrategy(key, {
+    const save = strategy !== queue.placement_strategy;
+    /** @type {import('../worker/queue-store.js').QueueOpResult} */
+    const kept = save
+      ? queueStore().setPlacementStrategy(key, {
           placement_strategy: strategy,
           expected_revision: queue.revision
         })
-      );
-    } else {
-      replyMutation(
-        ws,
-        req,
-        key,
-        { ok: true, conflict: false, queue: snapshot() },
-        false
-      );
-    }
+      : { ok: true, conflict: false, queue: snapshot() };
+    const partial = kept.ok && dropped.size > 0;
+    replyMutation(
+      ws,
+      req,
+      key,
+      kept,
+      save,
+      partial ? seats(kept.queue) : undefined,
+      partial ? skipped : []
+    );
     return;
   }
   const result = queueStore().replan(key, {
@@ -8309,7 +8365,8 @@ export async function handleWorkerQueueReplan(ws, req) {
     key,
     result,
     true,
-    automatic && result.ok ? replanPositions(result.queue, plan) : undefined
+    automatic && result.ok ? seats(result.queue) : undefined,
+    result.ok ? skipped : []
   );
   if (result.ok) {
     void tickWorkerQueue(key).catch((err) => log('tick after replan: %o', err));
@@ -8344,62 +8401,111 @@ function validateAutomaticLayout(
   );
 }
 
-/** @param {string} key
+/**
+ * Plan an automatic replan on the latest queue and recheck it. When beads were
+ * dropped the sent layout no longer applies, so the seats the server computes
+ * for the rest take its place as the reference (UI-rj2g).
+ *
+ * @param {string} key
  * @param {import('../worker/queue-store.js').Queue} snapshot
- * @param {Extract<import('../worker/queue-placement-batch-records.js').Selection,{mode:'replan'}>} input
- * @param {{blocker:string,blockee:string}[]} edges
- * @param {import('../worker/admission.js').AdmissionResult[]} admissions
- * @param {{blocker:string,blockee:string}[]} [waits] */
-export function checkedBatchReplan(
+ * @param {any} queue - The decorated snapshot.
+ * @param {{selection:Pick<ReplanSelection,'chosen'|'unchecked'|'display_order'|'layout'|'pins'|'placement_strategy'>,changed:Set<string>,dropped:ReadonlyMap<string,string>,edges:{blocker:string,blockee:string}[],waits:{blocker:string,blockee:string}[]}} input
+ * @returns {import('../../app/utils/placement/compute.js').PlacementPlan|null}
+ */
+function automaticReplan(
   key,
   snapshot,
-  input,
-  edges,
-  admissions,
-  waits = []
+  queue,
+  { selection, changed, dropped, edges, waits }
 ) {
-  if (!validReplanSelection(snapshot, input)) {
+  const kept = dropped.size
+    ? reduceReplan(snapshot, selection, changed, dropped)
+    : selection;
+  const plan = registrationPlan({
+    mode: 'replan',
+    queue,
+    chosen: kept.chosen,
+    display_order: kept.display_order,
+    placement_strategy: kept.placement_strategy,
+    relations: queue.placement_relations,
+    priority: placementPriority(key, queue),
+    pins: /** @type {any} */ (kept.pins)
+  });
+  // Copied, because the final check reorders the plan's own layout.
+  const proposed = dropped.size
+    ? /** @type {Record<string,string[]>} */ (structuredClone(plan.layout))
+    : kept.layout;
+  if (
+    dropped.size &&
+    !validReplanSelection(snapshot, { ...kept, layout: proposed })
+  ) {
     return null;
   }
+  const passed = new Set([...changed].filter((id) => !dropped.has(id)));
+  return validateAutomaticLayout(
+    key,
+    queue,
+    plan,
+    proposed,
+    edges,
+    passed,
+    waits
+  )
+    ? plan
+    : null;
+}
+
+/**
+ * The beads a batch replan leaves out, with each one's own reason.
+ *
+ * @param {string} key
+ * @param {import('../worker/queue-store.js').Queue} snapshot
+ * @param {ReplanSelection} input
+ * @param {Set<string>} changed
+ * @param {Map<string,import('../worker/admission.js').AdmissionResult>} admissions
+ */
+export function batchReplanDrops(key, snapshot, input, changed, admissions) {
   const available = new Set(
     runnableRows(key, snapshot)
       .filter(isPlaceableCandidate)
       .map((row) => row.bead_id)
   );
-  if (
-    input.chosen.some(
-      (id) =>
-        !available.has(id) &&
-        !admissions.some(
-          (a) => a.issue?.id === id && a.issue?.status === 'open'
-        )
-    )
-  ) {
-    return null;
+  /** @type {Map<string,string>} */
+  const dropped = new Map();
+  for (const [id, admission] of admissions) {
+    const reason =
+      changed.has(id) &&
+      replanDropReason(id, admission, input.chosen, available);
+    if (reason) {
+      dropped.set(id, reason);
+    }
   }
-  const changed = replanChanges(waitingLayout(snapshot), input);
-  const queue = /** @type {any} */ (decorateQueue(key, snapshot));
-  const plan = registrationPlan({
-    mode: 'replan',
-    queue,
-    chosen: input.chosen,
-    display_order: input.display_order,
-    placement_strategy: input.placement_strategy,
-    relations: queue.placement_relations,
-    priority: placementPriority(key, queue),
-    pins: /** @type {any} */ (input.pins)
-  });
-  return validateAutomaticLayout(
-    key,
-    queue,
-    plan,
-    input.layout,
-    edges,
+  return dropped;
+}
+
+/** @param {string} key
+ * @param {import('../worker/queue-store.js').Queue} snapshot
+ * @param {ReplanSelection} input
+ * @param {Set<string>} changed
+ * @param {ReadonlyMap<string,string>} dropped
+ * @param {{blocker:string,blockee:string}[]} edges
+ * @param {{blocker:string,blockee:string}[]} waits */
+export function checkedBatchReplan(
+  key,
+  snapshot,
+  input,
+  changed,
+  dropped,
+  edges,
+  waits
+) {
+  return automaticReplan(key, snapshot, decorateQueue(key, snapshot), {
+    selection: input,
     changed,
+    dropped,
+    edges,
     waits
-  )
-    ? plan
-    : null;
+  });
 }
 
 /**
