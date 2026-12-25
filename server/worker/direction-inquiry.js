@@ -39,11 +39,16 @@ import {
   getConversationSettings
 } from '../conversation-settings.js';
 import { debug } from '../logging.js';
+import { listAgyAccounts } from '../routes/agy-usage.js';
+import { resolveCswapPath } from '../routes/claude-usage.js';
+import { matchingAgySlots } from './agy-active-account.js';
+import { activeAgySlot } from './agy-model-list.js';
 import {
   conversationResultFormat,
   resultPublisherPath
 } from './attempt-facts.js';
 import { workflowReferencePath } from './attempt-facts.js';
+import { attemptWindowEnded, focusAttemptWindow } from './attempt-return.js';
 import { isNoProgressStop } from './authoring-evidence.js';
 import { CONVERSATION_FORCE_ENV } from './force/caller.js';
 import { isImplementationSource } from './implementation-attempt.js';
@@ -54,10 +59,14 @@ import {
 import { resultRecordEnv } from './result-record.js';
 import { agyConversationArgs } from './runner/agy.js';
 import { UNKNOWN_RUNNER } from './runner/index.js';
-import { launchOnActiveLogin } from './session-launch-accounts.js';
+import {
+  launchOnActiveLogin,
+  sessionLaunchAccountOptions
+} from './session-launch-accounts.js';
 import { qualifyAttemptSession } from './session-ref.js';
 import { SessionReviewReply } from './session-review.js';
 import { conversationStopLabel } from './session-stall.js';
+import { codexSessionsRoot } from './state-paths.js';
 import {
   clearConversationOpening,
   recoverConversationOpening,
@@ -595,7 +604,7 @@ export function createDirectionInquiry(deps) {
    *
    * @param {import('./tmux-launcher.js').LaunchOutcome} outcome
    * @param {{ session_id: string|null, runner: 'claude'|'codex'|'agy', source: 'attempt'|'fresh', fallback_reason: string|null }} target
-   * @param {{ tmux_session: string, bead_id: string, stop: string, sentence: string|null }} place
+   * @param {{ tmux_session: string, bead_id: string, stop: string|null, sentence: string|null }} place
    * @param {string|null} launch_session_id
    * @returns {InquiryOutcome}
    */
@@ -1132,6 +1141,154 @@ export function createDirectionInquiry(deps) {
 
   return {
     /**
+     * Restore a stopped job as a plain conversation. There is no entry
+     * prompt or result reader here. Only an explicit resume starts work.
+     *
+     * @param {string} workspace
+     * @param {any} attempt
+     * @param {()=>void} confirm
+     * @param {ReturnType<typeof import('./session-review.js').manualReviewGate>} review
+     * @returns {Promise<InquiryOutcome>}
+     */
+    async restoreForClick(workspace, attempt, confirm, review) {
+      const { bead_id, attempt_id, runner, session_id } = attempt;
+      const key = bead_id + ':inquiry';
+      if (
+        in_flight.has(bead_id) ||
+        recoverConversationOpening(workspace, key)
+      ) {
+        return refusal('inquiry_in_flight');
+      }
+      in_flight.add(bead_id);
+      try {
+        const cwd = path.join(attempt.repo, '.worktrees', bead_id);
+        const issue = await deps.bd.readIssue(workspace, bead_id);
+        if (
+          !issue ||
+          issue.id !== bead_id ||
+          issue.status === 'closed' ||
+          !deps.store
+        ) {
+          return refusal('attempt_unavailable');
+        }
+        if (!existsSync(cwd)) {
+          return refusal('worktree_missing');
+        }
+        const sessions_root =
+          runner === 'codex'
+            ? codexSessionsRoot({
+                codex_account: attempt.codex_account,
+                home_dir: deps.sessionRefOptions?.home_dir
+              })
+            : undefined;
+        const own = qualifyAttemptSession({
+          attempt,
+          options: { ...deps.sessionRefOptions, sessions_root }
+        });
+        if (!own.ok) {
+          return refusal(own.reason);
+        }
+        const reason = runnerLivenessRefusal(attempt);
+        if (reason) {
+          return refusal(reason);
+        }
+        if (
+          !(await attemptWindowEnded(launcher, attempt)) ||
+          !(await (deps.sessionEnded ?? launcher.sessionEnded)(session_id))
+        ) {
+          return refusal('runner_liveness_unknown');
+        }
+        await review(null, 'resume', session_id);
+        const accounts = await restoreAccount(attempt, sessions_root);
+        if (!accounts) {
+          return refusal('account_changed');
+        }
+        const record = {
+          bead_id,
+          kind: 'inquiry',
+          provider: runner,
+          session_id,
+          session_id_source: 'launch',
+          mode: 'resume',
+          source: 'attempt',
+          attempt_id,
+          cwd,
+          conversation: null,
+          opening_id: randomUUID(),
+          launched_at: deps.now ? deps.now() : Date.now()
+        };
+        const { tmux_session } = readInquiryConfig();
+        const opened = await launchOnActiveLogin(runner, () =>
+          launcher.launch({
+            ...accounts,
+            marker: PANE_MARKER,
+            key: bead_id,
+            tmux_session,
+            window_name: bead_id,
+            runner,
+            cwd,
+            placement: 'inquiry',
+            restore_only: true,
+            conversation_flags: false,
+            commandArgs:
+              runner === 'agy'
+                ? agyConversationArgs({ conversation_id: session_id })
+                : [runner === 'codex' ? 'resume' : '--resume', session_id],
+            beforeOpen: () => {
+              confirm();
+              if (
+                deps.attemptSpent?.(workspace, attempt_id) ||
+                deps.handoffPending?.(workspace, bead_id) ||
+                recoverConversationOpening(workspace, key)
+              ) {
+                throw new Error('inquiry_in_flight');
+              }
+              return reserveConversationOpening(workspace, record, null);
+            }
+          })
+        );
+        if (opened.session === 'not_launched') {
+          return refusal(opened.reason);
+        }
+        if (opened.session === 'launched') {
+          const stored = deps.store.recordInteractiveSession(workspace, {
+            ...record,
+            tmux_session: opened.tmux_session,
+            tmux_window: opened.tmux_window,
+            pane_id: opened.pane_id,
+            mux: opened.mux,
+            state: 'live',
+            settled_at: null,
+            last_seen_alive_at: record.launched_at
+          });
+          if (stored?.ok === false) {
+            return refusal('open_unconfirmed');
+          }
+          clearConversationOpening(workspace, key);
+        }
+        const focused = await focusAttemptWindow(
+          launcher,
+          attempt,
+          async (pane) => {
+            if (pane !== opened.pane_id) {
+              throw new Error('window_changed');
+            }
+          },
+          true
+        ).catch(() => null);
+        const outcome = inquiryOutcome(
+          opened,
+          { runner, session_id, source: 'attempt', fallback_reason: null },
+          { bead_id, tmux_session, stop: null, sentence: null },
+          null
+        );
+        return focused ? outcome : { ...outcome, reason: 'window_unavailable' };
+      } finally {
+        in_flight.delete(bead_id);
+      }
+    },
+
+    /**
      * Launch automatically after the stopped record is durable, then send the
      * `🙋 확인 필요` notification unless the caller already spent it for this
      * attempt (`confirm: false`).
@@ -1347,4 +1504,43 @@ export function createDirectionInquiry(deps) {
       console.log('direction_inquiry: conversation windows reachable');
     }
   };
+}
+
+/**
+ * Use the launch account recorded on the attempt, without changing the
+ * machine's active login.
+ *
+ * @param {any} attempt
+ * @param {string|undefined} sessions_root
+ * @returns {Promise<Pick<import('./tmux-launcher.js').LaunchInput,'env'|'wrapper'>|null>}
+ */
+async function restoreAccount(attempt, sessions_root) {
+  if (attempt.runner === 'claude' && attempt.claude_account) {
+    const cswap_path = resolveCswapPath();
+    return cswap_path
+      ? sessionLaunchAccountOptions(
+          { claude_account: attempt.claude_account, cswap_path },
+          'claude'
+        )
+      : null;
+  }
+  if (attempt.runner === 'codex' && sessions_root) {
+    return { env: { CODEX_HOME: path.dirname(sessions_root) } };
+  }
+  if (
+    attempt.runner === 'agy' &&
+    (attempt.agy_account || attempt.agy_slot_key)
+  ) {
+    const list = await listAgyAccounts();
+    const slots = matchingAgySlots(list, attempt.agy_slot_key);
+    if (slots?.length !== 1) {
+      return null;
+    }
+    return attempt.agy_isolated
+      ? { env: { DOTFILES_AGY_ACCOUNT: slots[0].name } }
+      : activeAgySlot(list) === slots[0]
+        ? {}
+        : null;
+  }
+  return {};
 }

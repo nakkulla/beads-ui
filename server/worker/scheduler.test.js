@@ -71665,6 +71665,41 @@ console.log(JSON.stringify(record));
       }
     );
 
+    test('keeps a closed lane stopped while its restored conversation owns the session', async () => {
+      const env = laneEnv();
+      seedQueue(env.store, ['S1']);
+      await env.scheduler.tick(WS);
+      const first = env.laneAttempt('S1');
+      env.panes.rows = [];
+      await env.scheduler.reconcile(WS);
+      await env.scheduler.reconcile(WS);
+      env.store.recordInteractiveSession(WS, {
+        bead_id: 'S1',
+        attempt_id: first.attempt_id,
+        session_id: first.session_id,
+        kind: 'inquiry',
+        provider: 'claude',
+        mode: 'resume',
+        source: 'attempt',
+        pane_id: '%77',
+        tmux_session: 'worker',
+        tmux_window: 'S1',
+        state: 'live',
+        launched_at: 10
+      });
+
+      const result = await env.scheduler.resume(WS, first.attempt_id, {
+        continuation: 'prior_session'
+      });
+
+      expect(result).toMatchObject({ ok: false, reason: 'conversation_live' });
+      expect(env.store.snapshot(WS).attempts[first.attempt_id]).toMatchObject({
+        status: 'failed',
+        cause: 'session_exited'
+      });
+      expect(env.launcher.launch).toHaveBeenCalledTimes(1);
+    });
+
     test('reopens a session_exited attempt as a new session lane with --resume', async () => {
       const env = laneEnv();
       seedQueue(env.store, ['S1']);

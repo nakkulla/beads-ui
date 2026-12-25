@@ -1,13 +1,22 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { runShell } from '../bd.js';
+import { beadDeferLockKey } from '../worker/bead-defer.js';
 import { hasExternalWaitKey } from '../worker/runnable-cache.js';
 import {
   isSafeSessionId,
   parseSessionRef,
   resolveSessionFile
 } from '../worker/session-ref.js';
+import {
+  directCapabilities,
+  inspectDirectTarget,
+  parseHubJson,
+  runDirect,
+  validRequestId
+} from './direct-session.js';
 import { sessionExcludedBeadIds } from './lane-membership.js';
 
 /**
@@ -55,10 +64,11 @@ const HUB_SEND_TIMEOUT_MS = 60000;
  * @property {(root_dir: string, bead_id: string) => Promise<SessionFinishBead|null>} readBead - Fresh Bead read, never a screen cache.
  * @property {(root_dir: string) => Record<string, any>} snapshot - Decorated queue snapshot, the one the tile was drawn from.
  * @property {(root_dir: string, bead_id: string) => { attempts: any[], interactive_sessions: Record<string, any> }} ownership - Untrimmed Worker attempts (queue and transferred records of this Bead) and conversation records; throws when the queue cannot be read.
- * @property {(args: string[], options: { input?: string, timeout_ms: number }) => Promise<{ code: number, stdout: string, stderr: string }>} runHub
+ * @property {(args: string[], options: { input?: string, timeout_ms: number }) => Promise<{ code: number, stdout: string, stderr: string, timed_out?: boolean }>} runHub
+ * @property {(root_dir:string)=>Promise<string>} [repositoryRoot]
  * @property {(target: string) => string} realpath - Throws when the path cannot be resolved.
  * @property {typeof resolveSessionFile} [locate]
- * @property {Set<string>} [in_flight] - Session ids with a send under way; share one set across instances to make `in_flight` process-wide.
+ * @property {Set<string>} [in_flight] - Process-wide issue and session reservations.
  */
 
 /**
@@ -81,20 +91,16 @@ function refusal(bead_id, reason) {
 }
 
 /**
- * Parse one JSON object from the hub's stdout; null for anything else.
- *
- * @param {string} stdout
- * @returns {Record<string, any>|null}
+ * @param {SessionFinishDeps} deps
+ * @param {string} root
+ * @param {string} bead_id
+ * @param {string} session_id
  */
-function parseHubJson(stdout) {
-  try {
-    const parsed = JSON.parse(stdout.trim());
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? parsed
-      : null;
-  } catch {
-    return null;
-  }
+function workerOwnsSession(deps, root, bead_id, session_id) {
+  const owned = deps.ownership(root, bead_id);
+  return [...owned.attempts, ...Object.values(owned.interactive_sessions)].some(
+    (row) => row?.session_id === session_id
+  );
 }
 
 /**
@@ -152,20 +158,17 @@ function isInside(root, child) {
  * @param {string} bead_id
  * @param {string} session_id
  * @param {import('../worker/queue-store.js').SessionHandoff} [record]
+ * @param {string} [repository]
  */
 export async function inspectHumanSession(
   deps,
   root,
   bead_id,
   session_id,
-  record
+  record,
+  repository
 ) {
-  const owned = deps.ownership(root, bead_id);
-  if (
-    [...owned.attempts, ...Object.values(owned.interactive_sessions)].some(
-      (row) => row?.session_id === session_id
-    )
-  ) {
+  if (workerOwnsSession(deps, root, bead_id, session_id)) {
     return { reason: 'session_mismatch' };
   }
   const state = await deps.runHub(['state', session_id], {
@@ -181,7 +184,7 @@ export async function inspectHumanSession(
   ) {
     return { reason: 'session_unverified' };
   }
-  const repo = deps.realpath(root);
+  const repo = repository ?? deps.realpath(root);
   try {
     if (!isInside(repo, deps.realpath(body.cwd))) {
       return { reason: 'session_mismatch' };
@@ -199,75 +202,264 @@ export async function inspectHumanSession(
   return { body };
 }
 
+export const DIRECT_CAPABILITIES = directCapabilities(
+  runSessionHub,
+  SESSION_FINISH_BLOCK
+);
+
+/** @typedef {{root_dir:string,bead_id:string,request_id?:string,session?:{provider:string,session_id:string}}} DirectRequest */
+
 /**
- * Create the `[마무리]` handler core (UI-lxxf §3.4). The in-flight set lives in
- * memory only, so `in_flight` means "this server process". Nothing here writes
- * a Bead or the queue.
+ * Both actions hold the issue before the Bead read and the session as soon
+ * as the authoritative reference is known. Handoff uses the same keys.
  *
  * @param {SessionFinishDeps} deps
- * @returns {(request: { root_dir: string, bead_id: string }) => Promise<SessionFinishReply>}
+ * @param {'continue'|'finish'} operation
  */
-export function createSessionFinish(deps) {
-  const in_flight = deps.in_flight || new Set();
-  const locate = deps.locate || resolveSessionFile;
+function createDirectAction(deps, operation) {
+  const in_flight = deps.in_flight ?? new Set();
+  const capabilities =
+    deps.runHub === runSessionHub
+      ? DIRECT_CAPABILITIES
+      : directCapabilities(deps.runHub, SESSION_FINISH_BLOCK);
 
-  return async function finish({ root_dir, bead_id }) {
-    // Step 1: the tile must still be a direct session tile.
-    const bead = await deps.readBead(root_dir, bead_id);
+  /** @param {DirectRequest} request */
+  return async function act(request) {
+    const { root_dir, bead_id, session } = request;
+    const request_id =
+      request.request_id === undefined && operation === 'finish'
+        ? randomUUID()
+        : request.request_id;
+    const base = {
+      bead_id,
+      request_id,
+      window: 'none',
+      selected: false,
+      pending_request: null
+    };
+    /** @param {string} reason */
+    const refuse = (reason) => ({
+      ...base,
+      outcome: 'refused',
+      reason,
+      delivery: null
+    });
+    if (!request_id || !validRequestId(request_id)) {
+      return refuse('invalid_request_id');
+    }
     if (
-      !bead ||
-      bead.status !== 'in_progress' ||
-      hasExternalWaitKey(/** @type {Record<string, unknown>} */ (bead)) ||
-      sessionExcludedBeadIds(deps.snapshot(root_dir)).has(bead_id)
+      bead_id.length > 80 ||
+      !/^[A-Za-z0-9][A-Za-z0-9_.-]*-[A-Za-z0-9][A-Za-z0-9.]*$/.test(bead_id)
     ) {
-      return refusal(bead_id, 'not_session_tile');
+      return refuse('invalid_bead_id');
     }
-
-    // Step 2: the current session is the last valid `session_ref` item.
-    const entries = parseSessionRef(bead.metadata?.session_ref);
-    const entry = entries.length > 0 ? entries[entries.length - 1] : null;
-    if (entry === null) {
-      return refusal(bead_id, 'no_session_ref');
+    const key = beadDeferLockKey(root_dir, bead_id);
+    if (in_flight.has(key)) {
+      return refuse('in_flight');
     }
-    if (!isSafeSessionId(entry.session_id)) {
-      return refusal(bead_id, 'unsafe_session_id');
-    }
-    if (entry.provider !== 'claude') {
-      return refusal(bead_id, 'provider_unsupported');
-    }
-    const located = locate(entry);
-    if (located.locality !== 'local') {
-      return refusal(bead_id, 'not_local');
-    }
-    const session_id = entry.session_id;
-
-    // Step 4 runs before step 3: a synchronous check-and-add as soon as the
-    // session id is known, held across the `state` read and the send, so a
-    // second request can never pass while the first is still under way.
-    if (in_flight.has(session_id)) {
-      return refusal(bead_id, 'in_flight');
-    }
-    in_flight.add(session_id);
+    in_flight.add(key);
+    /** @type {string|undefined} */
+    let held;
     try {
-      // Step 3: the session must be a human session of this repository.
+      const bead = await deps.readBead(root_dir, bead_id);
+      const queue = deps.snapshot(root_dir);
+      if (queue.session_handoffs?.[bead_id]) {
+        return refuse('handoff_pending');
+      }
+      if (
+        !bead ||
+        bead.status !== 'in_progress' ||
+        hasExternalWaitKey(bead) ||
+        sessionExcludedBeadIds(queue).has(bead_id)
+      ) {
+        return refuse('not_session_tile');
+      }
+      const entry = parseSessionRef(bead.metadata?.session_ref).at(-1);
+      if (!entry) {
+        return refuse('no_session_ref');
+      }
+      const { session_id, provider: agent } = entry;
+      if (
+        (operation === 'continue' || session !== undefined) &&
+        (session?.provider !== agent || session.session_id !== session_id)
+      ) {
+        return refuse('session_changed');
+      }
+      if (
+        !isSafeSessionId(session_id) ||
+        session_id.startsWith('-') ||
+        ['.', '..'].includes(session_id)
+      ) {
+        return refuse('unsafe_session_id');
+      }
+      if (agent === 'hermes') {
+        return refuse('provider_unsupported');
+      }
+      if (in_flight.has(session_id)) {
+        return refuse('in_flight');
+      }
+      held = session_id;
+      in_flight.add(held);
+      const { locality } = (deps.locate ?? resolveSessionFile)(entry);
+      if (locality === 'remote') {
+        return refuse('not_local');
+      }
+      const supported = await capabilities.read();
+      if (!supported) {
+        return refuse('hub_unverified');
+      }
+      if (!supported.support[operation].includes(agent)) {
+        return refuse('hub_unsupported');
+      }
+      if (supported.legacy && locality !== 'local') {
+        return refuse('not_local');
+      }
+      const root = deps.repositoryRoot
+        ? await deps.repositoryRoot(root_dir)
+        : deps.realpath(root_dir);
       const inspected = await inspectHumanSession(
         deps,
         root_dir,
         bead_id,
-        session_id
-      ).catch(() => null);
-      if (!inspected?.body) {
-        return refusal(bead_id, 'session_mismatch');
+        session_id,
+        undefined,
+        root
+      );
+      const state = inspected.body;
+      if (!state || state.agent !== agent || state.session_id !== session_id) {
+        return refuse('session_mismatch');
       }
-      // Step 5: exactly one send, never retried.
-      const result = await deps.runHub(['send', session_id], {
-        input: fillSessionFinishBlock(bead_id),
-        timeout_ms: HUB_SEND_TIMEOUT_MS
-      });
-      return mapHubSend(bead_id, result);
+      const target = supported.legacy
+        ? null
+        : await inspectDirectTarget(deps.runHub, agent, session_id);
+      if (target === undefined) {
+        return refuse('session_unverified');
+      }
+      // Capability and window reads may outlive a change of the current
+      // conversation. Never redirect a click to the replacement.
+      const latest = await deps.readBead(root_dir, bead_id);
+      if (
+        !latest ||
+        latest.status !== 'in_progress' ||
+        hasExternalWaitKey(latest)
+      ) {
+        return refuse('not_session_tile');
+      }
+      const current = parseSessionRef(latest.metadata?.session_ref).at(-1);
+      if (
+        current?.session_id !== session_id ||
+        current.provider !== agent ||
+        current.host !== entry.host
+      ) {
+        return refuse('session_changed');
+      }
+      const fresh = deps.snapshot(root_dir);
+      if (
+        fresh.session_handoffs?.[bead_id] ||
+        sessionExcludedBeadIds(fresh).has(bead_id) ||
+        workerOwnsSession(deps, root_dir, bead_id, session_id)
+      ) {
+        return refuse('session_mismatch');
+      }
+      if (supported.legacy) {
+        const result = await deps
+          .runHub(['send', session_id], {
+            input: fillSessionFinishBlock(bead_id),
+            timeout_ms: HUB_SEND_TIMEOUT_MS
+          })
+          .catch(() => ({ code: 124, stdout: '' }));
+        const sent = mapHubSend(bead_id, result);
+        const unknown = ['hub_invalid_response', 'resume_unconfirmed'].includes(
+          sent.reason ?? ''
+        );
+        return {
+          ...base,
+          reason: sent.reason,
+          delivery: sent.delivery,
+          outcome: sent.sent ? 'completed' : unknown ? 'unknown' : 'refused',
+          window:
+            sent.delivery === 'resumed'
+              ? 'restored'
+              : sent.sent
+                ? 'existing'
+                : 'none'
+        };
+      }
+      const result = await runDirect(
+        deps.runHub,
+        operation,
+        {
+          request_id,
+          root_dir: root,
+          cwd: deps.realpath(state.cwd),
+          bead_id,
+          agent,
+          session_id
+        },
+        target
+      );
+      return { ...base, ...result };
+    } catch {
+      return refuse('session_mismatch');
     } finally {
-      in_flight.delete(session_id);
+      if (held) {
+        in_flight.delete(held);
+      }
+      in_flight.delete(key);
     }
+  };
+}
+
+/** @param {SessionFinishDeps} deps */
+export function createSessionContinue(deps) {
+  const act = createDirectAction(deps, 'continue');
+  /** @param {DirectRequest} request */
+  return async (request) => {
+    const {
+      bead_id,
+      request_id,
+      outcome,
+      reason,
+      window,
+      selected,
+      pending_request
+    } = await act(request);
+    return {
+      bead_id,
+      request_id,
+      outcome,
+      reason,
+      window,
+      selected,
+      pending_request
+    };
+  };
+}
+
+/** @param {SessionFinishDeps} deps */
+export function createSessionFinish(deps) {
+  const act = createDirectAction(deps, 'finish');
+  /** @param {DirectRequest} request */
+  return async (request) => {
+    const {
+      bead_id,
+      request_id,
+      outcome,
+      reason,
+      window,
+      delivery,
+      pending_request
+    } = await act(request);
+    return {
+      bead_id,
+      request_id,
+      outcome,
+      reason,
+      window,
+      delivery,
+      sent: delivery !== null,
+      pending_request
+    };
   };
 }
 
@@ -346,4 +538,23 @@ export function runSessionHub(args, options) {
  */
 export function realpathOf(target) {
   return fs.realpathSync(target);
+}
+
+/** @param {string} root */
+export async function repositoryRoot(root) {
+  const repo = realpathOf(root);
+  if (
+    !fs.statSync(path.join(repo, '.git'), { throwIfNoEntry: false })?.isFile()
+  ) {
+    return repo;
+  }
+  const common = await runShell(
+    'git',
+    ['rev-parse', '--path-format=absolute', '--git-common-dir'],
+    { cwd: repo, timeout_ms: HUB_STATE_TIMEOUT_MS }
+  );
+  if (common.code !== 0 || !path.isAbsolute(common.stdout.trim())) {
+    throw new Error('repository_unverified');
+  }
+  return path.dirname(realpathOf(common.stdout.trim()));
 }

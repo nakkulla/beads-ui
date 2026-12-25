@@ -46,26 +46,34 @@ export function createSessionHandoff(deps) {
     const refuse = (reason) => ({ bead_id, applied: false, reason });
     const read = () => deps.readBead(root_dir, bead_id);
     const snapshot = () => store.snapshot(root_dir, { strict: true });
-    const first = await read();
-    const entry = parseSessionRef(first?.metadata?.session_ref).at(-1);
-    if (
-      !entry ||
-      entry.provider !== 'claude' ||
-      !isSafeSessionId(entry.session_id) ||
-      entry.session_id.startsWith('-') ||
-      (deps.locate ?? resolveSessionFile)(entry).locality !== 'local'
-    ) {
-      return refuse('not_session_tile');
-    }
-    const { session_id, provider } = entry;
-    if (in_flight.has(session_id)) {
+    const key = beadDeferLockKey(root_dir, bead_id);
+    if (in_flight.has(key)) {
       return refuse('in_flight');
     }
-    in_flight.add(session_id);
+    in_flight.add(key);
+    /** @type {string|undefined} */
+    let held;
     /** @type {(()=>void)|undefined} */
     let release;
     try {
-      release = await deps.locks.acquire(beadDeferLockKey(root_dir, bead_id));
+      const first = await read();
+      const entry = parseSessionRef(first?.metadata?.session_ref).at(-1);
+      if (
+        !entry ||
+        entry.provider !== 'claude' ||
+        !isSafeSessionId(entry.session_id) ||
+        entry.session_id.startsWith('-') ||
+        (deps.locate ?? resolveSessionFile)(entry).locality !== 'local'
+      ) {
+        return refuse('not_session_tile');
+      }
+      const { session_id, provider } = entry;
+      if (in_flight.has(session_id)) {
+        return refuse('in_flight');
+      }
+      in_flight.add(session_id);
+      held = session_id;
+      release = await deps.locks.acquire(key);
       let bead = await read();
       const route = bead?.metadata?.route;
       const session_ref = bead?.metadata?.session_ref;
@@ -281,7 +289,10 @@ export function createSessionHandoff(deps) {
       );
     } finally {
       release?.();
-      in_flight.delete(session_id);
+      if (held) {
+        in_flight.delete(held);
+      }
+      in_flight.delete(key);
     }
   };
 }

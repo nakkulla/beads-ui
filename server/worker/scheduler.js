@@ -147,6 +147,7 @@ import {
   shellQuote
 } from './attempt-facts.js';
 import { readAttemptPrompts, writeAttemptPrompts } from './attempt-prompts.js';
+import { stoppedAttemptSession } from './attempt-return.js';
 import { isNoProgressStop } from './authoring-evidence.js';
 import { queuedAuthoringVerification } from './authoring-placement.js';
 import { readAutomaticHubTurn, readCodexLimit } from './automatic-hub-turn.js';
@@ -28822,7 +28823,11 @@ export function createScheduler(deps) {
             : null;
         if (
           opening === 'pending' ||
-          (opening?.conversation?.reentry &&
+          ((opening?.conversation?.reentry ||
+            (opening?.kind === 'inquiry' &&
+              opening.mode === 'resume' &&
+              opening.opening_id &&
+              !opening.conversation)) &&
             (opening.attempt_id !==
               latestImplementationAttempt(deps.store.snapshot(workspace), row)
                 ?.attempt_id ||
@@ -37757,13 +37762,20 @@ export function createScheduler(deps) {
           : resumeOneAgyReview(workspace, prior, true);
       }
     }
-    if (!isUserPausedAttempt(prior) && !prior?.cause_detail?.tool_fix_id) {
+    const restorable = stoppedAttemptSession(prior);
+    if (
+      !isUserPausedAttempt(prior) &&
+      !prior?.cause_detail?.tool_fix_id &&
+      !restorable
+    ) {
       return resumeAttempt(workspace, attempt_id, continuation);
     }
     const bead_id = /** @type {string} */ (prior.bead_id);
     const record = q.interactive_sessions?.[`${bead_id}:inquiry`];
     const inquiry = deps.directionInquiry;
     if (
+      (restorable &&
+        recoverConversationOpening(workspace, bead_id + ':inquiry') !== null) ||
       (!continuation.conversation_return &&
         !!record &&
         record.settled_at === null) ||

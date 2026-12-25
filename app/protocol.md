@@ -706,11 +706,26 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   fork origin: `attempt`, `session_ref`, or `fresh` (`null` when the launch
   response has no source). `mode` and `fallback_reason` retain their existing
   meaning.
-- `worker-resolve-in-session` is the one `[세션에서 이어가기]` click (UI-18a5
-  §3.2): the server picks the launcher from the row — a park or recovery wait
-  opens the same-session conversation, a session-owned `completing` external
-  wait the session resume, a hold/detached external wait whose takeover marker
-  outlived `TAKEOVER_SETTLE_MS` the failure conversation with
+- Worker and Monitor carry `attempts[attempt_id].session_return` on additional
+  return targets only. `focus` offers selection of the original Worker window.
+  `restore` offers the original stopped conversation, including a session lane
+  with `cause: 'session_exited'`. Absence leaves the existing conversation,
+  hold, recovery, pause and resolution projections in effect. These offers use
+  stored evidence only. The click verifies current ownership and liveness. Send
+  `worker-resolve-in-session` with `{ root_dir, bead_id, expected_revision }`
+  and optionally the displayed `attempt_id`. A changed attempt or revision
+  returns `conflict: true`. Selection gives `row: 'conversation'` and
+  `session: 'already_running'`. Restoration gives `row: 'restore'`,
+  `mode: 'resume'` and `source: 'attempt'` on success. The original attempt
+  remains stopped. Its plain `inquiry` record tracks the window with
+  `conversation: null` and no input or result processing. Only the separate
+  `worker-attempt-resume` operation can restart that job. A reserved resume
+  blocks opening a conversation. Running headless attempts have no window.
+- `worker-resolve-in-session` is the one `[이어하기]` click (UI-18a5 §3.2): the
+  server picks the launcher from the row — a park or recovery wait opens the
+  same-session conversation, a session-owned `completing` external wait the
+  session resume, a hold/detached external wait whose takeover marker outlived
+  `TAKEOVER_SETTLE_MS` the failure conversation with
   `failure_class: '확인 필요'` and `reason: 'takeover_unresolved'` (UI-9w5l
   §3.4), any other failure row the failure conversation, and last a person's own
   pause (UI-6kj0 §3.1: `isUserPausedAttempt` — status `paused`, no `cause`, not
@@ -727,11 +742,11 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   inquiry receives focus only. When ownership or liveness is uncertain, the
   server returns `window_unavailable` and leaves the window in place. A
   confirmed exit allows the usual row choice. The response adds
-  `row: 'stop'|'failure'|'external'|'takeover'|'paused'|'conversation'`; an
-  `external` reply carries `mode: 'session'` and `owner_tmux`, and its `command`
-  is the resume command the client copies on `owner_alive`/`owner_unverified`. A
-  Bead whose conversation still holds a handoff reservation of any kind is
-  refused `handoff_pending`.
+  `row: 'stop'|'failure'|'external'|'takeover'|'paused'|'conversation'|'restore'`.
+  An `external` reply carries `mode: 'session'` and `owner_tmux`, and its
+  `command` is the resume command the client copies on
+  `owner_alive`/`owner_unverified`. A Bead whose conversation still holds a
+  handoff reservation of any kind is refused `handoff_pending`.
 - `interactive_sessions` records of every kind (`resolve`, `inquiry`,
   `external_resume`) launched since UI-18a5 carry `conversation`
   (`{ stop, wait_id, processed_message_at, message_excerpt, result, handoff, takeover_notified_at }`);
@@ -741,8 +756,8 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   before accepting a result. The value `'unconfirmed'` indicates that the
   original transcript position is unavailable. Once readable, the server records
   the current position and waits for new input. The transcript boundary and
-  answer receipt stay private. A record without `conversation` predates the
-  contract for its kind and keeps the old rules.
+  answer receipt stay private. Legacy records without `conversation` keep the
+  old rules. Plain restored conversations also omit result processing.
 - `conversation_refusals` is a record keyed by bead id
   (`{ reason, at, kind: 'resolve'|'external_resume' }`): why the last failure or
   외부 작업 완료 conversation handoff was refused before it ran. The card shows
@@ -1888,24 +1903,45 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   resumed lineage only. The server refuses other targets and `worker-ineligible`
   with `exec_override_refused`. The ordinary resume button keeps its prior
   behavior.
-- `worker-session-finish` payload: `{ bead_id, root_dir }` — 직접 세션 타일의
-  [마무리] (UI-lxxf). The server re-reads the Bead, and only an `in_progress`
-  Bead with no `external_wait` key that no active lane or winning Worker attempt
-  holds is a direct session tile. It takes the last valid `session_ref` item,
-  checks that the Claude session is local and belongs to this repository's human
-  sessions (not a Worker attempt or conversation session; its hub-reported `cwd`
-  is inside the workspace root), then calls `session-hub send` once with the
-  finish directive on stdin and never retries. Nothing is written to the Bead,
-  the queue, or the disk: a `sent: true` reply only records the send time in
-  server process memory, keyed by repository and Bead, and re-pushes the
-  workspace snapshot so every device's `session_active` row carries
-  `finish_sent_at` (UI-wjrm). Reply `{ bead_id, sent, delivery, reason }`:
-  `sent: true` carries `delivery` `resumed` | `typed` | `queued`; `sent: false`
-  carries `delivery: null` and a `reason` that is a server refusal
-  (`not_session_tile`, `no_session_ref`, `unsafe_session_id`,
-  `provider_unsupported`, `not_local`, `session_mismatch`, `in_flight`,
-  `hub_unavailable`, `hub_invalid_response`, `trust_prompt`,
-  `resume_unconfirmed`) or the hub's own `code` verbatim.
+- Worker and Monitor use the same per-workspace `direct_session` projection. Its
+  `continue` and `finish` arrays list the available providers from `claude`,
+  `codex`, and `agy`. Empty arrays mean unsupported. An absent or null
+  projection means support has not been verified. A known older hub can still
+  list Claude under `finish` for local transcripts.
+- `worker-session-continue` takes `{ bead_id, root_dir, request_id, session }`.
+  The screen supplies the current `session: { provider, session_id }` and a
+  unique `request_id` matching `^[A-Za-z0-9_.:-]{1,256}$`. The server checks the
+  last valid reference, the registered workspace, the current `in_progress`
+  Bead, external waits, pending handoff and Worker ownership. The hub verifies
+  the account, working directory, session and process. A missing default
+  transcript is inconclusive. A remote reference is refused. Only the server
+  supplies the observed window. No text is accepted. The reply is
+  `{ bead_id, request_id, outcome, reason, window, selected, pending_request }`.
+  `window` is `none`, `existing`, `opening` or `restored`. Only `selected: true`
+  confirms a selection. No Bead, queue, ownership or working directory changes.
+- `worker-session-finish` accepts the same fields. The legacy
+  `{ bead_id, root_dir }` form uses a server-generated request ID and the
+  current reference. The server calls `direct finish` only for the matching
+  finish instruction digest. Only a confirmed legacy hub can use Claude `send`.
+  No action falls back to a second transmission. The reply is
+  `{ bead_id, request_id, outcome, reason, window, sent, delivery, pending_request }`.
+  Confirmed delivery to an existing window gives `typed`, delivery after
+  restoration gives `resumed`, and a confirmed queue entry gives `queued`. Only
+  these give `sent: true` and refresh the ten-minute `finish_sent_at` indicator
+  in server memory. Otherwise `sent: false` and `delivery: null` can accompany a
+  restored window. `already_attempted` indicates a recent delivery even after a
+  server restart. Delivery never closes a Bead.
+- Both requests reject read-only clients. They share issue and session
+  reservations with `session-worker-handoff`. The four outcomes are `completed`,
+  `in_progress`, `refused`, and `unknown`. `reason` is null on success, a hub
+  code or a server refusal such as `session_changed`, `session_mismatch`,
+  `not_session_tile`, `not_local`, `handoff_pending`, `in_flight`,
+  `hub_unsupported` or `hub_unverified`. A missing or unconfirmed direct result
+  triggers one read-only `status` lookup with the same ID. For
+  `session_starting` or `reconcile_request` the server checks the earlier
+  `pending_request` instead. This field is null otherwise. A matching earlier
+  result can settle the displayed outcome. `request_id` always identifies the
+  click. An unknown result never authorizes a resend.
 - `worker-queue-start-now` accepts
   `{ bead_id, root_dir?, feedback_id?, expected_revision? }`. The reply
   `{ ok, reason?, conflict?, force?, queue }` comes after the ordinary start

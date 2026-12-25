@@ -197,6 +197,7 @@ import {
   handleWorkerResolveInSession,
   handleWorkerReviseApprove,
   handleWorkerReviseFix,
+  handleWorkerSessionContinue,
   handleWorkerSessionFinish,
   handleWorkerSpecAuthoringAutoOpen,
   handleWorkerSpecAuthoringSession,
@@ -861,6 +862,9 @@ export async function handleMessage(ws, data) {
       return;
     case 'worker-resolve-in-session':
       await handleWorkerResolveInSession(ws, req);
+      return;
+    case 'worker-session-continue':
+      await handleWorkerSessionContinue(ws, req);
       return;
     case 'worker-session-finish':
       await handleWorkerSessionFinish(ws, req);

@@ -23,6 +23,7 @@ const { setConnWorkspace } = await import('./context.js');
 const {
   __resetWorkerQueueForTest,
   decorateQueue,
+  handleWorkerSessionContinue,
   handleWorkerSessionFinish,
   onWorkerSnapshotRefresh
 } = await import('./worker-handlers.js');
@@ -47,6 +48,7 @@ const HUB_TYPED = {
   queued: false
 };
 const HUB_QUEUED = { ...HUB_TYPED, queued: true };
+const OLD_HUB = { ok: true, operations: ['state', 'send'] };
 const HUB_RESUMED = {
   ok: true,
   session_id: SID,
@@ -102,7 +104,12 @@ function setup(options = {}) {
   const state_reply = options.state ?? hubResult(HUB_STATE);
   const runHub = vi.fn(
     /** @type {(args: string[], opts: any) => Promise<any>} */ (
-      async (args) => (args[0] === 'state' ? state_reply : send_reply)
+      async (args) =>
+        args[0] === 'capabilities'
+          ? hubResult(OLD_HUB)
+          : args[0] === 'state'
+            ? state_reply
+            : send_reply
     )
   );
   const finish = createSessionFinish({
@@ -138,7 +145,7 @@ describe('session finish rejections', () => {
 
     const reply = await finish({ root_dir: ROOT, bead_id: BEAD });
 
-    expect(reply).toEqual({
+    expect(reply).toMatchObject({
       bead_id: BEAD,
       sent: false,
       delivery: null,
@@ -248,14 +255,14 @@ describe('session finish rejections', () => {
     expect(sends()).toHaveLength(0);
   });
 
-  test('rejects a non-Claude current session', async () => {
+  test('rejects Codex on a hub without direct', async () => {
     const { finish, sends } = setup({
       bead: { metadata: { session_ref: `codex:${SID}@host` } }
     });
 
     const reply = await finish({ root_dir: ROOT, bead_id: BEAD });
 
-    expect(reply.reason).toBe('provider_unsupported');
+    expect(reply.reason).toBe('hub_unsupported');
     expect(sends()).toHaveLength(0);
   });
 
@@ -310,7 +317,7 @@ describe('session finish hub call', () => {
 
     const reply = await finish({ root_dir: ROOT, bead_id: BEAD });
 
-    expect(reply).toEqual({
+    expect(reply).toMatchObject({
       bead_id: BEAD,
       sent: true,
       delivery: 'typed',
@@ -321,7 +328,7 @@ describe('session finish hub call', () => {
     expect(sends()[0][1].input).toBe(fillSessionFinishBlock(BEAD));
     expect(sends()[0][1].input).toContain(`- 대상 Bead: ${BEAD}`);
     expect(sends()[0][1].input).not.toContain('<Bead ID>');
-    expect(runHub.mock.calls[0][0]).toEqual(['state', SID]);
+    expect(runHub.mock.calls.at(-2)?.[0]).toEqual(['state', SID]);
   });
 
   test('answers in_flight to a second request while the first send runs', async () => {
@@ -332,7 +339,12 @@ describe('session finish hub call', () => {
     });
     const runHub = vi.fn(
       /** @type {(args: string[]) => Promise<any>} */ (
-        async (args) => (args[0] === 'state' ? hubResult(HUB_STATE) : pending)
+        async (args) =>
+          args[0] === 'capabilities'
+            ? hubResult(OLD_HUB)
+            : args[0] === 'state'
+              ? hubResult(HUB_STATE)
+              : pending
       )
     );
     const finish = createSessionFinish({
@@ -369,7 +381,11 @@ describe('session finish hub call', () => {
     const runHub = vi.fn(
       /** @type {(args: string[]) => Promise<any>} */ (
         async (args) =>
-          args[0] === 'state' ? state_pending : hubResult(HUB_TYPED)
+          args[0] === 'capabilities'
+            ? hubResult(OLD_HUB)
+            : args[0] === 'state'
+              ? state_pending
+              : hubResult(HUB_TYPED)
       )
     );
     const finish = createSessionFinish({
@@ -385,7 +401,9 @@ describe('session finish hub call', () => {
     });
 
     const first = finish({ root_dir: ROOT, bead_id: BEAD });
-    await vi.waitFor(() => expect(runHub).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() =>
+      expect(runHub.mock.calls.some(([a]) => a[0] === 'state')).toBe(true)
+    );
     const second = await finish({ root_dir: ROOT, bead_id: BEAD });
     release_state(hubResult(HUB_STATE));
     const first_reply = await first;
@@ -626,12 +644,14 @@ describe('worker-session-finish handler wiring', () => {
       .mockImplementation(
         /** @type {any} */ (
           async (/** @type {string} */ _bin, /** @type {string[]} */ args) =>
-            args[0] === 'state'
-              ? hubResult({
-                  ...HUB_STATE,
-                  cwd: path.join(hoisted.root, '.worktrees', BEAD)
-                })
-              : hubResult(HUB_TYPED)
+            args[0] === 'capabilities'
+              ? hubResult(OLD_HUB)
+              : args[0] === 'state'
+                ? hubResult({
+                    ...HUB_STATE,
+                    cwd: path.join(hoisted.root, '.worktrees', BEAD)
+                  })
+                : hubResult(HUB_TYPED)
         )
       );
   });
@@ -655,13 +675,40 @@ describe('worker-session-finish handler wiring', () => {
     return JSON.parse(socket.send.mock.calls.at(-1)[0]).payload;
   }
 
+  test.each(['worker-session-continue', 'worker-session-finish'])(
+    'refuses %s on read-only connections before any hub call',
+    async (type) => {
+      const socket = /** @type {any} */ ({ send: vi.fn(), read_only: true });
+      const handler =
+        type === 'worker-session-continue'
+          ? handleWorkerSessionContinue
+          : handleWorkerSessionFinish;
+
+      await handler(socket, {
+        id: 'read',
+        type: /** @type {'worker-session-continue'|'worker-session-finish'} */ (
+          type
+        ),
+        payload: { root_dir: hoisted.root, bead_id: BEAD }
+      });
+
+      expect(JSON.parse(socket.send.mock.calls[0][0]).error.code).toBe(
+        'read_only'
+      );
+      expect(vi.mocked(runShell)).not.toHaveBeenCalled();
+    }
+  );
+
   test('sends through the home session-hub binary and leaves the queue untouched', async () => {
     const store = getWorkerRuntime().queueStore;
     const before = store.snapshot(hoisted.root);
 
     const result = await click();
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
+      request_id: expect.any(String),
+      outcome: 'completed',
+      window: 'existing',
       bead_id: BEAD,
       sent: true,
       delivery: 'typed',
@@ -731,12 +778,14 @@ describe('worker-session-finish handler wiring', () => {
     vi.mocked(runShell).mockImplementation(
       /** @type {any} */ (
         async (/** @type {string} */ _bin, /** @type {string[]} */ args) =>
-          args[0] === 'state'
-            ? hubResult({
-                ...HUB_STATE,
-                cwd: path.join(hoisted.root, '.worktrees', BEAD)
-              })
-            : hubResult({ ok: false, code: 'session_busy' }, 1)
+          args[0] === 'capabilities'
+            ? hubResult(OLD_HUB)
+            : args[0] === 'state'
+              ? hubResult({
+                  ...HUB_STATE,
+                  cwd: path.join(hoisted.root, '.worktrees', BEAD)
+                })
+              : hubResult({ ok: false, code: 'session_busy' }, 1)
       )
     );
 

@@ -78,7 +78,10 @@ import {
   workerQueueSubscriberCount,
   workerQueueSubscriberTotal
 } from './worker-handlers.js';
-import { SESSION_FINISH_SENT } from './worker-handlers.session-finish.js';
+import {
+  DIRECT_CAPABILITIES,
+  SESSION_FINISH_SENT
+} from './worker-handlers.session-finish.js';
 import { mergeSessionRows } from './worker-handlers.session-handoff.js';
 
 /** @typedef {{ include_unadmitted?: boolean }} RunnableReadOptions */
@@ -1840,6 +1843,16 @@ export function handleSubscribeMonitorPipeline(ws, req) {
   ensureRefreshWired();
   ensureDriverStarted();
   log('subscribe-monitor-pipeline %s', client_id);
+  const support = DIRECT_CAPABILITIES.peek();
+  void DIRECT_CAPABILITIES.read()
+    .then(() => {
+      if (SUBSCRIBERS.has(sub) && support !== DIRECT_CAPABILITIES.peek()) {
+        schedulePush();
+      }
+    })
+    .catch((err) =>
+      log('monitor: direct capabilities refresh failed: %o', err)
+    );
   ws.send(JSON.stringify(makeOk(req, { id: client_id })));
 
   if (!passive) {
