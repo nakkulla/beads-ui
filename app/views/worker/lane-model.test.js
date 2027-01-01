@@ -9920,7 +9920,63 @@ describe('점유 행 배지 (UI-ey6v §3.2)', () => {
     };
   }
 
+  test.each(['retry_wait', 'failed'])(
+    'shows why a restored window holds a %s attempt on its card',
+    (status) => {
+      const attempts = attemptOf({
+        status,
+        cause: 'session_failed:session_exited',
+        restored_window: 'blocked',
+        retry: { attempts: 1, max: 3, next_at: 5000 },
+        attempt_failure_resume_pending: status === 'failed'
+      });
+      const lanes = buildLanes([workspace({ attempts })], [state()]);
+      const host = document.createElement('div');
+
+      render(runningTile(runningTileInput(lanes.running[0]), 5000), host);
+
+      expect(host.textContent).toContain('복원된 창을 닫아 주세요');
+      expect(lanes.running[0].run_state).toBe(status);
+    }
+  );
+
+  test('keeps the restored window reason when the server also reports the retry wait', () => {
+    const attempts = attemptOf({
+      status: 'retry_wait',
+      cause: 'session_failed:session_exited',
+      restored_window: 'blocked',
+      retry: { attempts: 1, max: 3, next_at: 5000 }
+    });
+    const lanes = buildLanes(
+      [
+        workspace({
+          attempts,
+          wait_reasons: [
+            {
+              kind: 'retry_wait',
+              subject: { root_dir: WS_A, bead_id: 'A-1' },
+              headline: '재시도 예약',
+              release: '예약 시각에 자동 재시도',
+              verdict: 'waiting',
+              actions: [],
+              targets: [],
+              notify_plan: { on_complete: 'none', on_overdue: 'none' }
+            }
+          ]
+        })
+      ],
+      [state()]
+    );
+    const host = document.createElement('div');
+
+    render(runningTile(runningTileInput(lanes.running[0]), 5000), host);
+
+    expect(host.textContent).toContain('복원된 창을 닫아 주세요');
+    expect(lanes.running[0].wait_reasons).toHaveLength(1);
+  });
+
   test.each([
+    ['hub_unconfirmed', '세션 연결 확인 필요'],
     ['session_unconfirmed', '세션 연결 확인 필요'],
     ['result_unconfirmed_notified', '결과 확인 필요']
   ])(

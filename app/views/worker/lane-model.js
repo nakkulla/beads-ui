@@ -53,6 +53,7 @@ import {
 } from '../../utils/exec-settings-chip.js';
 import { resolveExecutionSettings } from '../../utils/execution-defaults.js';
 import {
+  RESTORED_WINDOW_SENTENCE,
   RESUME_REFUSALS,
   isRunnerMismatchFailure,
   priorWindowDelayLines
@@ -1129,7 +1130,7 @@ function liveAttemptFields(
     ...(a.exec === 'session' ? { exec: /** @type {const} */ ('session') } : {}),
     ...(run_state !== 'running'
       ? {}
-      : a.session_unconfirmed
+      : a.session_unconfirmed || a.hub_unconfirmed
         ? { status_label: '세션 연결 확인 필요' }
         : a.runner === 'codex' && a.result_unconfirmed_notified
           ? { status_label: '결과 확인 필요' }
@@ -1359,9 +1360,11 @@ function failureProjection(a, ctx) {
       ? { recovery_launches: ctx.history.recovery_launches }
       : {}),
     summary:
-      cause_detail && typeof cause_detail.summary === 'string'
-        ? cause_detail.summary
-        : null,
+      a.restored_window === 'blocked'
+        ? RESTORED_WINDOW_SENTENCE
+        : cause_detail && typeof cause_detail.summary === 'string'
+          ? cause_detail.summary
+          : null,
     bead_id: typeof a.bead_id === 'string' ? a.bead_id : '',
     finished_at: typeof a.finished_at === 'number' ? a.finished_at : null,
     runner: typeof a.runner === 'string' ? a.runner : null,
@@ -4312,6 +4315,23 @@ export function buildLanes(workspaces, workspaces_state, options) {
         ...(live.exec === 'session' ? { exec: 'session' } : {}),
         status: live.status || undefined,
         ...(live.status_label ? { status_label: live.status_label } : {}),
+        ...(attempt?.restored_window === 'blocked' && !live.failure
+          ? {
+              wait_reasons: [
+                {
+                  kind:
+                    live.run_state === 'retry_wait' ? 'retry_wait' : 'recovery',
+                  subject: { root_dir, bead_id },
+                  headline: RESTORED_WINDOW_SENTENCE,
+                  release: '복원된 창이 닫히면 다시 확인합니다.',
+                  verdict: 'action_required',
+                  actions: [],
+                  targets: [],
+                  notify_plan: { on_complete: 'none', on_overdue: 'discord' }
+                }
+              ]
+            }
+          : {}),
         // 실행중 타일의 route 칩 재료 (UI-yrzu §7.2). 그 버드의 항목이 아직
         // 채워지지 않았으면 칩만 생략된다.
         workflow: /** @type {any} */ (bead_workflow[bead_id] || null),
@@ -6007,12 +6027,29 @@ export function buildLanes(workspaces, workspaces_state, options) {
           item.badges = [`${row.glyph} ${row.label}`];
         }
       }
+      const restored = item.wait_reasons?.[0];
       item.wait_reasons = reasons.filter(
         (reason) =>
           !['prerequisite', 'prerequisite_foreign'].includes(reason.kind) ||
           queued ||
           item.run_state === 'waiting'
       );
+      if (restored) {
+        const existing = item.wait_reasons.find(
+          (reason) => reason.kind === restored.kind
+        );
+        item.wait_reasons = [
+          existing
+            ? {
+                ...existing,
+                headline: restored.headline,
+                release: restored.release,
+                verdict: restored.verdict
+              }
+            : restored,
+          ...item.wait_reasons.filter((reason) => reason !== existing)
+        ];
+      }
     }
     const wait = external_by_bead.get(key);
     if (wait) {

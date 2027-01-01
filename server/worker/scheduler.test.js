@@ -55945,6 +55945,8 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
   /** @param {Record<string, any>} [patch] */
   function releasedHub(patch = {}) {
     const at = { now: 1796836930000 };
+    const uptime = vi.spyOn(os, 'uptime').mockReturnValue(86400);
+    onTestFinished(() => uptime.mockRestore());
     const owner = {
       attempt_id: 'prior',
       bead_id: 'S1',
@@ -59694,6 +59696,37 @@ describe('session lane (UI-lbm5)', () => {
   }
 
   /**
+   * The fixtures use synthetic PIDs. Keep their bootstrap alive until the
+   * fixture removes the pane, writes an exit or supplies its own probe.
+   *
+   * @param {ReturnType<typeof laneEnv>} env
+   * @param {string} attempt_id
+   * @param {number} [started_at]
+   */
+  function liveBootstrap(env, attempt_id, started_at = 900) {
+    const dir = hubAttemptDirectory(WS, attempt_id);
+    const uptime = vi.spyOn(os, 'uptime').mockReturnValue(86400);
+    onTestFinished(() => uptime.mockRestore());
+    if (!vi.isMockFunction(processController.processGroupAlive)) {
+      const group = vi
+        .spyOn(processController, 'processGroupAlive')
+        .mockReturnValue(false);
+      onTestFinished(() => group.mockRestore());
+    }
+    const inspect = vi
+      .spyOn(processController, 'inspectProcess')
+      .mockImplementation(() => ({
+        ok: true,
+        alive:
+          env.panes.rows.some(
+            (pane) => pane.attempt_id === attempt_id && pane.dead === '0'
+          ) && !readHubRecord(dir, 'exit.json', attempt_id),
+        started_at
+      }));
+    onTestFinished(() => inspect.mockRestore());
+  }
+
+  /**
    * @param {boolean} human
    * @param {boolean} [queued]
    * @param {string} [file]
@@ -59826,6 +59859,7 @@ describe('session lane (UI-lbm5)', () => {
     const dir = hubAttemptDirectory(WS, attempt_id);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     writeHubRecord(dir, 'control.json', launch.worker_control);
+    liveBootstrap(env, attempt_id);
     writeHubRecord(dir, 'owner.json', {
       attempt_id,
       bead_id: 'S1',
@@ -64298,6 +64332,11 @@ console.log(JSON.stringify(record));
         }
       ];
       restarted.panes.ok = scenario !== 'session listing fails';
+      liveBootstrap(
+        restarted,
+        identity.attempt_id,
+        identity.bootstrap_started_at
+      );
       const list = restarted.launcher.listPanesExtended.getMockImplementation();
       restarted.launcher.listPanesExtended.mockImplementation(
         async (marker) => {
@@ -65973,10 +66012,14 @@ console.log(JSON.stringify(record));
           const dir = hubAttemptDirectory(WS, attempt_id);
           const task_prompt = env.launchInput().runner_settings.task_prompt;
           fs.mkdirSync(dir, { recursive: true });
+          liveBootstrap(env, attempt_id);
           writeHubRecord(dir, 'owner.json', {
             attempt_id,
             bead_id: 'S1',
-            pane_id: env.panes.rows[0].pane
+            pane_id: env.panes.rows[0].pane,
+            bootstrap_pid: 789,
+            bootstrap_started_at: 900,
+            pane_group: 789
           });
           writeHubRecord(dir, 'turn.json', {
             attempt_id,
@@ -66117,6 +66160,7 @@ console.log(JSON.stringify(record));
       const dir = hubAttemptDirectory(WS, a.attempt_id);
       fs.mkdirSync(dir, { recursive: true });
       const pane = env.panes.rows[0];
+      liveBootstrap(env, a.attempt_id);
       writeHubRecord(dir, 'owner.json', {
         attempt_id: a.attempt_id,
         bead_id: 'S1',
@@ -66134,6 +66178,381 @@ console.log(JSON.stringify(record));
       env.clock.at = 2000;
       return { ...env, dir, attempt_id: a.attempt_id, pane };
     }
+
+    /**
+     * @param {{runner?:string, reason?:string, pending?:boolean, extra?:Record<string, any>}} [options]
+     */
+    async function markedWindow(options = {}) {
+      const retained = retainedTransport();
+      const hub = vi.fn(retained.extra.workerDelivery.hub);
+      const refusal = { reason: options.reason };
+      const env = await automaticWindow({
+        config: { S1: { model: options.runner === 'codex' ? 'sol' : 'opus' } },
+        extra: {
+          ...retained.extra,
+          workerDelivery: {
+            ...retained.extra.workerDelivery,
+            ready: async () => true,
+            hub: async (/** @type {string} */ op, /** @type {any} */ body) => {
+              if (refusal.reason && (op === 'observe' || body.request_id)) {
+                return { ok: false, reason: refusal.reason };
+              }
+              if (op === 'status' && body.request_id) {
+                return {
+                  ok: true,
+                  request_id: body.request_id,
+                  operation: 'pause',
+                  outcome: 'in_progress',
+                  current: retained.screen
+                };
+              }
+              return hub(op, body);
+            }
+          },
+          ...options.extra
+        }
+      });
+      const { store, attempt_id, dir } = env;
+      retained.bind(store, attempt_id, false);
+      if (options.pending) {
+        writeHubRecord(dir, 'control.json', {
+          ...readHubRecord(dir, 'control.json', attempt_id),
+          request: { operation: 'pause', request_id: 'pending' }
+        });
+      }
+      env.launcher.paneAlive.mockResolvedValue('alive');
+      const group = vi
+        .spyOn(processController, 'processGroupAlive')
+        .mockReturnValue(false);
+      const inspect = vi
+        .spyOn(processController, 'inspectProcess')
+        .mockReturnValue({ ok: true, alive: false });
+      onTestFinished(() => {
+        group.mockRestore();
+        inspect.mockRestore();
+        vi.unstubAllEnvs();
+      });
+      const pass = () => env.scheduler.reconcileInteractiveSessions(WS);
+      const current = () => store.snapshot(WS).attempts[attempt_id];
+      return { ...env, current, pass, refusal, group, inspect, hub };
+    }
+
+    test.each([true, false])(
+      'settles a restored Claude PR only with its own push (push %s)',
+      async (pushed) => {
+        const pr_url = 'https://github.com/o/r/pull/1';
+        const verify = {
+          observePushedPr: vi.fn(async () => pr_url + '@' + 'a'.repeat(40)),
+          verifyPrSubmitted: vi.fn(async () => ({
+            ok: true,
+            reason: 'ok',
+            pr_url
+          }))
+        };
+        const env = await markedWindow({ extra: { verify } });
+        vi.spyOn(env.bd, 'readIssue').mockResolvedValue({
+          id: 'S1',
+          status: 'resolved',
+          metadata: { pr_url }
+        });
+        if (pushed) {
+          fs.writeFileSync(
+            pushLogPath(WS, env.attempt_id),
+            JSON.stringify({
+              remote_ref: 'refs/heads/S1',
+              local_oid: 'a'.repeat(40)
+            }) + '\n'
+          );
+        }
+
+        await env.pass();
+        await env.restart().reconcileInteractiveSessions(WS);
+
+        expect(env.current()).toMatchObject({
+          runner: 'claude',
+          status: pushed ? 'done' : 'retry_wait',
+          hub_phase: 'closed'
+        });
+        expect(verify.verifyPrSubmitted).toHaveBeenCalledTimes(pushed ? 1 : 0);
+        expect(
+          readHubRecord(env.dir, 'release.json', env.attempt_id)
+        ).toBeNull();
+        expect(env.launcher.killWindow).not.toHaveBeenCalled();
+        expect(env.hub.mock.calls.some(([op]) => op === 'close')).toBe(false);
+      }
+    );
+
+    test.each(['push', 'no change'])(
+      'rechecks a restored Codex quick_fix after an unreadable issue and adopts its %s',
+      async (kind) => {
+        const quickfixLanding = {
+          observeDelivery: vi.fn(async () =>
+            kind === 'push' ? 'a'.repeat(40) : null
+          ),
+          settle: vi.fn(async (/** @type {any} */ input) => {
+            env.store.moveToDone(WS, {
+              ...input,
+              patch: { status: 'done', finished_at: 3000 }
+            });
+            return { ok: true };
+          })
+        };
+        const env = await markedWindow({
+          runner: 'codex',
+          extra: { quickfixLanding }
+        });
+        env.store.updateAttempt(WS, {
+          attempt_id: env.attempt_id,
+          patch: { quickfix_lane: true }
+        });
+        vi.spyOn(env.bd, 'readIssue')
+          .mockRejectedValueOnce(new Error('offline'))
+          .mockResolvedValue(
+            kind === 'push'
+              ? { id: 'S1', status: 'resolved' }
+              : {
+                  id: 'S1',
+                  status: 'closed',
+                  close_reason: 'no-delta: already fixed',
+                  closed_at: new Date(1700).toISOString()
+                }
+          );
+
+        await env.pass();
+        const first = env.current();
+        await env.restart().reconcileInteractiveSessions(WS);
+        await env.pass();
+
+        expect(first.status).toBe('running');
+        expect(env.current()).toMatchObject({
+          runner: 'codex',
+          status: 'done',
+          hub_phase: 'closed'
+        });
+        expect(quickfixLanding.settle).toHaveBeenCalledOnce();
+        expect(
+          readHubRecord(env.dir, 'gone.json', env.attempt_id)
+        ).toMatchObject({ code: null });
+      }
+    );
+
+    test.each([
+      'conflict',
+      'unknown_session',
+      'target_changed',
+      'observe_only',
+      'pending status'
+    ])(
+      'settles a restored window independently of a hub refusal (%s)',
+      async (reason) => {
+        const env = await markedWindow({
+          reason,
+          pending: reason === 'pending status'
+        });
+
+        await env.pass();
+
+        expect(env.current()).toMatchObject({
+          status: 'retry_wait',
+          cause: 'session_failed:session_exited',
+          hub_phase: 'closed'
+        });
+        expect(env.laneRecord('S1')).toBeUndefined();
+      }
+    );
+
+    test('keeps a window moved to a new pane running while its original process lives', async () => {
+      const env = await markedWindow();
+      env.group.mockReturnValue(true);
+      env.pane.pane = 'wR:p9';
+
+      await env.pass();
+      env.clock.at += 300000;
+      await env.pass();
+
+      expect(env.current()).toMatchObject({
+        status: 'running',
+        interactive: { pane_id: 'wR:p9' }
+      });
+      // The process was read; only the hub still points at the old pane.
+      expect(
+        env.pushes.filter(([key]) => key === 'hubUnconfirmed')
+      ).toMatchObject([[expect.anything(), { reason: 'observe_only' }]]);
+    });
+
+    test('settles a moved window restored after its pane was relocated', async () => {
+      const env = await markedWindow();
+      env.group.mockReturnValue(true);
+      env.pane.pane = 'wR:p9';
+      await env.pass();
+      env.group.mockReturnValue(false);
+
+      await env.pass();
+
+      expect(env.current()).toMatchObject({
+        status: 'retry_wait',
+        hub_phase: 'closed',
+        restored_window: 'pending'
+      });
+    });
+
+    test.each([false, true])(
+      'releases a restored PR wait whose delivery is not proven (unreadable first %s)',
+      async (unreadable) => {
+        const env = await markedWindow();
+        writeHubRecord(env.dir, 'control.json', {
+          ...readHubRecord(env.dir, 'control.json', env.attempt_id),
+          phase: 'waiting',
+          wait: 'pr'
+        });
+        const read = vi.spyOn(env.bd, 'readIssue');
+        if (unreadable) {
+          read.mockRejectedValueOnce(new Error('offline'));
+        }
+        read.mockResolvedValue({
+          id: 'S1',
+          status: 'resolved',
+          metadata: { pr_url: 'https://github.com/o/r/pull/1' }
+        });
+
+        await env.pass();
+        const first = env.current().status;
+        await env.pass();
+
+        expect(first).toBe(unreadable ? 'running' : 'retry_wait');
+        expect(env.current()).toMatchObject({
+          status: 'retry_wait',
+          cause: 'session_failed:session_exited',
+          hub_phase: 'closed'
+        });
+      }
+    );
+
+    test('distinguishes a restored window with a reused process group across a reboot', async () => {
+      const env = await markedWindow({ reason: 'target_changed' });
+      const uptime = vi.spyOn(os, 'uptime').mockReturnValue(60);
+      onTestFinished(() => uptime.mockRestore());
+      env.group.mockReturnValue(true);
+      env.clock.at = 60000;
+
+      await env.pass();
+      const live = env.current();
+      env.clock.at += 120000;
+      await env.pass();
+
+      expect(live.status).toBe('running');
+      expect(env.current()).toMatchObject({
+        status: 'retry_wait',
+        hub_phase: 'closed'
+      });
+    });
+
+    test.each([false, true])(
+      'preserves a restored window reservation across restart and releases it once (exhausted %s)',
+      async (exhausted) => {
+        const env = await markedWindow({ reason: 'conflict' });
+        const { store, attempt_id, launcher, panes } = env;
+        if (exhausted) {
+          for (const delay of RETRY_DELAYS_MS) {
+            store.applyRetryEvent(WS, {
+              event: {
+                kind: 'retry_scheduled',
+                bead_id: 'S1',
+                attempt_id,
+                cause: 'session_failed:session_exited',
+                at: 1000,
+                origin_attempt_id: attempt_id
+              },
+              now: 1000 + delay
+            });
+          }
+        }
+        await env.pass();
+        expect(env.current().status).toBe(exhausted ? 'failed' : 'retry_wait');
+        if (!exhausted) {
+          await env.scheduler.retryNow(WS, 'S1');
+        } else {
+          await env.scheduler.tick(WS);
+        }
+        const before = store.snapshot(WS);
+        const restarted = env.restart();
+
+        await restarted.resume(WS, attempt_id, { job_retry_authorized: true });
+        await restarted.reconcileInteractiveSessions(WS);
+        panes.ok = false;
+        panes.rows = [];
+        await restarted.reconcileInteractiveSessions(WS);
+        await restarted.tick(WS);
+        const held = store.snapshot(WS);
+
+        expect(launcher.launch).toHaveBeenCalledTimes(1);
+        expect(held.attempts[attempt_id].restored_window).toBe('blocked');
+        expect(held.lineages).toEqual(before.lineages);
+        expect(held.attempt_failure_resumes).toEqual(
+          before.attempt_failure_resumes
+        );
+        if (exhausted) {
+          expect(held.attempt_failure_resumes.S1.reservation).toBeTruthy();
+        }
+        expect(
+          env.pushes.filter(([key]) => key === 'restoredWindow')
+        ).toHaveLength(1);
+        panes.ok = true;
+        await restarted.reconcileInteractiveSessions(WS);
+        await restarted.reconcileInteractiveSessions(WS);
+        expect(launcher.launch).toHaveBeenCalledTimes(2);
+      }
+    );
+
+    test.each(['observe', 'status', 'process'])(
+      'alerts once for a restored connection after five minutes without %s confirmation',
+      async (source) => {
+        const env = await markedWindow({
+          reason: 'conflict',
+          pending: source === 'status'
+        });
+        env.group.mockReturnValue(source === 'process' ? null : true);
+        const alerts = () =>
+          env.pushes.filter(([key]) => key === 'hubUnconfirmed');
+
+        await env.pass();
+        env.clock.at += 299999;
+        await env.pass();
+        expect(alerts()).toHaveLength(0);
+        env.clock.at++;
+        await env.pass();
+        const overdue = env.current();
+        await env.restart().reconcileInteractiveSessions(WS);
+        env.group.mockReturnValue(true);
+        env.refusal.reason = undefined;
+        await env.pass();
+        await env.pass();
+
+        expect(overdue).toMatchObject({
+          status: 'running',
+          hub_unconfirmed: true
+        });
+        expect(alerts()).toHaveLength(1);
+        expect(alerts()[0][1]).toMatchObject({
+          bead_id: 'S1',
+          pane_id: env.pane.pane,
+          reason: source === 'process' ? 'query_failed' : 'conflict'
+        });
+        expect(env.current().hub_unconfirmed).toBeUndefined();
+        expect(env.current().status).toBe('running');
+        expect(env.launcher.launch).toHaveBeenCalledTimes(1);
+        expect(readHubRecord(env.dir, 'gone.json', env.attempt_id)).toBeNull();
+        env.store.updateAttempt(WS, {
+          attempt_id: env.attempt_id,
+          patch: { status: 'done', finished_at: env.clock.at }
+        });
+        env.refusal.reason = 'unknown_session';
+        await env.pass();
+        env.clock.at += 300000;
+        await env.pass();
+        expect(alerts()).toHaveLength(1);
+      }
+    );
 
     test('flags a missing Codex session after five minutes until a late binding', async () => {
       const env = await automaticWindow();
@@ -70403,8 +70822,10 @@ console.log(JSON.stringify(record));
               end: Buffer.byteLength(lines.slice(0, -1).join(''))
             });
           }
+          group.mockReturnValue(true);
           await env.scheduler.reconcileInteractiveSessions(WS);
           expect(env.laneAttempt('S1').background_wait_since).toBe(1500);
+          group.mockReturnValue(false);
           env.panes.rows = [];
           if (boundary.startsWith('exit')) {
             writeHubRecord(dir, 'exit.json', { attempt_id, code: 143 });
@@ -70521,10 +70942,14 @@ console.log(JSON.stringify(record));
           const { attempt_id } = env.laneAttempt('S1');
           const dir = hubAttemptDirectory(WS, attempt_id);
           fs.mkdirSync(dir, { recursive: true });
+          liveBootstrap(env, attempt_id);
           writeHubRecord(dir, 'owner.json', {
             attempt_id,
             bead_id: 'S1',
-            pane_id: env.panes.rows[0].pane
+            pane_id: env.panes.rows[0].pane,
+            bootstrap_pid: 789,
+            bootstrap_started_at: 900,
+            pane_group: 789
           });
           Object.assign(env.panes.rows[0], {
             agent_running: '',

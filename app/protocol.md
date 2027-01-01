@@ -1702,37 +1702,54 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   offers the original reason again. An unlinked issue leaves the list, and an
   empty list returns the stop to `original_wait`. Prerequisites linked before
   the stop never count, nor do any for a closed window.
+- A running hub attempt reports `hub_unconfirmed: true` after five minutes
+  without a current window observation or request status, including time when
+  the original process cannot be checked. The Worker and Monitor cards show 세션
+  연결 확인 필요. The Worker sends one notification per interval and keeps the
+  slot. A current observation clears this flag independently of the Codex
+  `session_unconfirmed` flag. Finished attempts never raise the alert.
+- A live pane with the attempt marker can survive the execution that created it.
+  Once both the original bootstrap and its process group are gone, the Worker
+  records the exit and leaves the restored pane alone. A bootstrap started
+  before this boot cannot own a reused group number. All automatic
+  implementation runners and lanes check the same delivery evidence on exit. An
+  unreadable issue or delivery is checked again before settlement.
+- A settled attempt can have `hub_phase: 'closed'` and a `restored_window` check
+  pending. The old window holds no slot. On retry or resume, an unreadable
+  listing (`unconfirmed`) keeps the reservation. A live marker (`blocked`) also
+  prompts the person once to close the window. A successful listing without the
+  marker releases the check and the original reservation proceeds.
 - A window that was waiting or paused when it went away is settled once its
-  pane, its bootstrap process and its process group are all confirmed gone; any
-  one unknown keeps `hub_phase: 'recovery_wait'`. A receipt of the runner's own
-  end settles it before that, unless a child is left in the group; a receipt of
-  the bootstrap's error alone does not. The attempt becomes the closed wait of
-  the reason the window recorded, with the same `stop_id` unless the window was
-  prompted after its last observation (`resume_refused: 'stop_changed'` when a
-  resume was reserved): a stop that waited for its fix returns to
-  `original_wait` and only a person continues it. A pause becomes a pause with a
-  closed window. A resume a person had reserved moves to the closed wait with
-  its text.
+  bootstrap and group are gone and the pane is gone or restored. A receipt of
+  the runner's own end settles it before that, unless a child is left in the
+  group; a receipt of the bootstrap's error alone does not. The attempt becomes
+  the closed wait of the reason the window recorded, with the same `stop_id`
+  unless the window was prompted after its last observation
+  (`resume_refused: 'stop_changed'` when a resume was reserved): a stop that
+  waited for its fix returns to `original_wait` and only a person continues it.
+  A pause becomes a pause with a closed window. A resume a person had reserved
+  moves to the closed wait with its text.
 - The same proof ends the other windows that close from outside. A finished
   window whose close is still reserved (`closing`) becomes `closed`. A PR or
   deployment wait keeps its place and `continuity`, and only `hub_phase` becomes
   `closed`. For `work`, `conversation`, `pausing` and `resuming` the server asks
   the hub's `worker status` who closed the window, and only once the pane is
-  gone or the runner left a receipt. It asks the same for a wait that a failed
-  resume fell back to, and before it goes on by itself after a stop it had asked
-  for (a provider refusal or an account change). `closed_by: 'user'` ends the
-  attempt as a pause with a closed window (`status: 'paused'`, no `cause`): the
-  slot returns, `wait` and `stop_id` stay, a resume being prepared is dropped
-  with its permission, and nothing but a person's resume continues it. A
-  delivery the issue already proves, or a result line the window was being ended
-  for, still settles as that. `closed_by: 'unconfirmed'` or a failed lookup
-  keeps `hub_phase: 'recovery_wait'` without a retry. Without the field, as from
-  an older hub, the ordinary recovery and retry apply and a pause asked of a
-  wait becomes a pause. A resume that only waited for its slot still moves to
-  the closed wait. A restart between the two records of a close or a pause
-  finishes both. The worktree, branch and transcript are kept in every case. A
-  turn or question that a person starts in a finished window is left alone while
-  its close stays reserved; only a pause and a withdrawal interrupt a turn.
+  gone or the runner left a receipt. A restored marker proves no user close. It
+  asks the same for a wait that a failed resume fell back to, and before it goes
+  on by itself after a stop it had asked for (a provider refusal or an account
+  change). `closed_by: 'user'` ends the attempt as a pause with a closed window
+  (`status: 'paused'`, no `cause`): the slot returns, `wait` and `stop_id` stay,
+  a resume being prepared is dropped with its permission, and nothing but a
+  person's resume continues it. A delivery the issue already proves, or a result
+  line the window was being ended for, still settles as that.
+  `closed_by: 'unconfirmed'` or a failed lookup keeps
+  `hub_phase: 'recovery_wait'` without a retry. Without the field, as from an
+  older hub, the ordinary recovery and retry apply and a pause asked of a wait
+  becomes a pause. A resume that only waited for its slot still moves to the
+  closed wait. A restart between the two records of a close or a pause finishes
+  both. The worktree, branch and transcript are kept in every case. A turn or
+  question that a person starts in a finished window is left alone while its
+  close stays reserved; only a pause and a withdrawal interrupt a turn.
 - `discord_delivery` has a `state` of `pending`, `sent`, `failed` or `unknown`
   and an optional confirmed thread `url`. The GET response from
   `/api/worker/notice-owner/cutover` preserves the legacy fields and adds

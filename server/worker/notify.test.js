@@ -2211,6 +2211,30 @@ describe('worker/notify deploy condition wait (dotfiles-rnyd9)', () => {
   });
 });
 
+test('identifies a restored window and asks for its closure', async () => {
+  const spawn = makeFakeSpawn();
+  const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+
+  await notifier.restoredWindow({ bead_id: 'UI-1', pane_id: 'wX:pC1' });
+
+  expect(messageOf(spawn.last())).toMatch(
+    /UI-1[\s\S]*wX:pC1[\s\S]*복원된 창을 닫아 주세요/
+  );
+});
+
+test('identifies a lost hub connection by issue, reason and window', async () => {
+  const spawn = makeFakeSpawn();
+  const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+
+  await notifier.hubUnconfirmed({
+    bead_id: 'UI-1',
+    reason: 'conflict',
+    pane_id: 'wX:pC1'
+  });
+
+  expect(messageOf(spawn.last())).toMatch(/UI-1[\s\S]*conflict[\s\S]*wX:pC1/);
+});
+
 test('sends the prior window delay with the card evidence and next action', async () => {
   const spawn = makeFakeSpawn();
   const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });

@@ -460,7 +460,7 @@ export function createWorkerSession(deps) {
   /**
    * @param {string} id
    * @param {Intent} input
-   * @returns {Promise<{ok:boolean,reason?:string,pending?:'slot_wait'|'delivery',closed?:boolean}>}
+   * @returns {Promise<{ok:boolean,reason?:string,pending?:'slot_wait'|'delivery',closed?:boolean,confirmed?:boolean}>}
    */
   async function run(id, input) {
     const dir = hubAttemptDirectory(root_dir, id);
@@ -478,6 +478,8 @@ export function createWorkerSession(deps) {
       return { ok: false, reason: 'observe_only' };
     }
     const subject = { root_dir, attempt_id: id };
+    // Request completion and the presence of a current window are independent.
+    let confirmed = false;
     const expected = input.expected;
     const paused = row.phase === 'paused';
     const known_stop = row.stop_id;
@@ -577,6 +579,8 @@ export function createWorkerSession(deps) {
           : null;
       return {
         ok: !refusal || !!pending,
+        // Only a plain observation reads this; a person's press gets its answer.
+        ...(confirmed && !pressed ? { confirmed: true } : {}),
         ...(refusal ? { reason: refusal } : {}),
         ...(pending ? { pending } : {}),
         closed: !row.active
@@ -970,11 +974,45 @@ export function createWorkerSession(deps) {
       }
       return save();
     }
+    /** @param {any} reply */
+    function currentWindow(reply) {
+      const current = withoutPermissionDialog(reply?.current);
+      const held = row.hold;
+      if (
+        !reply?.ok ||
+        !current?.turn ||
+        !Number.isSafeInteger(current.cursor) ||
+        !Number.isSafeInteger(current.generation) ||
+        !Array.isArray(current.owner) ||
+        !current.window_id ||
+        (held &&
+          (held.generation !== current.generation ||
+            (held.window_id &&
+              (held.window_id !== current.window_id ||
+                !isDeepStrictEqual(held.owner, current.owner) ||
+                held.session_id !== row.session_id ||
+                held.pane !== row.pane ||
+                held.terminal !== row.terminal ||
+                held.socket !== row.socket ||
+                held.worktree !== row.worktree)))) ||
+        (row.owner &&
+          (!isDeepStrictEqual(current.owner, row.owner) ||
+            (row.generation !== current.generation &&
+              (current.generation < row.generation ||
+                current.turn === row.turn)) ||
+            row.window_id !== current.window_id))
+      ) {
+        return null;
+      }
+      return current;
+    }
     if (row.request) {
       const request_id = row.request.request_id;
       const receipt = await hub('status', { ...subject, request_id }).catch(
         () => null
       );
+      confirmed =
+        receipt?.request_id === request_id && !!currentWindow(receipt);
       if (
         row.request.operation === 'pause' &&
         withoutPermissionDialog(receipt?.current)?.state === 'idle' &&
@@ -1005,33 +1043,9 @@ export function createWorkerSession(deps) {
       }
     }
     const observed = await hub('observe', subject).catch(() => null);
-    const current = withoutPermissionDialog(observed?.current);
-    const held = row.hold;
-    if (
-      !observed?.ok ||
-      !current ||
-      !current.turn ||
-      !Number.isSafeInteger(current.cursor) ||
-      !Number.isSafeInteger(current.generation) ||
-      !Array.isArray(current.owner) ||
-      !current.window_id ||
-      (held &&
-        (held.generation !== current.generation ||
-          (held.window_id &&
-            (held.window_id !== current.window_id ||
-              !isDeepStrictEqual(held.owner, current.owner) ||
-              held.session_id !== row.session_id ||
-              held.pane !== row.pane ||
-              held.terminal !== row.terminal ||
-              held.socket !== row.socket ||
-              held.worktree !== row.worktree)))) ||
-      (row.owner &&
-        (!isDeepStrictEqual(current.owner, row.owner) ||
-          (row.generation !== current.generation &&
-            (current.generation < row.generation ||
-              current.turn === row.turn)) ||
-          row.window_id !== current.window_id))
-    ) {
+    const current = currentWindow(observed);
+    confirmed = !!current;
+    if (!current) {
       return save(observed?.reason || 'observe_only');
     }
     const question = current.question_id;
