@@ -282,7 +282,8 @@ function makeActions(options = {}) {
   };
 
   const bd = {
-    async closeAfterLanding(/** @type {string} */ id) {
+    listDeps: async () => [],
+    async closeForced(/** @type {string} */ id) {
       await this.setStatus(id, 'closed');
     },
     setStatus: vi.fn(async (/** @type {string} */ id, s) => {
@@ -4097,7 +4098,7 @@ describe('post-merge cleanup — the externally-observed MERGED trigger (§4/§6
     const h = makeActions({
       details: [prOf({ state: 'MERGED', merge_sha })]
     });
-    const close = vi.spyOn(h.bd, 'closeAfterLanding');
+    const close = vi.spyOn(h.bd, 'closeForced');
     const poller = createPrPoller({
       workspace: WS,
       repo: REPO,
@@ -4112,7 +4113,7 @@ describe('post-merge cleanup — the externally-observed MERGED trigger (§4/§6
 
     await poller.tick();
     // No merge was performed by us — the cleanup ran off the OBSERVATION.
-    expect(close).toHaveBeenCalledExactlyOnceWith(BEAD, 'merged', merge_sha);
+    expect(close).toHaveBeenCalledExactlyOnceWith(BEAD, 'merged: ' + merge_sha);
     expect(h.gh.mergeSquash).not.toHaveBeenCalled();
     expect(
       h.calls.filter(
@@ -9518,9 +9519,6 @@ describe('pinned foreign PR target (UI-k467 §3.4–§3.6)', () => {
       forSlug: vi.fn(() => foreign)
     };
     const bd = {
-      async closeAfterLanding(/** @type {string} */ id) {
-        await this.setStatus(id, 'closed');
-      },
       setStatus: vi.fn(async (/** @type {string} */ _id, s) => {
         status = s;
       }),
@@ -12525,14 +12523,13 @@ describe('[완료로 내리기] — a merged row ends on a person’s confirmati
   test('closes a bead that is still open', async () => {
     const h = makeSettle();
     h.bd.readStatus.mockResolvedValueOnce('resolved');
-    const close = vi.spyOn(h.bd, 'closeAfterLanding');
+    const close = vi.spyOn(h.bd, 'closeForced');
 
     const closed = await h.actions.closeLanded(BEAD, undefined, 'b'.repeat(40));
 
     expect(close).toHaveBeenCalledExactlyOnceWith(
       BEAD,
-      'merged',
-      'b'.repeat(40)
+      'merged: ' + 'b'.repeat(40)
     );
     expect(closed).toEqual({
       ok: true,

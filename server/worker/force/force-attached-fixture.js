@@ -175,13 +175,9 @@ export function createAttachedForceFixture(input = {}) {
       };
     },
     readStatus: async (/** @type {string} */ id) => beadOf(id).status,
-    async closeAfterLanding(
-      /** @type {string} */ id,
-      /** @type {string} */ kind,
-      /** @type {string} */ sha
-    ) {
+    async closeForced(/** @type {string} */ id, /** @type {string} */ reason) {
       await this.setStatus(id, 'closed');
-      beadOf(id).close_reason = kind + ': ' + sha;
+      beadOf(id).close_reason = reason;
     },
     async setStatus(/** @type {string} */ id, /** @type {string} */ status) {
       beadOf(id).status = status;

@@ -209,7 +209,8 @@ function makeLanding(options = {}) {
     }))
   };
   const bd = {
-    async closeAfterLanding(/** @type {string} */ id) {
+    listDeps: async () => [],
+    async closeForced(/** @type {string} */ id) {
       await this.setStatus(id, 'closed');
     },
     readStatus: vi.fn(async () => {
@@ -1638,11 +1639,11 @@ test('continues at parent close after restoring a confirmed deploy and completed
     }
   });
 
-  const close = vi.spyOn(bd, 'closeAfterLanding');
+  const close = vi.spyOn(bd, 'closeForced');
 
   expect(await settle(landing)).toEqual({ ok: true });
 
-  expect(close).toHaveBeenCalledExactlyOnceWith(BEAD, 'landed', HEAD_SHA);
+  expect(close).toHaveBeenCalledExactlyOnceWith(BEAD, 'landed: ' + HEAD_SHA);
   expect(repoOperations.deploymentEvidence).not.toHaveBeenCalled();
   expect(worktree.removeCompleted).not.toHaveBeenCalled();
   expect(bd.setStatus).toHaveBeenCalledExactlyOnceWith(BEAD, 'closed');
@@ -3156,9 +3157,6 @@ describe('post_merge_jobs step (UI-1eag §3.1)', () => {
       throw new Error(`unexpected git call: ${args.join(' ')}`);
     });
     const bd = {
-      async closeAfterLanding(/** @type {string} */ id) {
-        await this.setStatus(id, 'closed');
-      },
       readIssue: vi.fn(async () => ({ status: bead_status })),
       readStatus: vi.fn(async () => bead_status),
       setStatus: vi.fn(async (/** @type {string} */ _id, status) => {

@@ -41,6 +41,7 @@ import {
 } from '../../app/utils/failure-sentences.js';
 import { debug } from '../logging.js';
 import { ADMISSION_RECEIPT_RE } from './admission.js';
+import { closeAfterLanding } from './bd-metadata.js';
 import { hasSkippedDeployment } from './deploy-exclusion.js';
 import {
   fetchForeignBase as fetchSharedForeignBase,
@@ -265,7 +266,8 @@ function cleanupBackupReceipt(value) {
  *     readIssue: (bead_id: string) => Promise<Record<string, any>>,
  *     readStatus: (bead_id: string) => Promise<string|null>,
  *     setStatus: (bead_id: string, status: string) => Promise<void>,
- *     closeAfterLanding: ReturnType<typeof import('./bd-metadata.js').createBdMetadata>['closeAfterLanding'],
+ *     listDeps?: import('./bd-metadata.js').LandingCloser['listDeps'],
+ *     closeForced?: import('./bd-metadata.js').LandingCloser['closeForced'],
  *     readMetadata: (bead_id: string, key: string) => Promise<string|null>
  *   },
  *   gitRun: (args: string[], options: { cwd?: string }) => Promise<{ code: number, stdout: string, stderr: string }>,
@@ -1281,7 +1283,7 @@ export function createQuickfixLanding(deps) {
   async function closeBead(bead_id, head_sha) {
     let wrote = false;
     try {
-      await deps.bd.closeAfterLanding(bead_id, 'landed', head_sha);
+      await closeAfterLanding(deps.bd, bead_id, 'landed', head_sha);
       wrote = true;
       return { ok: (await deps.bd.readStatus(bead_id)) === 'closed', wrote };
     } catch (err) {

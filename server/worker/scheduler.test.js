@@ -54,7 +54,7 @@ import {
   endAgyCredentialChange
 } from './agy-model-list.js';
 import { readAttemptPrompts } from './attempt-prompts.js';
-import { createBdMetadata } from './bd-metadata.js';
+import { closeAfterLanding, createBdMetadata } from './bd-metadata.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import { readClaudeTurn } from './claude-hub-turn.js';
 import { selectCodexSwitchCandidate } from './codex-switch-candidate.js';
@@ -7976,7 +7976,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
           }
         });
 
-        await adapter.closeAfterLanding(next, kind, commit);
+        await closeAfterLanding(adapter, next, kind, commit);
         await env.complete();
 
         expect(env.runner.spawnOrder).toEqual(require_merge ? [id] : [id, id]);
@@ -73094,9 +73094,6 @@ describe('scheduler quick_fix deployment continuation', () => {
     const notify = { attemptFailed: vi.fn(), needsHuman: vi.fn() };
     let status = 'resolved';
     const bd = {
-      async closeAfterLanding(/** @type {string} */ id) {
-        await this.setStatus(id, 'closed');
-      },
       readIssue: async () => ({ status }),
       readStatus: async () => status,
       readMetadata: async (

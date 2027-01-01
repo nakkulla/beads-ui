@@ -1,6 +1,9 @@
 import { describe, expect, test, vi } from 'vitest';
 import { normalizeBdIssue, normalizeBdIssueList } from '../bd-json.js';
-import { createBdMetadata as createBdMetadataModule } from './bd-metadata.js';
+import {
+  closeAfterLanding,
+  createBdMetadata as createBdMetadataModule
+} from './bd-metadata.js';
 import { RECEIPT_METADATA_KEYS } from './receipt-check.js';
 
 /**
@@ -677,7 +680,7 @@ describe('worker/bd-metadata top-level issue mutators', () => {
     }));
     const bd = createBdMetadata({ run, runJson, cwd: '/repo' });
 
-    await bd.closeAfterLanding('UI-1', 'merged', 'a'.repeat(40));
+    await closeAfterLanding(bd, 'UI-1', 'merged', 'a'.repeat(40));
 
     expect(run).toHaveBeenCalledExactlyOnceWith(
       ['close', 'UI-1', '--force', '--reason', 'merged: ' + 'a'.repeat(40)],
@@ -703,7 +706,7 @@ describe('worker/bd-metadata top-level issue mutators', () => {
     const runJson = async () => ({ code: deps ? 0 : 1, stdoutJson: deps });
     const bd = createBdMetadata({ run, runJson });
 
-    await bd.closeAfterLanding('UI-1', 'landed', sha);
+    await closeAfterLanding(bd, 'UI-1', 'landed', sha);
 
     expect(run).toHaveBeenCalledExactlyOnceWith(
       ['update', 'UI-1', '--status', 'closed'],

@@ -58,6 +58,7 @@ import {
 import { debug } from '../logging.js';
 import { parsePrNumber } from '../workflow-enrich.js';
 import { createBaseSync } from './base-sync.js';
+import { closeAfterLanding } from './bd-metadata.js';
 import { beadDeferLockKey } from './bead-defer.js';
 import { discardOperationActive } from './discard-phase.js';
 import { loadExecutionDefaults } from './execution-defaults.js';
@@ -373,7 +374,8 @@ function authoritativeMergeSha(pr) {
  *   activity?: ReturnType<typeof import('./activity-store.js').createActivityStore>,
  *   bd: {
  *     setStatus: (bead_id: string, status: string) => Promise<void>,
- *     closeAfterLanding: ReturnType<typeof import('./bd-metadata.js').createBdMetadata>['closeAfterLanding'],
+ *     listDeps?: import('./bd-metadata.js').LandingCloser['listDeps'],
+ *     closeForced?: import('./bd-metadata.js').LandingCloser['closeForced'],
  *     readStatus: (bead_id: string) => Promise<string|null>,
  *     unsetMetadata: (bead_id: string, key: string) => Promise<void>,
  *     readMetadata: (bead_id: string, key: string) => Promise<string|null>,
@@ -2862,7 +2864,7 @@ export function createPrActions(deps) {
   async function closeBead(id, merge_sha) {
     let wrote = false;
     try {
-      await deps.bd.closeAfterLanding(id, 'merged', merge_sha);
+      await closeAfterLanding(deps.bd, id, 'merged', merge_sha);
       wrote = true;
       return { ok: (await deps.bd.readStatus(id)) === 'closed', wrote };
     } catch (err) {
