@@ -2970,6 +2970,40 @@ test('runs the approved check of a direct session that names no Worker attempt',
   });
 }, 40000);
 
+test('resumes a shared check stopped before its start on the same ticket', async () => {
+  const { home, repo, host, launch, descriptor, receipt } = await approvedCheck(
+    'attempt-round',
+    true
+  );
+  planVitest(home, repo, [{ exit: 0, run: "console.log('passed')" }]);
+  // Block access to the fixture's file remote only after admission.
+  const stopped = launch({ GIT_ALLOW_PROTOCOL: '' });
+  expect(stopped.status, stopped.stderr).toBe(125);
+  const paused = await executed(host);
+  expect(paused).toMatchObject({
+    state: 'paused',
+    reason: 'candidate_unconfirmed',
+    attempts: 0
+  });
+  expect(runCount(home)).toBe(0);
+
+  const resumed = launch();
+  const duplicate = launch();
+
+  expect(resumed.status, resumed.stderr).toBe(0);
+  expect(duplicate.status, duplicate.stderr).toBe(0);
+  expect(runCount(home)).toBe(1);
+  expect(await executed(host)).toMatchObject({
+    ticket: paused.ticket,
+    state: 'finished',
+    attempts: 1
+  });
+  expect(await host.call('status', descriptor)).toMatchObject({
+    ticket: receipt.ticket,
+    used_attempts: 1
+  });
+}, 40000);
+
 test('reads the passed shared round of a Worker attempt again without its tool or a readable common runner', async () => {
   const { home, repo, host, env, launch, descriptor } = await approvedCheck(
     'attempt-round',

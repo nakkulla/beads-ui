@@ -903,12 +903,21 @@ function returned(status) {
  * @param {any} status
  */
 function withdrawn(status) {
+  if (
+    status.state !== 'paused' ||
+    status.child_live !== false ||
+    status.void_hold
+  ) {
+    return false;
+  }
+  if (returned(status)) {
+    return ['approval', 'owner_gone'].includes(status.reason);
+  }
   return (
-    status.state === 'paused' &&
-    ['approval', 'owner_gone'].includes(status.reason) &&
-    status.child_live === false &&
-    !status.void_hold &&
-    returned(status)
+    ['candidate_unconfirmed', 'owner_gone'].includes(status.reason) &&
+    status.attempts === 0 &&
+    status.started_ms == null &&
+    status.runner_active === false
   );
 }
 
@@ -1394,7 +1403,7 @@ async function shareCheck(host, receipt, name, status, inputs, options) {
       const ended = await host.call('status', execution).catch(() => null);
       if (
         ended?.state === 'paused' &&
-        (returned(ended) || awaitsPerson(ended))
+        (returned(ended) || withdrawn(ended) || awaitsPerson(ended))
       ) {
         // The host returned the execution to its consumers, or never ran it. A
         // yield would bind this one to a result that does not exist.
