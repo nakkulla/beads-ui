@@ -22,7 +22,7 @@ Worker는 승인받은 범위 밖의 허락이 필요하면 권한 대기로 멈
 
 권한 대기의 재개 창에 적은 글은 그 멈춤 한 번에 대한 사용자의 허락이다. 화면은 이 글을 지시(`instructions`)와 다른 `grant`로 보내고, 서버는 창을 열 때 본 멈춤과 지금 멈춤이 같을 때만 전달한다. 다시 멈추면 앞선 허락은 효력을 잃는다. 승인 키, 가드, 필수 검사와 리뷰는 이 글로 대신하지 못한다. 다른 대기에 적은 글과 세션이 보낸 글은 지금처럼 승인 범위 안의 지시다.
 
-열린 창의 재개와 허락 기록은 `server/worker/worker-session.js`가, 닫힌 창의 재개는 `server/worker/scheduler.js`가 맡는다. 허락을 읽는 규칙은 dotfiles의 `docs/contracts/session-hub-v1.md`와 workflow 스킬의 `execution-resume.md`가 정한다. [UI-45ce-2](UI-45ce-2-quickfix-deploy-wait.md)가 승계한 [기존 조항](history/UI-mpuol-session-pr-intent-and-verify-repair.md#decision) 중 복구 대기를 사람의 재개로 잇지 못하게 한 부분만 바꾼다. 자동 재디스패치를 막는 부분은 그대로다. [UI-nla4](UI-nla4-worker-session-continuity.md)의 창 유지와 재개 뒤 확인 순서도 유지한다.
+열린 창의 재개와 허락 기록은 `server/worker/worker-session.js`가, 닫힌 창의 재개는 `server/worker/scheduler.js`가 맡는다. 허락을 읽는 규칙은 dotfiles의 `docs/contracts/session-hub-v1.md`와 workflow 스킬의 `execution-resume.md`가 정한다. [UI-45ce-2](UI-45ce-2-quickfix-deploy-wait.md)가 승계한 [기존 조항](history/UI-mpuol-session-pr-intent-and-verify-repair.md#decision) 중 복구 대기를 사람의 재개로 잇지 못하게 한 부분만 바꾼다. 자동 재디스패치를 막는 부분은 그대로다. [UI-xuyl](UI-xuyl-worker-session-limit-switch.md)의 창 유지와 재개 뒤 확인 순서도 유지한다.
 
 ## Consequences
 

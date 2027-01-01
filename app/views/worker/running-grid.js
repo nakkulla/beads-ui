@@ -2004,6 +2004,8 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
     prerequisite: '선행 작업 대기',
     provider: '하위 실행 한도 회복 대기',
     user_typing: '작성 중인 입력 유지',
+    limit_input_unreadable:
+      '사용량 한도로 멈춤 · 입력칸을 확인할 수 없어 창을 열어 두었습니다',
     owner_mismatch: '이슈 담당 확인 필요',
     slot_wait: '실행 자리 대기',
     observe_only: '원래 창 확인 필요',

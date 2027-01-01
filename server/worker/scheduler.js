@@ -20526,6 +20526,13 @@ export function createScheduler(deps) {
       }
       return;
     }
+    if (outcome.limited && ownsClaudeTurn(current)) {
+      await observeAutomaticResult(workspace, current, pane, {
+        expected: row,
+        outage: outcome.limited
+      });
+      return;
+    }
     if (
       row.state !== 'idle' ||
       row.resumed_turn === row.turn ||
@@ -22445,12 +22452,12 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {Attempt} attempt
-   * @param {{recorded_only?:boolean,strict?:boolean,on_exit?:boolean}} [options] - A PR after an unrequested exit needs the recorded issue result.
+   * @param {{recorded_only?:boolean,strict?:boolean,on_exit?:boolean,answered?:{reason:string,matched:boolean}}} [options] - A PR after an unrequested exit needs the recorded issue result.
    */
   async function readHubEvidence(
     workspace,
     attempt,
-    { recorded_only = false, strict = false, on_exit = false } = {}
+    { recorded_only = false, strict = false, on_exit = false, answered } = {}
   ) {
     const { attempt_id, bead_id, target_base, repo } = attempt;
     if (!target_base || !repo || !deps.bd.readIssue) {
@@ -22498,7 +22505,11 @@ export function createScheduler(deps) {
           waiting.trim() &&
           initial.awaiting_user !== waiting.trim()
         ) {
-          return { kind: 'parked', identity: waiting.trim() };
+          if (!answered || answered.reason !== waiting.trim()) {
+            return { kind: 'parked', identity: waiting.trim() };
+          }
+          // An answered park may still be visible while delivery is recorded.
+          answered.matched = true;
         }
         if (initial && !hasDeferReason(issue.defer)) {
           const unresolved = await unresolvedBlockersOf(
@@ -22987,9 +22998,10 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {Attempt} attempt
    * @param {import('./tmux-launcher.js').PaneRow|null} row
+   * @param {{resets_at:number|null}} [limited]
    * @returns {{ key: string, decision: HubStopDecision }|null}
    */
-  function automaticStopDecision(workspace, attempt, row) {
+  function automaticStopDecision(workspace, attempt, row, limited) {
     const id = attempt.attempt_id;
     if (
       !attempt.session_id ||
@@ -23007,6 +23019,23 @@ export function createScheduler(deps) {
       return null;
     }
     if (ownsClaudeTurn(attempt)) {
+      if (limited) {
+        const summary = 'Claude 사용량 한도 도달';
+        return {
+          key: attempt.session_id,
+          decision: {
+            kind: 'provider_rejection',
+            reason: 'is_error',
+            summary,
+            outage: {
+              detail: 'usage_limit',
+              scope: 'account',
+              message: summary,
+              ...limited
+            }
+          }
+        };
+      }
       /** @type {{value:ReturnType<typeof automaticStopDecision>}} */
       const observed = { value: null };
       readSessionLaneMessage(attempt, attempt.session_id, workspace, (turn) => {
@@ -23662,8 +23691,9 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {Attempt} attempt
    * @param {import('./tmux-launcher.js').PaneRow|null} row
+   * @param {{expected:any, outage:{resets_at:number|null}}} [limited]
    */
-  async function observeAutomaticResult(workspace, attempt, row) {
+  async function observeAutomaticResult(workspace, attempt, row, limited) {
     const { attempt_id, bead_id } = attempt;
     const dir = hubAttemptDirectory(workspace, attempt_id);
     const current = () => {
@@ -23688,12 +23718,20 @@ export function createScheduler(deps) {
         ? a
         : null;
     };
+    const answered =
+      limited?.expected.resumed_turn && limited.expected.parked_reason
+        ? { reason: limited.expected.parked_reason, matched: false }
+        : undefined;
     /** @param {Attempt} a */
     async function observeEvidence(a) {
       try {
+        if (answered) {
+          answered.matched = false;
+        }
         return await readHubEvidence(workspace, a, {
           recorded_only: !!completed,
-          strict: true
+          strict: true,
+          answered
         });
       } catch (err) {
         log('hub result lookup failed for %s: %o', attempt_id, err);
@@ -23799,14 +23837,17 @@ export function createScheduler(deps) {
     if (!a) {
       return;
     }
-    if (await observeLeafLimitQuestion(workspace, a, row)) {
+    if (!limited && (await observeLeafLimitQuestion(workspace, a, row))) {
       return;
     }
     const completed = completedCodexPr(workspace, a, row);
-    const grace = claudeContinuationIdle(workspace, a, row);
+    const grace = limited ? null : claudeContinuationIdle(workspace, a, row);
     const candidate = completed
       ? null
-      : automaticStopDecision(workspace, a, row);
+      : automaticStopDecision(workspace, a, row, limited?.outage);
+    if (limited && !candidate) {
+      return;
+    }
     if (
       !completed &&
       !candidate &&
@@ -23820,9 +23861,10 @@ export function createScheduler(deps) {
       return;
     }
     const original_owner = readHubRecord(dir, 'owner.json', attempt_id);
-    const resume_idle_key = sameHubSessionResume(workspace, a)
-      ? hubPrIdleKey(workspace, a, row)
-      : null;
+    const resume_idle_key =
+      !limited && sameHubSessionResume(workspace, a)
+        ? hubPrIdleKey(workspace, a, row)
+        : null;
     const evidence = await observeEvidence(a);
     const live = current();
     if (!live) {
@@ -23873,6 +23915,15 @@ export function createScheduler(deps) {
           SESSION_LANE_PANE_MARKER,
           true
         );
+        // Delivery lookups can outlive a draft, a resume or a whole turn.
+        const recheck =
+          limited &&
+          (await liveSession?.observe(attempt_id, {
+            expected: limited.expected
+          }));
+        if (limited && !recheck?.limited) {
+          return;
+        }
         const latest = current();
         if (
           !latest ||
@@ -23904,15 +23955,23 @@ export function createScheduler(deps) {
         }
         if (
           verified?.resumed_publication &&
-          (!resume_idle_key ||
-            latest.resumed_from !== a.resumed_from ||
+          (latest.resumed_from !== a.resumed_from ||
             !sameHubSessionResume(workspace, latest) ||
-            hubPrIdleKey(workspace, latest, checked_row) !== resume_idle_key)
+            (!limited &&
+              (!resume_idle_key ||
+                hubPrIdleKey(workspace, latest, checked_row) !==
+                  resume_idle_key)))
         ) {
           return;
         }
         const checked =
-          candidate && automaticStopDecision(workspace, latest, checked_row);
+          candidate &&
+          automaticStopDecision(
+            workspace,
+            latest,
+            checked_row,
+            recheck?.limited
+          );
         if (
           !completed &&
           (candidate
@@ -23923,9 +23982,15 @@ export function createScheduler(deps) {
         ) {
           return;
         }
+        if (limited && hasVerificationOffer({ [attempt_id]: latest })) {
+          return;
+        }
         reserveHubStop(dir, {
           ...owner,
           evidence: verified ?? checked?.decision,
+          ...(!verified && answered?.matched
+            ? { resumed_park: answered.reason }
+            : {}),
           ...(verified && checked?.decision.kind === 'provider_rejection'
             ? { verified_during_rejection: true }
             : {})
@@ -36116,11 +36181,12 @@ export function createScheduler(deps) {
    * Read the nearest conversation's original park through provider-only
    * continuations. An ordinary resume ends that authority chain.
    *
+   * @param {string} workspace
    * @param {Record<string, any>} attempts
    * @param {any} attempt
    * @returns {string|null}
    */
-  function providerConversationPark(attempts, attempt) {
+  function providerConversationPark(workspace, attempts, attempt) {
     /** @type {Set<string>} */
     const seen = new Set();
     let cursor = attempt;
@@ -36130,6 +36196,25 @@ export function createScheduler(deps) {
       !seen.has(cursor.attempt_id)
     ) {
       seen.add(cursor.attempt_id);
+      // A retained window resumes in place, without a conversation_return child.
+      if (
+        ownsClaudeTurn(cursor) &&
+        cursor.session_id &&
+        cursor.session_id === attempt.session_id
+      ) {
+        const dir = hubAttemptDirectory(workspace, cursor.attempt_id);
+        const stop = readHubRecord(dir, 'stop.json', cursor.attempt_id);
+        if (
+          stop?.resumed_park &&
+          stop.evidence?.kind === 'provider_rejection' &&
+          matchesHubBootstrap(
+            stop,
+            readHubRecord(dir, 'owner.json', cursor.attempt_id)
+          )
+        ) {
+          return stop.resumed_park;
+        }
+      }
       const parent = cursor.resumed_from ? attempts[cursor.resumed_from] : null;
       if (cursor.conversation_return) {
         const park = parent?.cause_detail?.awaiting_user;
@@ -36872,7 +36957,7 @@ export function createScheduler(deps) {
     }
     const conversation_park =
       continuation.provider_receipt_resume === true
-        ? providerConversationPark(q.attempts, prior)
+        ? providerConversationPark(workspace, q.attempts, prior)
         : null;
     const adm = await checkAdmission(
       snap,
@@ -38261,7 +38346,7 @@ export function createScheduler(deps) {
             kind === 'permanent' &&
             typeof attempt.cause_detail?.conversation_return_rearmed_at !==
               'number' &&
-            providerConversationPark(q.attempts, attempt) !== null;
+            providerConversationPark(workspace, q.attempts, attempt) !== null;
           if (!isRetryableRefusal(kind) && !conversation_recheck) {
             if (!refusal) {
               deps.store.updateAttempt(workspace, {
@@ -40354,6 +40439,7 @@ export function createScheduler(deps) {
       Object.hasOwn(bead_snapshot, 'awaiting_user')
     ) {
       const conversation_park = providerConversationPark(
+        workspace,
         deps.store.snapshot(workspace).attempts,
         prior
       );

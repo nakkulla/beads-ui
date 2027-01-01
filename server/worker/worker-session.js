@@ -460,7 +460,7 @@ export function createWorkerSession(deps) {
   /**
    * @param {string} id
    * @param {Intent} input
-   * @returns {Promise<{ok:boolean,reason?:string,pending?:'slot_wait'|'delivery',closed?:boolean,confirmed?:boolean}>}
+   * @returns {Promise<{ok:boolean,reason?:string,pending?:'slot_wait'|'delivery',closed?:boolean,confirmed?:boolean,limited?:{resets_at:number|null}}>}
    */
   async function run(id, input) {
     const dir = hubAttemptDirectory(root_dir, id);
@@ -481,6 +481,9 @@ export function createWorkerSession(deps) {
     // Request completion and the presence of a current window are independent.
     let confirmed = false;
     const expected = input.expected;
+    if (expected?.state === 'limited' && !isDeepStrictEqual(row, expected)) {
+      return { ok: false, reason: 'record_changed' };
+    }
     const paused = row.phase === 'paused';
     const known_stop = row.stop_id;
     // Set once this very call carries a person's resume, and whether it is the
@@ -1053,9 +1056,10 @@ export function createWorkerSession(deps) {
     const quiet = idle && !input.shared && quiescent(current, attempt);
     if (
       expected &&
-      !['turn', 'generation', 'window_id', 'cursor'].every(
-        (key) => current[key] === expected[key]
-      )
+      ((expected.state === 'limited' && current.state !== 'limited') ||
+        !['turn', 'generation', 'window_id', 'cursor'].every(
+          (key) => current[key] === expected[key]
+        ))
     ) {
       return save('record_changed');
     }
@@ -1461,6 +1465,28 @@ export function createWorkerSession(deps) {
       return perform('pause');
     }
     if (!quiet) {
+      // A limit belongs only to this observation. A later refusal leaves the
+      // previous window state on disk but must never authorize stopping it.
+      if (
+        current.state === 'limited' &&
+        row.agent === 'claude' &&
+        row.phase === 'work' &&
+        row.slot &&
+        !row.pending_resume &&
+        !row.cancelled &&
+        !input.shared &&
+        !stopping.has(id) &&
+        observed.outcome === 'completed' &&
+        current.dialog === 'none' &&
+        ['grace', 'rejected'].includes(current.limit?.source) &&
+        quiescent(current, attempt)
+      ) {
+        const reset = Date.parse(current.limit.reset_at);
+        return {
+          ...save(),
+          limited: { resets_at: Number.isFinite(reset) ? reset : null }
+        };
+      }
       return save(
         (idle && !input.shared) || pressed ? 'awaiting_quiescence' : null
       );

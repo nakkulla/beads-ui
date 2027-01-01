@@ -179,6 +179,7 @@ import {
   providerWaitResumeSchedule
 } from './wait-judgment.js';
 import * as work_recovery_policy from './work-recovery-policy.js';
+import { createWorkerSession } from './worker-session.js';
 import { createWorktreeManager } from './worktree.js';
 
 /**
@@ -3035,7 +3036,7 @@ function retainedTransport(outcome = 'lost') {
   });
   const hub = async (/** @type {string} */ op, /** @type {any} */ body) => {
     if (op === 'observe') {
-      return { ok: true, current: { ...screen } };
+      return { ok: true, outcome: 'completed', current: { ...screen } };
     }
     if (op === 'status' && !body.request_id) {
       // A window the hub cannot read, and no person's close on record.
@@ -59774,7 +59775,7 @@ describe('session lane (UI-lbm5)', () => {
    * The fixtures use synthetic PIDs. Keep their bootstrap alive until the
    * fixture removes the pane, writes an exit or supplies its own probe.
    *
-   * @param {ReturnType<typeof laneEnv>} env
+   * @param {Pick<ReturnType<typeof laneEnv>, 'panes'>} env
    * @param {string} attempt_id
    * @param {number} [started_at]
    */
@@ -66838,7 +66839,8 @@ console.log(JSON.stringify(record));
     async function graceWindow(
       policy = 'switch',
       persisted_log = false,
-      /** @type {((store: any) => any)|undefined} */ notifierOf = undefined
+      /** @type {((store: any) => any)|undefined} */ notifierOf = undefined,
+      /** @type {Record<string, any>} */ overrides = {}
     ) {
       const group = vi
         .spyOn(processController, 'processGroupAlive')
@@ -66862,6 +66864,7 @@ console.log(JSON.stringify(record));
       const config = {
         S1: {
           model: 'opus',
+          ...(overrides.repo ? { repo: overrides.repo } : {}),
           ...(policy === 'unknown' ? {} : { claude_account: GRACE_SOURCE })
         }
       };
@@ -66918,6 +66921,7 @@ console.log(JSON.stringify(record));
         extra: {
           ...extra,
           store,
+          ...overrides,
           ...(notifierOf ? { notify: notifierOf(store) } : {})
         }
       });
@@ -67986,22 +67990,363 @@ console.log(JSON.stringify(record));
       expect(Object.values(env.store.snapshot(WS).attempts)).toHaveLength(1);
     });
 
-    test('사람이 이어받은 Claude 창을 공급자 거절 뒤에도 열어 둔다', async () => {
-      const env = await graceWindow('wait');
-      env.answer('첫 작업을 마쳤습니다');
-      env.append({
-        type: 'user',
-        message: { role: 'user', content: '다음 작업을 진행해 주세요' }
+    /**
+     * @param {string} [policy]
+     * @param {Record<string, any>} [extra]
+     */
+    async function limitedWindow(policy = 'switch', extra = {}) {
+      const retained = retainedTransport();
+      const hub = vi.fn(retained.extra.workerDelivery.hub);
+      const env = await graceWindow(policy, false, undefined, {
+        ...retained.extra,
+        workerDelivery: { ...retained.extra.workerDelivery, hub },
+        ...extra
       });
-      rejectClaudeTurn(env);
+      retained.bind(env.store, env.attempt_id, false);
+      Object.assign(retained.screen, {
+        state: 'limited',
+        limit: { source: 'grace', reset_at: null, resume_at: null }
+      });
+      env.pane.agent_attention = 'limit';
+      const pass = () => env.scheduler.reconcileInteractiveSessions(WS);
+      const stop = () => readHubRecord(env.dir, 'stop.json', env.attempt_id);
+      return { ...env, ...retained, hub, pass, stop };
+    }
 
-      await env.scheduler.reconcileInteractiveSessions(WS);
+    test.each(
+      [false, true].flatMap((decision) =>
+        [PROVIDER_WAIT, '환경 · Usage limit reached', ''].map((line) => ({
+          decision,
+          line
+        }))
+      )
+    )(
+      'Claude 한도에서 종료를 확인하고 같은 세션과 폴더로 전환한다 ($decision, $line)',
+      async ({ decision, line }) => {
+        const support = decision ? workerSupport() : null;
+        const env = await limitedWindow(
+          'switch',
+          support ? { repo: support.repo, homeDir: support.home } : {}
+        );
+        if (support) {
+          env.store.updateAttempt(WS, {
+            attempt_id: env.attempt_id,
+            patch: { worker_decision: workerPin(env.attempt_id) }
+          });
+        }
+        expect(!!env.laneAttempt('S1').worker_decision).toBe(decision);
+        env.grace();
+        if (line) {
+          env.answer(line);
+        }
+        env.head.oid = 'b'.repeat(40);
+        const local = path.join(env.worktree_path, 'uncommitted');
+        fs.writeFileSync(local, 'draft');
 
-      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
-      expect(
-        env.store.snapshot(WS).provider_hold.claude?.targets ?? []
-      ).toHaveLength(0);
+        await env.pass();
+        expect(env.stop()?.evidence.kind).toBe('provider_rejection');
+        await env.pass();
+        expect(env.launcher.launch).toHaveBeenCalledTimes(1);
+        env.exit();
+        await env.pass();
+        await env.pass();
+
+        expect(env.calls).toEqual([]);
+        expect(env.launcher.launch).toHaveBeenCalledTimes(2);
+        expect(env.launcher.launch.mock.calls[1][0]).toMatchObject({
+          cwd: env.worktree_path,
+          runner_settings: { resume_session_id: 'claude-thread' }
+        });
+        const child = Object.values(env.store.snapshot(WS).attempts).find(
+          (a) => a.resumed_from === env.attempt_id
+        );
+        expect(child).toMatchObject({
+          resumed_from: env.attempt_id,
+          account_switched_from: GRACE_SOURCE,
+          claude_account: GRACE_TARGET,
+          head_oid: env.head.oid
+        });
+        expect(fs.readFileSync(local, 'utf8')).toBe('draft');
+        expect(env.worktree.add).toHaveBeenCalledTimes(1);
+      }
+    );
+
+    test.each([
+      'user_typing',
+      'limit_input_unreadable',
+      'unreadable_or_busy',
+      'turn',
+      'running'
+    ])('Claude 한도 종료 직전의 변화를 존중한다 (%s)', async (change) => {
+      const env = await limitedWindow();
+      const read = env.bd.readIssue.bind(env.bd);
+      vi.spyOn(env.bd, 'readIssue').mockImplementationOnce(async (id) => {
+        if (change === 'turn') {
+          env.screen.turn = 'next';
+        } else if (change === 'running') {
+          env.screen.state = 'running';
+        } else {
+          env.hub.mockResolvedValueOnce({
+            ok: true,
+            outcome: 'unknown',
+            reason: change
+          });
+        }
+        return read(id);
+      });
+
+      await env.pass();
+
+      expect(env.stop()).toBeNull();
+      expect(env.calls).toEqual([]);
+      if (change === 'limit_input_unreadable') {
+        expect(env.laneAttempt('S1').continuity.reason).toBe(change);
+      }
     });
+
+    test.each(['사람', 'Worker'])(
+      'Claude 한도에서 %s 입력 뒤의 거절도 전환한다',
+      async (sender) => {
+        const env = await limitedWindow();
+        env.answer('첫 작업을 마쳤습니다');
+        env.append({
+          type: 'user',
+          message: {
+            role: 'user',
+            content:
+              sender === '사람'
+                ? '다음 작업을 진행해 주세요'
+                : '[worker] resume'
+          }
+        });
+        if (sender === 'Worker') {
+          writeHubRecord(env.dir, 'control.json', {
+            ...readHubRecord(env.dir, 'control.json', env.attempt_id),
+            resumed_turn: env.screen.turn
+          });
+        }
+        rejectClaudeTurn(env);
+        env.screen.limit.source = 'rejected';
+
+        await env.pass();
+        expect(env.stop()?.evidence.kind).toBe('provider_rejection');
+        env.exit();
+        await env.pass();
+        await env.pass();
+
+        expect(env.launcher.launch).toHaveBeenCalledTimes(2);
+        expect(env.calls).toEqual([]);
+      }
+    );
+
+    test.each(['wait', 'unavailable'])(
+      'Claude 한도에서 전환할 수 없으면 보류한다 (%s)',
+      async (policy) => {
+        const env = await limitedWindow(policy);
+
+        await env.pass();
+        expect(env.stop()?.evidence.kind).toBe('provider_rejection');
+        env.exit();
+        await env.pass();
+        await env.pass();
+
+        expect(
+          env.store.snapshot(WS).provider_hold.claude.targets
+        ).toMatchObject([{ account: GRACE_SOURCE, detail: 'usage_limit' }]);
+        expect(env.launcher.launch).toHaveBeenCalledTimes(1);
+        expect(env.calls).toEqual([]);
+      }
+    );
+
+    test.each([false, true])(
+      'Claude 한도에서 답변한 보류 사유만 넘긴다 (새 질문 %s)',
+      async (changed) => {
+        const env = await limitedWindow('switch', {
+          admission: {
+            validate: async (
+              /** @type {any} */ snap,
+              /** @type {any} */ _base,
+              /** @type {any} */ options
+            ) =>
+              snap.awaiting_user && !options.allow_conversation_return
+                ? { ok: false, reason: 'awaiting_user' }
+                : { ok: true }
+          }
+        });
+        const parked_reason = 'impl_review_conflict:design';
+        const worker = createWorkerSession({
+          root_dir: WS,
+          store: env.store,
+          hub: env.hub,
+          quiescent: () => true,
+          authorize: async () => true
+        });
+        env.screen.state = 'idle';
+        await worker.observe(env.attempt_id, {
+          enter: 'parked',
+          parked_reason
+        });
+        await worker.observe(env.attempt_id, { handoff: 'answer' });
+        expect(env.calls.map((item) => item.op)).toEqual(['enter', 'resume']);
+        const awaiting_user = changed
+          ? 'plan_approval_stale:revise'
+          : parked_reason;
+        Object.assign(env.config.S1, {
+          awaiting_user,
+          metadata: { awaiting_user }
+        });
+        env.screen.state = 'limited';
+        env.screen.turn = 'resumed';
+
+        await env.pass();
+        expect(env.stop()?.evidence.kind).toBe(
+          changed ? 'parked' : 'provider_rejection'
+        );
+        env.exit();
+        await env.pass();
+        await env.pass();
+
+        expect(env.launcher.launch).toHaveBeenCalledTimes(changed ? 1 : 2);
+      }
+    );
+
+    test('Claude 한도에서 이미 답한 질문이 남아 있어도 확인된 푸시로 정산한다', async () => {
+      const env = await limitedWindow('switch', {
+        quickfixLanding: { observeDelivery: async () => 'b'.repeat(40) }
+      });
+      const parked_reason = 'impl_review_conflict:design';
+      Object.assign(env.config.S1, {
+        awaiting_user: parked_reason,
+        metadata: { awaiting_user: parked_reason }
+      });
+      env.store.updateAttempt(WS, {
+        attempt_id: env.attempt_id,
+        patch: { quickfix_lane: true }
+      });
+      writeHubRecord(env.dir, 'control.json', {
+        ...readHubRecord(env.dir, 'control.json', env.attempt_id),
+        resumed_turn: 'previous',
+        parked_reason
+      });
+
+      await env.pass();
+
+      expect(env.stop()?.evidence.kind).toBe('push');
+      expect(env.calls).toEqual([]);
+    });
+
+    test('Claude 한도 전환 뒤 새 창에 남은 이전 턴의 거절을 무시한다', async () => {
+      const env = await limitedWindow();
+      rejectClaudeTurn(env);
+      env.screen.limit.source = 'rejected';
+      await env.pass();
+      env.exit();
+      await env.pass();
+      const pane = env.panes.rows[0];
+      const id = pane.attempt_id;
+      const dir = hubAttemptDirectory(WS, id);
+      Object.assign(pane, {
+        session_id: 'claude-thread',
+        agent_running: '',
+        agent_attention: 'limit'
+      });
+      liveBootstrap(env, id);
+      env.store.updateAttempt(WS, {
+        attempt_id: id,
+        patch: { session_id: pane.session_id }
+      });
+      env.bind(env.store, id, false);
+      writeHubRecord(dir, 'owner.json', {
+        attempt_id: id,
+        bead_id: 'S1',
+        pane_id: pane.pane,
+        mux: 'herdr',
+        bootstrap_pid: 790,
+        bootstrap_started_at: 900,
+        pane_group: 790
+      });
+      env.hub.mockClear();
+      env.hub.mockResolvedValue({
+        ok: true,
+        outcome: 'unknown',
+        reason: 'unreadable_or_busy'
+      });
+
+      await env.pass();
+
+      expect(env.hub).toHaveBeenCalledWith(
+        'observe',
+        expect.objectContaining({ attempt_id: id })
+      );
+      expect(readHubRecord(dir, 'stop.json', id)).toBeNull();
+      expect(env.launcher.launch).toHaveBeenCalledTimes(2);
+    });
+
+    test.each([false, true])(
+      'Claude 한도보다 확인된 PR을 먼저 정산한다 (이전 시도에서 게시 %s)',
+      async (resumed) => {
+        const pr_url = 'https://github.com/o/r/pull/1';
+        const sha = 'a'.repeat(40);
+        const store = makeQueueStore();
+        if (resumed) {
+          store.appendAttempt(WS, {
+            expected_revision: store.snapshot(WS).revision,
+            attempt: {
+              bead_id: 'S1',
+              attempt_id: 'earlier',
+              started_at: 100,
+              finished_at: 500,
+              status: 'stopped'
+            }
+          });
+        }
+        const env = await limitedWindow('switch', {
+          store,
+          verify: {
+            observePushedPr: async () => pr_url + '@' + sha,
+            verifyPrSubmitted: async () => ({ ok: true, reason: 'ok', pr_url })
+          }
+        });
+        vi.spyOn(env.bd, 'readIssue').mockResolvedValue({
+          id: 'S1',
+          status: 'resolved',
+          metadata: { pr_url }
+        });
+        if (resumed) {
+          const { repo, target_base, runner, session_id } =
+            store.snapshot(WS).attempts[env.attempt_id];
+          env.store.updateAttempt(WS, {
+            attempt_id: 'earlier',
+            patch: { repo, target_base, runner, session_id }
+          });
+          env.store.updateAttempt(WS, {
+            attempt_id: env.attempt_id,
+            patch: {
+              resumed_from: 'earlier',
+              continuation_mode: 'session',
+              hub_initial_delivery: { receipt_sha: sha, target: null }
+            }
+          });
+        } else {
+          fs.writeFileSync(
+            pushLogPath(WS, env.attempt_id),
+            JSON.stringify({
+              remote_ref: 'refs/heads/S1',
+              local_oid: sha
+            }) + '\n'
+          );
+        }
+
+        await env.pass();
+        expect(env.stop()?.evidence.kind).toBe('pr');
+        env.exit();
+        await env.pass();
+
+        expect(store.snapshot(WS).attempts[env.attempt_id].status).toBe('done');
+        expect(env.launcher.launch).toHaveBeenCalledTimes(1);
+        expect(env.store.snapshot(WS).provider_hold).toEqual({});
+      }
+    );
 
     test('사람이 이어받은 Codex 창을 공급자 거절 뒤에도 열어 둔다', async () => {
       const env = await resultWindow('codex');

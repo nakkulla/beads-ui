@@ -190,6 +190,27 @@ function fixture(agent, human = false, root_dir = ROOT) {
   };
 }
 
+test('Claude 한도는 창을 조작하지 않고 현재 관찰에서만 알린다', async () => {
+  const { restore, current, operations, draft } = fixture('claude');
+  const worker = restore();
+  current.state = 'limited';
+  current.limit = {
+    source: 'rejected',
+    reset_at: '2027-01-01T12:00:00Z',
+    resume_at: null
+  };
+
+  const observed = await worker.observe(ID);
+  draft(true);
+  const stale = await worker.observe(ID);
+
+  expect(observed).toMatchObject({
+    limited: { resets_at: Date.UTC(2027, 0, 1, 12) }
+  });
+  expect(stale).not.toHaveProperty('limited');
+  expect(operations).toEqual([]);
+});
+
 test.each([true, false])(
   'technical_wait releases a quiet slot and resumes one verified handoff for session=%s',
   async (human) => {
