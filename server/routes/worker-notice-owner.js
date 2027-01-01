@@ -112,7 +112,7 @@ export function registerNoticeOwnerRoutes(app, deps = {}) {
   });
 
   /**
-   * @param {'question'|'reply'|'replyStatus'|'freeze'|'prepare'} action
+   * @param {'question'|'reply'|'replyStatus'|'freeze'|'prepare'|'inspect'|'reserve'|'status'|'finish'} action
    * @returns {RequestHandler}
    */
   function sessionHandler(action) {
@@ -131,7 +131,11 @@ export function registerNoticeOwnerRoutes(app, deps = {}) {
             ? { active: await service.prepare() }
             : action === 'freeze'
               ? { frozen: await service.freeze() }
-              : await service[action](data);
+              : action === 'reply' ||
+                  action === 'replyStatus' ||
+                  action === 'question'
+                ? await service[action](data)
+                : await service.windows.handle(action, data);
         if (result === null) {
           res.status(404).json({ error: 'unknown_request' });
           return;
@@ -144,6 +148,14 @@ export function registerNoticeOwnerRoutes(app, deps = {}) {
   }
   app.get('/api/worker/session-question', sessionHandler('question'));
   app.post('/api/worker/session-reply', sessionHandler('reply'));
+  for (const action of /** @type {const} */ ([
+    'inspect',
+    'reserve',
+    'status',
+    'finish'
+  ])) {
+    app.post('/api/worker/session-window/' + action, sessionHandler(action));
+  }
   app.get('/api/worker/session-reply/status', sessionHandler('replyStatus'));
   app.post(BASE + '/rollback', sessionHandler('freeze'));
   app.post(BASE + '/prepare', sessionHandler('prepare'));

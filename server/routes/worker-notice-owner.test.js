@@ -2,10 +2,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { beforeEach, expect, test, vi } from 'vitest';
+import {
+  __registerWorkerAttachmentForTest,
+  __resetWorkerAttachmentsForTest
+} from '../worker/attach.js';
 import { createHistoryFeed } from '../worker/history-feed.js';
 import { createNoticeOwner } from '../worker/notice-owner.js';
 import { createQueueStore } from '../worker/queue-store.js';
-import { noticeOwnerPath, queueFilePath } from '../worker/state-paths.js';
+import {
+  noticeOwnerPath,
+  queueFilePath,
+  workspaceSlug
+} from '../worker/state-paths.js';
+import { createWorkerDelivery } from '../worker/worker-delivery.js';
 import { registerNoticeOwnerRoutes } from './worker-notice-owner.js';
 
 const ROOT = '/registered/workspace';
@@ -17,6 +26,7 @@ beforeEach(() => {
   vi.stubEnv('XDG_STATE_HOME', home);
   vi.useFakeTimers({ now: 100 });
   return () => {
+    __resetWorkerAttachmentsForTest();
     vi.useRealTimers();
     vi.unstubAllEnvs();
     fs.rmSync(home, { recursive: true, force: true });
@@ -58,8 +68,149 @@ function routes() {
     expect(response.status.mock.calls[0]?.[0] ?? 200).toBe(status);
     return response.json.mock.calls[0][0];
   }
-  return { service, call, feed, owner, hold };
+  return { service, call, feed, owner, hold, app };
 }
+
+function windowRoute() {
+  const { app, feed, owner } = routes();
+  const hub = vi.fn();
+  const workerDelivery = createWorkerDelivery({
+    root_dir: ROOT,
+    store: createQueueStore(),
+    feed,
+    owner,
+    hub
+  });
+  __registerWorkerAttachmentForTest(
+    ROOT,
+    /** @type {any} */ ({ workerDelivery })
+  );
+  /**
+   * @param {string} op
+   * @param {any} [body]
+   * @param {string} [peer]
+   * @param {any} [headers]
+   */
+  async function post(op, body = {}, peer = '127.0.0.1', headers = {}) {
+    const res = {
+      set: vi.fn(),
+      status: vi.fn().mockReturnThis(),
+      json: vi.fn()
+    };
+    const handler = app.post.mock.calls.find(
+      ([url]) => url === '/api/worker/session-window/' + op
+    )?.[1];
+    await handler(
+      {
+        method: 'POST',
+        socket: { remoteAddress: peer, localAddress: '127.0.0.1' },
+        headers,
+        body: { root_dir: ROOT, ...body }
+      },
+      res
+    );
+    expect(res.set).toHaveBeenCalledWith('Cache-Control', 'no-store');
+    return {
+      status: res.status.mock.calls[0]?.[0] ?? 200,
+      body: res.json.mock.calls[0][0]
+    };
+  }
+  return { post, hub };
+}
+
+test.each(['inspect', 'reserve', 'status', 'finish'])(
+  'restricts window %s to the registered local connection',
+  async (op) => {
+    const { post, hub } = windowRoute();
+
+    const replies = await Promise.all([
+      post(op, {}, '192.0.2.4'),
+      post(op, {}, undefined, { 'x-forwarded-for': '127.0.0.1' }),
+      post(op, {}, undefined, { origin: 'https://example.org' }),
+      post(op, { root_dir: '/other' })
+    ]);
+
+    expect(replies.map((r) => r.status)).toEqual([403, 403, 403, 403]);
+    expect(hub).not.toHaveBeenCalled();
+  }
+);
+
+test.each(['inspect', 'reserve', 'status', 'finish'])(
+  'refuses malformed window %s without trusting caller approval',
+  async (op) => {
+    const { post, hub } = windowRoute();
+    const ids = {
+      attempt_id: 'a',
+      binding: 'b'.repeat(64),
+      request_id: 'c'.repeat(64)
+    };
+
+    const reply = await post(op, { ...ids, version: 1, approved: true });
+
+    expect(reply).toEqual({
+      status: 200,
+      body: { ...ids, version: 1, state: 'refused' }
+    });
+    expect(hub).not.toHaveBeenCalled();
+  }
+);
+
+test('distinguishes a forged finish from a hub lookup that never answered', async () => {
+  const { post, hub } = windowRoute();
+  const data = {
+    version: 1,
+    attempt_id: 'a',
+    bead_id: 'UI-1',
+    session_id: 's',
+    workspace_id: workspaceSlug(ROOT),
+    operation: 'close-pane',
+    binding: 'b'.repeat(64),
+    control: 'a'.repeat(64),
+    request_id: 'c'.repeat(64),
+    fingerprint: 'd'.repeat(64),
+    source: 'notice',
+    receipt: 'button',
+    revision: 'step',
+    expires: 10,
+    inactive: false,
+    owner: [12, 34],
+    target: {
+      socket: 'socket',
+      run_id: 'run',
+      workspace: 'w',
+      tab: 't',
+      pane: 'p',
+      terminal: 'tty',
+      pgid: 12,
+      start: '34',
+      generation: '1',
+      input_gen: '1'
+    }
+  };
+  const body = { ...data, reservation: null, result: { status: 'refused' } };
+  hub
+    .mockResolvedValueOnce({
+      ok: true,
+      version: 1,
+      window_request: {
+        stage: 'finishing',
+        request: { ...data, source: 'user' },
+        result: body.result
+      }
+    })
+    .mockRejectedValueOnce(new Error('private hub path'));
+
+  const forged = await post('finish', body);
+  const unknown = await post('finish', body);
+  const status = await post('status', data);
+
+  expect(forged).toMatchObject({ status: 200, body: { state: 'refused' } });
+  expect(unknown).toEqual({
+    status: 503,
+    body: { error: 'worker_session_unavailable' }
+  });
+  expect(status.body.state).toBe('refused');
+});
 
 test('pins the cutover to the latest feed sequence on a real change only', async () => {
   const { call, feed, owner } = routes();

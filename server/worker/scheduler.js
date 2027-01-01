@@ -2365,12 +2365,32 @@ export function createScheduler(deps) {
   const guardHook = deps.guardHook || default_guard_hook;
   const delivery = deps.workerDelivery;
   const liveRoot = deps.workspace;
+  const windows = delivery?.windows;
+  /** @type {Set<string>} */
+  const window_operations = new Set();
+  /** @param {any} subject */
+  function windowHeld(subject) {
+    return (
+      windows?.blocked(
+        typeof subject === 'string' ? { bead_id: subject } : subject
+      ) === true
+    );
+  }
+  /** @param {any} [subject] */
+  async function recoverWindows(subject) {
+    try {
+      await windows?.recover(subject);
+    } catch (err) {
+      log('window reservation recovery unavailable: %o', err);
+    }
+  }
   const liveSession =
     delivery && liveRoot
       ? createWorkerSession({
           root_dir: liveRoot,
           store: deps.store,
           hub: delivery.hub,
+          windows,
           quiescent: (current, attempt) =>
             !hasRunningHubChild(liveRoot, attempt) &&
             (deps.sessionQuiescent || sessionQuiescent)(current),
@@ -2520,8 +2540,36 @@ export function createScheduler(deps) {
           }
         })
       : null;
-  if (liveSession) {
+  if (liveSession && liveRoot) {
     delivery?.connect(liveSession.observe);
+    windows?.connectScheduler(
+      (attempt) => {
+        const { attempt_id: id, bead_id } = attempt;
+        return (
+          claimed.has(bead_id) ||
+          launching_children.has(id) ||
+          settling.has(id) ||
+          window_operations.has(id) ||
+          pausing.has(id) ||
+          closed_wait_turns.has(id) ||
+          resume_in_flight.has(id) ||
+          discard_fenced.has(id) ||
+          discardActive(deps.store.snapshot(liveRoot), attempt) ||
+          !!attempt.hub_close_intent ||
+          (!!attempt.control &&
+            !['done', 'failed'].includes(attempt.control.phase)) ||
+          attempt.hub_phase === 'opening' ||
+          attempt.hub_phase === 'closing' ||
+          hub_close_in_flight.has(JSON.stringify([liveRoot, id]))
+        );
+      },
+      () => {
+        armRetryTimer(liveRoot);
+        void reconcileInteractiveSessions(liveRoot)
+          .then(() => tick(liveRoot))
+          .catch((err) => log('window settlement failed: %o', err));
+      }
+    );
   }
   const interactiveTmuxSession =
     deps.interactiveTmuxSession || (() => DEFAULT_INQUIRY_TMUX_SESSION);
@@ -16405,6 +16453,7 @@ export function createScheduler(deps) {
   function sessionLaneJudgeable(attempt_id, attempt) {
     return (
       !!attempt &&
+      !windowHeld(attempt) &&
       (attempt.exec === 'session' || attempt.transport === 'hub') &&
       attempt.status === 'running' &&
       !claimed.has(attempt.bead_id) &&
@@ -17521,6 +17570,9 @@ export function createScheduler(deps) {
   function reenterConversation(workspace, input) {
     return withInteractiveLock(workspace, async () => {
       const { bead_id, attempt_id, kind } = input;
+      if (windowHeld(input)) {
+        return { ok: false, reason: 'other_operation' };
+      }
       const queue = deps.store.snapshot(workspace);
       const attempt = latestImplementationAttempt(queue, bead_id);
       const record = queue.interactive_sessions[bead_id + ':' + kind];
@@ -17740,6 +17792,9 @@ export function createScheduler(deps) {
    */
   function conversationHandoff(workspace, input) {
     return withInteractiveLock(workspace, async () => {
+      if (windowHeld(input)) {
+        return { ok: false, reason: 'other_operation' };
+      }
       const attempt_id =
         typeof input.attempt_id === 'string' && input.attempt_id.length > 0
           ? input.attempt_id
@@ -20138,6 +20193,7 @@ export function createScheduler(deps) {
     return liveSession &&
       owner &&
       owner.status === 'done' &&
+      !windowHeld(owner) &&
       isImplementationSource(owner) &&
       !owner.withdrawn &&
       !owner.hub_close_intent &&
@@ -20464,7 +20520,14 @@ export function createScheduler(deps) {
     const { attempt_id, bead_id } = attempt;
     const dir = hubAttemptDirectory(workspace, attempt_id);
     const shared = hasVerificationOffer({ [attempt_id]: attempt });
+    // A close may wait for this read. Settlement and automatic cleanup
+    // below it must be exclusive again before they take any action.
+    window_operations.delete(attempt_id);
     const outcome = await liveSession.observe(attempt_id, { shared });
+    if (windowHeld(attempt)) {
+      return;
+    }
+    window_operations.add(attempt_id);
     if (pane && !outcome.closed) {
       observeHubConnection(
         workspace,
@@ -21016,7 +21079,10 @@ export function createScheduler(deps) {
    */
   async function observeHubAttempt(workspace, attempt, rows, captured) {
     const { attempt_id, bead_id } = attempt;
-    if (deps.store.humanWaitBlocked?.(workspace, bead_id)) {
+    if (
+      windowHeld(attempt) ||
+      deps.store.humanWaitBlocked?.(workspace, bead_id)
+    ) {
       return;
     }
     const dir = hubAttemptDirectory(workspace, attempt_id);
@@ -21334,7 +21400,9 @@ export function createScheduler(deps) {
         (row || current.continuity?.phase === 'closing')
       ) {
         await observeRetainedWindow(workspace, current, row ?? null);
-        await settleGoneClose(workspace, attempt_id, seen);
+        if (!windowHeld(current)) {
+          await settleGoneClose(workspace, attempt_id, seen);
+        }
         return;
       }
       if (binding_blocked) {
@@ -22119,7 +22187,9 @@ export function createScheduler(deps) {
       return false;
     }
     const closed_by =
-      unsettled && !seen.exit?.restored && (seen.exit || (rows && !row))
+      unsettled &&
+      (!seen.exit?.restored || windows?.closedByUser(attempt_id)) &&
+      (seen.exit || (rows && !row))
         ? await liveSession.closedBy(attempt_id)
         : null;
     // A question that interrupted a stop leaves the stop standing behind it.
@@ -22848,6 +22918,7 @@ export function createScheduler(deps) {
         return { status: 'out_of_scope', reason: 'owner_unconfirmed' };
       }
       if (
+        windowHeld(attempt) ||
         attempt.control ||
         attempt.hub_close_intent ||
         discardActive(queue, attempt)
@@ -23472,6 +23543,7 @@ export function createScheduler(deps) {
         !current.control &&
         !current.hub_close_intent &&
         !current.withdrawn &&
+        !windowHeld(current) &&
         current.leaf_limit_question?.ready?.account === saved.ready.account &&
         checked &&
         checked.q === q &&
@@ -23701,6 +23773,7 @@ export function createScheduler(deps) {
       const a = q.attempts[attempt_id];
       const session = q.interactive_sessions[bead_id + ':' + SESSION_LANE_KIND];
       return a?.status === 'running' &&
+        !windowHeld(a) &&
         a.hub_phase === 'live' &&
         !a.withdrawn &&
         !a.hub_close_intent &&
@@ -24084,6 +24157,7 @@ export function createScheduler(deps) {
       current.hub_close_intent ||
       current.session_id !== attempt.session_id ||
       current.claude_account !== attempt.claude_account ||
+      windowHeld(current) ||
       current.repo !== attempt.repo ||
       current.target_base !== attempt.target_base ||
       latestImplementationAttempt(queue, bead_id) !== current ||
@@ -25400,6 +25474,9 @@ export function createScheduler(deps) {
    * @returns {Promise<{ok:boolean,reason?:string}>}
    */
   async function closeOwnedHubWindow(workspace, attempt, intent) {
+    if (windowHeld(attempt)) {
+      return { ok: false, reason: 'other_operation' };
+    }
     const dir = hubAttemptDirectory(workspace, attempt.attempt_id);
     if (
       liveSession &&
@@ -25424,9 +25501,6 @@ export function createScheduler(deps) {
       : intent === 'discard' && attempt.exec === 'session'
         ? 'discard'
         : 'manual';
-    if (mode === 'manual') {
-      return closeHubWindow(workspace, attempt, mode);
-    }
     const flight = JSON.stringify([workspace, attempt.attempt_id]);
     if (hub_close_in_flight.has(flight)) {
       return { ok: false, reason: 'hub_window_closing' };
@@ -25669,6 +25743,9 @@ export function createScheduler(deps) {
       }
     }
     const current = deps.store.snapshot(workspace).attempts[attempt_id];
+    if (windowHeld(attempt)) {
+      return true;
+    }
     if (!current?.restored_window) {
       return false;
     }
@@ -26343,6 +26420,9 @@ export function createScheduler(deps) {
 
   /** @param {string} workspace */
   async function reconcileInteractivePass(workspace) {
+    if (windows) {
+      await recoverWindows();
+    }
     reconcileCoverageResumes(workspace);
     await reconcileFixWaits(workspace, await observeFixBeads(workspace));
     await resumeReservedSlots(workspace, reservedSlots(workspace));
@@ -26351,6 +26431,9 @@ export function createScheduler(deps) {
     for (const attempt of latestImplementationSources(
       tool_queue.attempts
     ).values()) {
+      if (windowHeld(attempt)) {
+        continue;
+      }
       const detail = attempt.cause_detail;
       if (
         attempt.worker_decision &&
@@ -26606,6 +26689,7 @@ export function createScheduler(deps) {
       const attempt = queue.attempts[id];
       if (
         attempt &&
+        !windowHeld(attempt) &&
         !(partial && attempt.exec === 'session') &&
         !claimed.has(attempt.bead_id) &&
         !launching_children.has(id) &&
@@ -26641,13 +26725,22 @@ export function createScheduler(deps) {
               workspace,
               attempt.bead_id,
               attempt.attempt_id,
-              () =>
-                observeHubAttempt(
-                  workspace,
-                  attempt,
-                  session_lane_panes.ok ? session_lane_panes.rows : null,
-                  records[attempt.bead_id + ':' + SESSION_LANE_KIND]
-                )
+              async () => {
+                if (windowHeld(attempt)) {
+                  return;
+                }
+                window_operations.add(id);
+                try {
+                  await observeHubAttempt(
+                    workspace,
+                    attempt,
+                    session_lane_panes.ok ? session_lane_panes.rows : null,
+                    records[attempt.bead_id + ':' + SESSION_LANE_KIND]
+                  );
+                } finally {
+                  window_operations.delete(id);
+                }
+              }
             );
           } catch (err) {
             // One unreadable attempt never costs the others their observation.
@@ -26709,6 +26802,7 @@ export function createScheduler(deps) {
     function isCurrent(key, record) {
       const current = deps.store.snapshot(workspace).interactive_sessions[key];
       return (
+        (record.kind !== SESSION_LANE_KIND || !windowHeld(record)) &&
         current?.attempt_id === record.attempt_id &&
         current?.pane_id === record.pane_id &&
         current.launched_at === record.launched_at
@@ -26961,6 +27055,10 @@ export function createScheduler(deps) {
       ) {
         /** @type {import('./tmux-launcher.js').StartupAdvanceResult} */
         let sent;
+        const id = record.kind === SESSION_LANE_KIND && record.attempt_id;
+        if (id) {
+          window_operations.add(id);
+        }
         try {
           sent = await launcher.startupAdvance({
             ...target,
@@ -26968,6 +27066,10 @@ export function createScheduler(deps) {
           });
         } catch (err) {
           sent = { ok: false, error: String(err) };
+        } finally {
+          if (id) {
+            window_operations.delete(id);
+          }
         }
         if (!sent.ok) {
           log('startup advance failed for %s/%s: %o', workspace, key, sent);
@@ -28130,6 +28232,9 @@ export function createScheduler(deps) {
      * @param {string} session_id
      */
     async function observeCodexLimit(key, record, attempt, session_id) {
+      if (windowHeld(attempt)) {
+        return true;
+      }
       const resolver = deps.resolveSessionFile || defaultResolveSessionFile;
       const location = resolver(
         { provider: 'codex', session_id, host: os.hostname(), index: 0 },
@@ -28204,6 +28309,7 @@ export function createScheduler(deps) {
         const queue = snapshot();
         const live = queue.attempts[attempt.attempt_id];
         return (
+          !windowHeld(live) &&
           awaitingStart(key, record) &&
           queue.interactive_sessions[key].session_id === session_id &&
           queue.interactive_sessions[key].turn_state !== 'question' &&
@@ -28290,6 +28396,9 @@ export function createScheduler(deps) {
       const attempt = attempt_id
         ? deps.store.snapshot(workspace).attempts?.[attempt_id]
         : null;
+      if (windowHeld(attempt)) {
+        return;
+      }
       if (attempt?.continuity && attempt_id && attempt.hub_phase !== 'closed') {
         mirrorSessionLaneTurn(workspace, attempt_id, record);
         return;
@@ -28336,6 +28445,9 @@ export function createScheduler(deps) {
           attempt.verify_repair ||
           automaticImplementationHub(attempt))
       ) {
+        return;
+      }
+      if (windowHeld(attempt)) {
         return;
       }
       const conversation = record.conversation;
@@ -30604,6 +30716,7 @@ export function createScheduler(deps) {
       !!waitingEntryOf(queue, id) &&
       serialHeadOf(queue, id).ok &&
       !discardActive(queue, { bead_id: id }) &&
+      !windowHeld(current) &&
       !hubWindowPending(current)
     );
   }
@@ -30723,6 +30836,11 @@ export function createScheduler(deps) {
     // The queue pass supplies a lease before dispatch. Standalone retries
     // and continuations take their own and cannot be replayed by that pass.
     const queue_dispatch = reservation !== null;
+    if (windowHeld(bead_id)) {
+      reservation?.release();
+      refuseDispatch(workspace, bead_id, PRIOR_WINDOW_ACTIVE);
+      return;
+    }
     const progress = feedback.current(workspace, bead_id);
     const forced = options.force === true;
     /**
@@ -30842,7 +30960,10 @@ export function createScheduler(deps) {
       }
       const defer_prior_window =
         !options.retry && waitingEntryOf(dispatch_snapshot, bead_id) !== null;
-      if (defer_prior_window && hubOwner(dispatch_snapshot, bead_id)) {
+      if (
+        windowHeld(bead_id) ||
+        (defer_prior_window && hubOwner(dispatch_snapshot, bead_id))
+      ) {
         reservation?.release();
         refuseDispatch(workspace, bead_id, PRIOR_WINDOW_ACTIVE);
         return;
@@ -31662,7 +31783,10 @@ export function createScheduler(deps) {
         }
         return;
       }
-      if (defer_prior_window && hubOwner(final_queue, bead_id)) {
+      if (
+        windowHeld(bead_id) ||
+        (defer_prior_window && hubOwner(final_queue, bead_id))
+      ) {
         // The old window still owns the worktree, including when it appeared
         // during preparation. Only the new launch's hook belongs to us.
         reservation.release();
@@ -33242,6 +33366,10 @@ export function createScheduler(deps) {
       claimed.delete(bead_id);
       return { ok: false, reason: 'resume_cancelled' };
     }
+    if (windowHeld({ attempt_id, bead_id, session_id })) {
+      await finalizeLaunchRefusal(input, PRIOR_WINDOW_ACTIVE, false);
+      return { ok: false, reason: PRIOR_WINDOW_ACTIVE };
+    }
     const current_owner = hubOwner(deps.store.snapshot(workspace), bead_id);
     if (current_owner) {
       if (current_owner.attempt_id === attempt_id) {
@@ -33850,6 +33978,10 @@ export function createScheduler(deps) {
 
   /** @param {Parameters<typeof launchPreparedSession>[0]} input */
   async function spawnPreparedSession(input) {
+    if (windowHeld({ ...input, session_id: input.resume_session_id })) {
+      await finalizeLaunchRefusal(input, PRIOR_WINDOW_ACTIVE, false);
+      return { ok: false, reason: PRIOR_WINDOW_ACTIVE };
+    }
     let existing = hubOwner(
       deps.store.snapshot(input.workspace),
       input.bead_id
@@ -35467,6 +35599,7 @@ export function createScheduler(deps) {
       const bead_id = record.bead_id;
       if (
         (claimed.has(bead_id) && preclaimed !== true) ||
+        windowHeld(prior || record) ||
         hubOwner(q, bead_id) ||
         retiring.has(bead_id) ||
         Object.values(q.attempts).some(
@@ -36280,6 +36413,14 @@ export function createScheduler(deps) {
   async function resumeAttempt(workspace, attempt_id, continuation = {}) {
     const initial = deps.store.snapshot(workspace);
     const subject = initial.attempts[attempt_id];
+    if (windowHeld(subject)) {
+      return {
+        ok: false,
+        reason: continuation.job_retry_authorized
+          ? 'other_operation'
+          : PRIOR_WINDOW_ACTIVE
+      };
+    }
     // Check before a person's click can clear an automatic reservation.
     if (
       subject?.restored_window &&
@@ -36331,6 +36472,14 @@ export function createScheduler(deps) {
     }
     const q = deps.store.snapshot(workspace);
     const prior = q.attempts ? q.attempts[attempt_id] : null;
+    if (windowHeld(prior)) {
+      return {
+        ok: false,
+        reason: continuation.job_retry_authorized
+          ? 'other_operation'
+          : PRIOR_WINDOW_ACTIVE
+      };
+    }
     if (
       prior &&
       observesQuickfixDeploy(latestImplementationAttempt(q, prior.bead_id))
@@ -37477,6 +37626,9 @@ export function createScheduler(deps) {
    * @returns {ReturnType<typeof resumeAttempt>}
    */
   async function continueClosedWait(workspace, prior, held, request) {
+    if (windowHeld(prior)) {
+      return { ok: false, reason: 'other_operation' };
+    }
     const { attempt_id, bead_id } = prior;
     const { stop_id, grant } = request;
     const reservation = prior.resume_reserved?.id;
@@ -37581,6 +37733,9 @@ export function createScheduler(deps) {
       }
       if (!(await controlRecordable(prior, !!grant))) {
         return refuse('worker_continuity_unconfirmed', true);
+      }
+      if (windowHeld(prior)) {
+        return { ok: false, reason: 'other_operation' };
       }
       if (!hasRoom()) {
         return waitForRoom();
@@ -37891,7 +38046,7 @@ export function createScheduler(deps) {
       const { attempts } = deps.store.snapshot(workspace);
       const prior = attempts[attempt_id];
       const held = prior?.resume_reserved;
-      if (!held) {
+      if (!held || windowHeld(prior)) {
         return;
       }
       const saved = savedClosedResume(workspace, prior, held.stop_id);
@@ -37961,7 +38116,7 @@ export function createScheduler(deps) {
   async function resumeReservedSlots(workspace, reserved) {
     for (const { id, open } of reserved) {
       const attempt = deps.store.snapshot(workspace).attempts[id];
-      if (!attempt) {
+      if (!attempt || windowHeld(attempt)) {
         continue;
       }
       try {
@@ -38034,6 +38189,18 @@ export function createScheduler(deps) {
    * @returns {ReturnType<typeof resumeAttempt>}
    */
   async function resume(workspace, attempt_id, continuation = {}) {
+    const subject = deps.store.snapshot(workspace).attempts?.[attempt_id];
+    if (windowHeld(subject)) {
+      await recoverWindows(subject);
+      if (windowHeld(subject)) {
+        return {
+          ok: false,
+          reason: continuation.job_retry_authorized
+            ? 'other_operation'
+            : PRIOR_WINDOW_ACTIVE
+        };
+      }
+    }
     const original = deps.store.snapshot(workspace).attempts?.[attempt_id];
     if (
       liveSession &&
@@ -38545,6 +38712,9 @@ export function createScheduler(deps) {
       }
       const current = deps.store.snapshot(workspace);
       const prior = current.attempts[pending.attempt_id];
+      if (windowHeld(prior)) {
+        continue;
+      }
       if (
         prior?.cause_detail?.claude_review?.candidate &&
         !current.auto_advance
@@ -41214,6 +41384,9 @@ export function createScheduler(deps) {
    * @param {any} options
    */
   async function relaunchFromAttempt(workspace, prior, options) {
+    if (windowHeld(prior)) {
+      return { ok: false, reason: PRIOR_WINDOW_ACTIVE };
+    }
     const continuation = await resolveContinuationForAttempt(
       workspace,
       prior,
@@ -41572,8 +41745,9 @@ export function createScheduler(deps) {
       return { ok: false, reason: 'bead_running' };
     }
     if (
-      options.defer_prior_window &&
-      hubOwner(deps.store.snapshot(workspace), bead_id)
+      windowHeld(prior) ||
+      (options.defer_prior_window &&
+        hubOwner(deps.store.snapshot(workspace), bead_id))
     ) {
       serial_lease.release();
       recordSkipReason(workspace, bead_id, PRIOR_WINDOW_ACTIVE);
@@ -43946,6 +44120,9 @@ export function createScheduler(deps) {
     const { failed_attempt_id, child_attempt_id, tier } = reservation;
     const q = deps.store.snapshot(workspace);
     const prior = q.attempts[failed_attempt_id];
+    if (windowHeld(prior)) {
+      return;
+    }
     const draft = q.attempts[child_attempt_id];
     /** @type {string|null} */
     let reason = prior
@@ -44006,6 +44183,7 @@ export function createScheduler(deps) {
       }
     }
     if (
+      reason === PRIOR_WINDOW_ACTIVE ||
       reason === 'slots_full' ||
       reason === 'serial_lane_occupied' ||
       reason === 'serial_lane_not_head' ||
@@ -44100,6 +44278,9 @@ export function createScheduler(deps) {
         q.attempt_failure_resumes[bead_id]?.reservation?.child_attempt_id !==
         child_attempt_id
       ) {
+        continue;
+      }
+      if (windowHeld(q.attempts[failed_attempt_id] || { bead_id })) {
         continue;
       }
       if (adoptFailureResumeLaunch(workspace, q, bead_id, child_attempt_id)) {
@@ -44617,7 +44798,9 @@ export function createScheduler(deps) {
         .map((a) => a.bead_id)
     );
     const earliest = earliestRetryAt({
-      lineages: state.lineages.filter(({ bead_id }) => !waiting.has(bead_id))
+      lineages: state.lineages.filter(
+        ({ bead_id }) => !waiting.has(bead_id) && !windowHeld(bead_id)
+      )
     });
     if (earliest === null) {
       return;
@@ -45022,6 +45205,9 @@ export function createScheduler(deps) {
     for (const lineage of dueRetries(state, at)) {
       const bead_id = lineage.bead_id;
       const latest_attempt = latestImplementationAttempt(q, bead_id);
+      if (windowHeld(latest_attempt || { bead_id })) {
+        continue;
+      }
       if (
         latest_attempt?.restored_window &&
         (await restoredWindowBlocks(workspace, latest_attempt))
@@ -45168,6 +45354,7 @@ export function createScheduler(deps) {
       // Re-read in the same synchronous step that takes the claim: once the
       // claim is held, ✕ waits for this rung instead.
       if (
+        windowHeld(latest_attempt || { bead_id }) ||
         claimed.has(bead_id) ||
         !retryStateOf(workspace).lineages.some(
           (entry) =>
@@ -45887,6 +46074,10 @@ export function createScheduler(deps) {
       if (targets !== null && !targets.has(entry.bead_id)) {
         continue;
       }
+      if (windowHeld(entry.bead_id)) {
+        recordSkipReason(workspace, entry.bead_id, PRIOR_WINDOW_ACTIVE);
+        continue;
+      }
       if (closing_windows.has(entry.bead_id)) {
         const owner = hubOwner(q, entry.bead_id);
         if (owner && automaticImplementationHub(owner)) {
@@ -46063,6 +46254,7 @@ export function createScheduler(deps) {
     const to_launch = to_dispatch.filter(
       (d) =>
         live_queue.has(d.bead_id) &&
+        !windowHeld(d.bead_id) &&
         !claimed.has(d.bead_id) &&
         !live_active.has(d.bead_id)
     );
@@ -46278,6 +46470,9 @@ export function createScheduler(deps) {
     const require_durable = options?.require_durable === true;
     const snapshot = deps.store.snapshot(workspace);
     const attempt = snapshot.attempts?.[attempt_id];
+    if (windowHeld(attempt)) {
+      return { ok: false, reason: 'other_operation' };
+    }
     // Nothing runs in a closed wait, so what a pause stops is the resume a
     // person reserved, up to the moment it is spent on a start.
     if (
@@ -46397,6 +46592,9 @@ export function createScheduler(deps) {
    * @returns {Promise<{ ok: boolean, reason?: string }>}
    */
   async function drivePauseControl(workspace, attempt_id) {
+    if (windowHeld({ attempt_id })) {
+      return { ok: false, reason: 'other_operation' };
+    }
     pausing.set(attempt_id, (pausing.get(attempt_id) ?? 0) + 1);
     try {
       return await drivePauseControlFenced(workspace, attempt_id);
@@ -47230,6 +47428,9 @@ export function createScheduler(deps) {
   async function withdraw(workspace, attempt_id) {
     const q = deps.store.snapshot(workspace);
     const attempt = q.attempts?.[attempt_id];
+    if (windowHeld(attempt)) {
+      return { ok: false, reason: 'other_operation' };
+    }
     if (!attempt) {
       return { ok: false, reason: 'attempt_not_found' };
     }
@@ -47347,6 +47548,9 @@ export function createScheduler(deps) {
       return { ok: false, reason: 'continuation_source_stale' };
     }
     const source = latestImplementationAttempt(current, bead_id);
+    if (windowHeld(source || { bead_id })) {
+      return { ok: false, reason: 'other_operation' };
+    }
     if (
       source?.conflict_resolution &&
       (claimed.has(bead_id) ||
@@ -47411,6 +47615,9 @@ export function createScheduler(deps) {
    * @param {string} workspace
    */
   async function recoverControls(workspace) {
+    if (windows) {
+      await recoverWindows();
+    }
     const snapshot = deps.store.snapshot(workspace);
     if (
       Object.values(snapshot.attempts).some(
@@ -47428,7 +47635,7 @@ export function createScheduler(deps) {
     for (const [attempt_id, attempt] of Object.entries(
       snapshot.attempts || {}
     )) {
-      if (discard_attempts.has(attempt_id)) {
+      if (discard_attempts.has(attempt_id) || windowHeld(attempt)) {
         continue;
       }
       const phase = /** @type {any} */ (attempt).control?.phase;
@@ -47460,7 +47667,7 @@ export function createScheduler(deps) {
     return (
       typeof attempt_id !== 'string' ||
       attempt_id.length === 0 ||
-      !settling.has(attempt_id)
+      (!windowHeld({ attempt_id }) && !settling.has(attempt_id))
     );
   }
 
@@ -47514,6 +47721,9 @@ export function createScheduler(deps) {
     bead_id = null,
     source_status = null
   ) {
+    if (windowHeld({ attempt_id, bead_id })) {
+      return { ok: false, reason: 'other_operation' };
+    }
     const discard_settled = discard_fenced.get(attempt_id);
     if (discard_settled) {
       await discard_settled;
@@ -47636,6 +47846,9 @@ export function createScheduler(deps) {
    */
   async function stop(workspace, attempt_id) {
     const initial = deps.store.snapshot(workspace);
+    if (windowHeld(initial.attempts?.[attempt_id])) {
+      return false;
+    }
     if (
       discardActive(initial, {
         attempt_id,
@@ -47890,6 +48103,9 @@ export function createScheduler(deps) {
       return { ok: true, state: 'closed' };
     }
     const { bead_id } = attempt;
+    if (windowHeld(attempt)) {
+      return { ok: false, reason: 'other_operation' };
+    }
     const closed_before =
       FORCE_CLOSED_STATUSES.has(attempt.status) &&
       !hubWindowPending(attempt) &&
@@ -47897,7 +48113,14 @@ export function createScheduler(deps) {
     if (closed_before) {
       return { ok: true, state: 'closed' };
     }
-    const process_state = await forceEndProcess(workspace, attempt);
+    window_operations.add(attempt_id);
+    /** @type {Awaited<ReturnType<typeof forceEndProcess>>} */
+    let process_state;
+    try {
+      process_state = await forceEndProcess(workspace, attempt);
+    } finally {
+      window_operations.delete(attempt_id);
+    }
     if (process_state.state === 'alive') {
       notifyChanged(workspace);
       return { ok: false, reason: process_state.reason };
@@ -47981,6 +48204,9 @@ export function createScheduler(deps) {
    * @returns {Promise<{ ok: true, attempt_id: string }|{ ok: false, reason: string }>}
    */
   async function forceStart(workspace, bead_id, force_request) {
+    if (windowHeld(bead_id)) {
+      return { ok: false, reason: 'other_operation' };
+    }
     if (deps.store.humanWaitBlocked?.(workspace, bead_id)) {
       return { ok: false, reason: 'human_wait' };
     }
@@ -48066,6 +48292,9 @@ export function createScheduler(deps) {
   async function forceResume(workspace, attempt_id, force_request, stop_id) {
     const queue = deps.store.snapshot(workspace);
     const attempt = queue.attempts?.[attempt_id];
+    if (windowHeld(attempt)) {
+      return { ok: false, reason: 'other_operation' };
+    }
     if (!attempt) {
       return { ok: false, reason: 'attempt_not_found' };
     }

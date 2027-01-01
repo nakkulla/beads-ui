@@ -9,6 +9,7 @@ import {
   writeHubRecord
 } from './hub-attempt.js';
 import { humanResumeOf, personResumesWait } from './wait-judgment.js';
+import { windowDigest } from './window-request.js';
 
 /** @typedef {(operation:string, payload:any)=>Promise<any>} WorkerHub */
 /**
@@ -443,10 +444,18 @@ function acceptsHandoff(row, handoff) {
  * between two cursors. `reservation` says what became of the hub's reservation
  * for a stored Telegram answer.
  *
- * @param {{root_dir:string,store:ReturnType<typeof import('./queue-store.js').createQueueStore>,hub:WorkerHub,onlyCompacted?:(attempt:any,from:number,to:number)=>boolean,authorize:(attempt:any)=>Promise<boolean|string>,recoveryReady?:(attempt:any,wait:string)=>Promise<boolean>,consumeDecision?:(attempt:any)=>Promise<boolean>,canRun?:(attempt:any)=>boolean,canAnswer?:(attempt:any)=>boolean,reservation?:(decision:any)=>Promise<'accepted'|'ended'|'unknown'>,changed?:()=>void,quiescent?:(current:any,attempt:any)=>boolean}} deps
+ * @param {{root_dir:string,store:ReturnType<typeof import('./queue-store.js').createQueueStore>,hub:WorkerHub,windows?:ReturnType<typeof import('./window-request.js').createWindowRequests>,onlyCompacted?:(attempt:any,from:number,to:number)=>boolean,authorize:(attempt:any)=>Promise<boolean|string>,recoveryReady?:(attempt:any,wait:string)=>Promise<boolean>,consumeDecision?:(attempt:any)=>Promise<boolean>,canRun?:(attempt:any)=>boolean,canAnswer?:(attempt:any)=>boolean,reservation?:(decision:any)=>Promise<'accepted'|'ended'|'unknown'>,changed?:()=>void,quiescent?:(current:any,attempt:any)=>boolean}} deps
  */
 export function createWorkerSession(deps) {
-  const { root_dir, store, hub } = deps;
+  const { root_dir, store, hub, windows } = deps;
+  /** @type {Awaited<ReturnType<typeof run>>} */
+  const occupied = { ok: false, reason: 'other_operation' };
+  /** @param {string} id
+   * @param {Intent} input
+   */
+  function blocked(id, input) {
+    return windows?.blocked({ attempt_id: id }, input.decision) === true;
+  }
   const quiescent = deps.quiescent || sessionQuiescent;
   /** @type {Map<string,Promise<any>>} */
   const pending = new Map();
@@ -460,9 +469,13 @@ export function createWorkerSession(deps) {
   /**
    * @param {string} id
    * @param {Intent} input
+   * @param {()=>boolean} [drain] - Only consume the existing receipt while this reservation still owns the attempt.
    * @returns {Promise<{ok:boolean,reason?:string,pending?:'slot_wait'|'delivery',closed?:boolean,confirmed?:boolean,limited?:{resets_at:number|null}}>}
    */
-  async function run(id, input) {
+  async function run(id, input, drain) {
+    if (!drain && blocked(id, input)) {
+      return occupied;
+    }
     const dir = hubAttemptDirectory(root_dir, id);
     const row = readHubRecord(dir, 'control.json', id);
     const attempt = latest(id);
@@ -478,6 +491,12 @@ export function createWorkerSession(deps) {
       return { ok: false, reason: 'observe_only' };
     }
     const subject = { root_dir, attempt_id: id };
+    if (
+      drain &&
+      (!row.request || !row.active || !row.terminal || !row.socket)
+    ) {
+      return occupied;
+    }
     // Request completion and the presence of a current window are independent.
     let confirmed = false;
     const expected = input.expected;
@@ -522,6 +541,9 @@ export function createWorkerSession(deps) {
     }
     /** @param {string|null} [reason] */
     function save(reason = null) {
+      if (drain ? !drain() : blocked(id, input)) {
+        return occupied;
+      }
       if (
         fresh &&
         reason &&
@@ -696,6 +718,23 @@ export function createWorkerSession(deps) {
       });
     }
     if (input.gone) {
+      if (
+        input.gone === 'paused' &&
+        paused &&
+        attempt.status === 'paused' &&
+        windows?.closedByUser(id)
+      ) {
+        // A pause that already landed keeps its decision. Only the question
+        // went with the window.
+        Object.assign(row, {
+          question_id: null,
+          question_state: null,
+          event_id: null,
+          fingerprint: null,
+          choices: []
+        });
+        return save(row.reason);
+      }
       if (input.gone === 'closed') {
         endWindow();
       } else {
@@ -1014,6 +1053,19 @@ export function createWorkerSession(deps) {
       const receipt = await hub('status', { ...subject, request_id }).catch(
         () => null
       );
+      if (drain) {
+        if (
+          !drain() ||
+          !isDeepStrictEqual(readHubRecord(dir, 'control.json', id), row) ||
+          !receipt?.ok ||
+          receipt.request_id !== request_id ||
+          receipt.operation !== row.request.operation ||
+          !['completed', 'refused'].includes(receipt.outcome)
+        ) {
+          return occupied;
+        }
+        return consume(receipt);
+      }
       confirmed =
         receipt?.request_id === request_id && !!currentWindow(receipt);
       if (
@@ -1046,6 +1098,9 @@ export function createWorkerSession(deps) {
       }
     }
     const observed = await hub('observe', subject).catch(() => null);
+    if (blocked(id, input)) {
+      return occupied;
+    }
     const current = currentWindow(observed);
     confirmed = !!current;
     if (!current) {
@@ -1318,6 +1373,9 @@ export function createWorkerSession(deps) {
      * @param {any} [fields]
      */
     async function perform(operation, fields = {}) {
+      if (windows?.blocked({ attempt_id: id })) {
+        return occupied;
+      }
       if (
         row.refused?.operation === operation &&
         operation !== 'resume' &&
@@ -1341,9 +1399,20 @@ export function createWorkerSession(deps) {
       const request_id = randomUUID();
       row.request = { operation, request_id, ...fields };
       save();
-      return consume(
-        await hub(operation, { ...subject, request_id }).catch(() => null)
+      const reply = await hub(operation, { ...subject, request_id }).catch(
+        () => null
       );
+      const result = consume(reply);
+      if (
+        !row.request &&
+        reply.reason === 'reconcile_request' &&
+        (await windows?.adopt(id, reply.pending_request).catch(() => false))
+      ) {
+        // What refused this operation is gone, so a later pass may ask again.
+        row.refused = null;
+        save(row.reason);
+      }
+      return result;
     }
     if (input.reenter) {
       // An enter is a single user action. Never leave a deferred enter for an
@@ -1565,6 +1634,9 @@ export function createWorkerSession(deps) {
         row.pending_state = null;
         return save('technical_wait');
       }
+      if (blocked(id, input)) {
+        return occupied;
+      }
       if (stopping.has(id) || deps.canRun?.(latest(id)) === false) {
         return save('slot_wait');
       }
@@ -1574,6 +1646,9 @@ export function createWorkerSession(deps) {
       row.slot = id;
       save();
       const confirmed = await deps.authorize(latest(id)).catch(() => false);
+      if (blocked(id, input)) {
+        return occupied;
+      }
       if (
         confirmed !== true ||
         (technical &&
@@ -1638,6 +1713,9 @@ export function createWorkerSession(deps) {
    * @param {Intent} [input]
    */
   function observe(id, input = {}) {
+    if (blocked(id, input)) {
+      return Promise.resolve(occupied);
+    }
     if (input.pause || input.close || input.gone) {
       stopping.add(id);
     }
@@ -1661,6 +1739,7 @@ export function createWorkerSession(deps) {
     return (
       !stopping.has(id) &&
       !pending.has(id) &&
+      !blocked(id, {}) &&
       observed?.active &&
       !observed.paused &&
       !observed.close_reason &&
@@ -1680,6 +1759,9 @@ export function createWorkerSession(deps) {
    * @returns {Promise<'user'|'unconfirmed'|null>}
    */
   async function closedBy(id) {
+    if (windows?.closedByUser(id)) {
+      return 'user';
+    }
     const reply = await hub('status', { root_dir, attempt_id: id }).catch(
       () => null
     );
@@ -1691,5 +1773,23 @@ export function createWorkerSession(deps) {
     }
     return reply.closed_by === 'user' ? 'user' : 'unconfirmed';
   }
+  windows?.connectSession(pending, async (id, owns) => {
+    await pending.get(id)?.catch(() => {});
+    if (!owns()) {
+      return null;
+    }
+    const dir = hubAttemptDirectory(root_dir, id);
+    const row = readHubRecord(dir, 'control.json', id);
+    if (!row?.request) {
+      return null;
+    }
+    await run(id, {}, owns);
+    const after = readHubRecord(dir, 'control.json', id);
+    return after &&
+      !after.request &&
+      after.last_request?.request_id === row.request.request_id
+      ? windowDigest(after)
+      : null;
+  });
   return { observe, stillAwaiting, closedBy };
 }
