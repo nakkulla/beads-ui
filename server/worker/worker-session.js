@@ -579,7 +579,8 @@ export function createWorkerSession(deps) {
           : null;
       return {
         ok: !refusal || !!pending,
-        ...(confirmed ? { confirmed: true } : {}),
+        // Only a plain observation reads this; a person's press gets its answer.
+        ...(confirmed && !pressed ? { confirmed: true } : {}),
         ...(refusal ? { reason: refusal } : {}),
         ...(pending ? { pending } : {}),
         closed: !row.active
