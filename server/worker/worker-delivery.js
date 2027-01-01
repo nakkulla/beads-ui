@@ -20,6 +20,7 @@ import {
   privateRecord,
   savePrivate
 } from './verification-queue.js';
+import { createWindowRequests } from './window-request.js';
 
 /** @typedef {import('./worker-session.js').WorkerHub} WorkerHub */
 /** @typedef {import('./notice-owner.js').Boundary} Boundary */
@@ -574,6 +575,7 @@ export function createThreadQuestions({
  */
 export function createWorkerDelivery(deps) {
   const { root_dir, store, feed, owner, hub = workerHub } = deps;
+  const windows = createWindowRequests({ root_dir, store, hub });
   const transition = createDeliveryTransition({ root_dir, feed, owner, hub });
   const directory = path.join(workspaceStateDir(root_dir), 'worker-delivery');
   const position = path.join(directory, 'history.json');
@@ -1086,6 +1088,9 @@ export function createWorkerDelivery(deps) {
     if (matches.length !== 1) {
       return refused;
     }
+    if (windows.blocked(data)) {
+      return refused;
+    }
     const file = replyFile(data);
     privateDirectory(path.dirname(file));
     const binding = replyIdentity(data);
@@ -1277,6 +1282,7 @@ export function createWorkerDelivery(deps) {
       attempt_id
     );
     if (
+      windows.blocked(data, data) ||
       !row?.active ||
       row.close_reason ||
       row.cancelled ||
@@ -1342,6 +1348,7 @@ export function createWorkerDelivery(deps) {
   }
   return {
     hub,
+    windows,
     ready,
     state,
     refresh,

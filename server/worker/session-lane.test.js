@@ -1,4 +1,9 @@
-import { describe, expect, test } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, onTestFinished, test, vi } from 'vitest';
+import { hubAttemptDirectory, writeHubRecord } from './hub-attempt.js';
+import { createQueueStore } from './queue-store.js';
 import {
   sessionLaneAwaitsAnswer,
   sessionLaneCommandArgs,
@@ -8,6 +13,146 @@ import {
   sessionLaneVerdict,
   sessionLaneWindowRow
 } from './session-lane.js';
+import { attemptRecordPath, workspaceSlug } from './state-paths.js';
+import { createWindowRequests, windowDigest } from './window-request.js';
+import { createWorkerSession } from './worker-session.js';
+
+test.each(['live', 'closed', 'archived'])(
+  'preserves a %s session lane attempt across a cancelled window handoff',
+  async (phase) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'lane-handoff-'));
+    vi.stubEnv('XDG_STATE_HOME', home);
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+      fs.rmSync(home, { recursive: true, force: true });
+    });
+    const root_dir = '/workspace/lane';
+    const store = createQueueStore();
+    const ids = { attempt_id: 'attempt', bead_id: 'S1', session_id: 'thread' };
+    const attempt = /** @type {any} */ ({
+      ...ids,
+      runner: 'codex',
+      status: 'paused',
+      exec: 'session',
+      transport: 'hub',
+      interactive: { pane_id: 'p', mux: 'herdr' },
+      hub_phase: phase === 'live' ? 'live' : 'closed',
+      continuity: { phase: 'paused', slot: false },
+      claim_actor: 'original'
+    });
+    const archived = phase === 'archived';
+    if (archived) {
+      const file = attemptRecordPath(root_dir, 'S1', 'attempt');
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(attempt));
+    } else {
+      store.appendAttempt(root_dir, {
+        expected_revision: store.snapshot(root_dir).revision,
+        attempt
+      });
+    }
+    const dir = hubAttemptDirectory(root_dir, 'attempt');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const row = {
+      ...ids,
+      version: 1,
+      root_dir,
+      agent: 'codex',
+      phase: 'paused',
+      active: true,
+      slot: null,
+      round: 2,
+      worktree: '/saved',
+      position: 'authority',
+      socket: 'socket',
+      pane: 'p',
+      terminal: 'old',
+      decision: { choice: 'yes' },
+      stop_id: 'stop',
+      paused: true
+    };
+    writeHubRecord(dir, 'control.json', row);
+    const journal = /** @type {any} */ ({
+      stage: 'reserving',
+      reservation: null
+    });
+    const hub = vi.fn(async () => ({
+      ok: true,
+      version: 1,
+      window_request: journal
+    }));
+    const windows = createWindowRequests({ root_dir, store, hub });
+    const worker = createWorkerSession({
+      root_dir,
+      store,
+      hub,
+      windows,
+      authorize: async () => true
+    });
+    const target = {
+      ...ids,
+      version: 1,
+      workspace_id: workspaceSlug(root_dir),
+      operation: 'close-tab',
+      binding: 'b'.repeat(64),
+      control: windowDigest(row),
+      owner: [99, 88],
+      target: {
+        socket: 'socket',
+        pane: 'p',
+        terminal: 'new',
+        tab: 't',
+        workspace: 'w',
+        pgid: 99,
+        start: '88',
+        generation: '1',
+        input_gen: '0',
+        run_id: 'run'
+      }
+    };
+    const before = store.readAttempt(root_dir, 'S1', 'attempt');
+    const inspected = await windows.handle('inspect', { root_dir, ...target });
+    journal.request = {
+      ...target,
+      revision: inspected.revision,
+      inactive: archived,
+      source: 'notice',
+      expires: Date.now() / 1000 + 100,
+      receipt: 'receipt',
+      fingerprint: 'f'.repeat(64),
+      request_id: 'c'.repeat(64)
+    };
+    const data = { root_dir, ...journal.request };
+
+    const held = await windows.handle('reserve', data);
+    const blocked = await worker.observe('attempt', { resume: true });
+    Object.assign(journal, {
+      stage: 'finishing',
+      result: { status: 'refused' },
+      reservation: held.reservation
+    });
+    const finished = await windows.handle('finish', {
+      ...data,
+      result: journal.result,
+      reservation: held.reservation
+    });
+
+    expect(inspected.state).toBe(archived ? 'inactive' : 'active');
+    if (archived) {
+      expect(inspected.busy).toBe(false);
+    }
+    expect([held.state, blocked.reason, finished.state]).toEqual([
+      'reserved',
+      'other_operation',
+      'finished'
+    ]);
+    expect(store.readAttempt(root_dir, 'S1', 'attempt')).toEqual(before);
+    expect(
+      JSON.parse(fs.readFileSync(path.join(dir, 'control.json'), 'utf8'))
+    ).toEqual(row);
+    expect(hub).toHaveBeenCalledTimes(2);
+  }
+);
 
 describe('sessionLaneCommandArgs (UI-lbm5 §4.3)', () => {
   test('starts claude on the pre-chosen session id with the contract channel', () => {

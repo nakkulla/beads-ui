@@ -42,8 +42,14 @@ import {
   createResolveSession
 } from './resolve-session.js';
 import { specAuthoringEvidence } from './spec-authoring.js';
-import { beadTimelinePath, queueFilePath } from './state-paths.js';
+import {
+  beadTimelinePath,
+  queueFilePath,
+  workspaceSlug,
+  workspaceStateDir
+} from './state-paths.js';
 import { humanResumeOf } from './wait-judgment.js';
+import { windowDigest } from './window-request.js';
 import * as deliveries from './worker-delivery.js';
 import * as sessions from './worker-session.js';
 
@@ -189,6 +195,792 @@ function fixture(agent, human = false, root_dir = ROOT) {
     }
   };
 }
+
+test('matches Python control fingerprints across nested keys and UTF-16 escapes', () => {
+  const row = { 한글: '\x7f\x03\t😀', 12: { z: 1, a: '\n' }, 2: [false, null] };
+
+  const digest = windowDigest(row);
+
+  expect(digest).toBe(
+    '33b2f53fe6cf922b3cfb9461d66367714e3f4f46bf751838a0ac6d033d9e74fd'
+  );
+});
+
+/** @param {any} row
+ * @param {string} [operation]
+ */
+function windowTarget(row, operation = 'close-pane') {
+  return {
+    version: 1,
+    root_dir: ROOT,
+    attempt_id: ID,
+    bead_id: BEAD,
+    session_id: SID,
+    workspace_id: workspaceSlug(ROOT),
+    target: {
+      socket: 'socket',
+      run_id: 'run',
+      pane: 'pane',
+      workspace: 'w',
+      tab: 't',
+      terminal: 'restored',
+      pgid: 92,
+      start: '1234',
+      generation: '9',
+      input_gen: '3'
+    },
+    owner: [92, 1234],
+    operation,
+    control: windowDigest(row),
+    binding: 'a'.repeat(64)
+  };
+}
+
+/** @param {any} windows
+ * @param {any} row
+ * @param {string} [operation]
+ * @param {any} [patch]
+ */
+async function proposed(windows, row, operation = 'close-pane', patch = {}) {
+  const target = windowTarget(row, operation);
+  const inspection = await windows.handle('inspect', target);
+  expect(inspection.state).toBe('active');
+  return {
+    ...target,
+    request_id: 'b'.repeat(64),
+    binding: 'c'.repeat(64),
+    revision: inspection.revision,
+    source: 'user',
+    receipt: 'callback-7',
+    fingerprint: 'd'.repeat(64),
+    inactive: false,
+    expires: Date.now() / 1000 + 120,
+    ...patch
+  };
+}
+
+/** @param {any} data */
+function originalRequest(data) {
+  const request = structuredClone(data);
+  delete request.root_dir;
+  return request;
+}
+
+function barrier() {
+  let open = () => {};
+  const wait = new Promise((resolve) => {
+    open = () => resolve(true);
+  });
+  return { open, wait };
+}
+
+async function windowFixture() {
+  const base = fixture('claude');
+  await base.restore().observe(ID);
+  const state = /** @type {any} */ ({
+    stage: 'reserving',
+    reservation: null,
+    effect: null,
+    result: null,
+    held_control: null
+  });
+  const sent = /** @type {any[]} */ ([]);
+  const wake = vi.fn();
+  const hub = vi.fn(
+    /** @type {sessions.WorkerHub} */
+    (
+      async (op, body) => {
+        if (op === 'status' && body.window_request) {
+          const read = structuredClone(state);
+          if (body.window_ack) {
+            const reply = await service.windows.handle('status', {
+              ...state.request,
+              root_dir: ROOT
+            });
+            sent.push([body.binding, body.window_ack, reply.state]);
+            if (state.lose_ack) {
+              throw new Error('lost acknowledgement');
+            }
+            state.stage = 'finished';
+          } else if (state.down) {
+            throw new Error('unavailable');
+          } else if (state.resends && state.stage === 'finishing') {
+            // The hub holds its executor lock, so a nested read changes nothing.
+            state.resends = false;
+            const reply = await service.windows.handle('finish', {
+              ...state.request,
+              root_dir: ROOT,
+              result: state.result,
+              reservation: state.reservation
+            });
+            sent.push(['finish', null, reply.state]);
+            state.stage = reply.state;
+            read.stage = reply.state;
+          } else if (state.stage === 'checking' && state.live) {
+            const reply = await service.windows.handle('status', {
+              ...state.request,
+              root_dir: ROOT
+            });
+            if (
+              reply.quiescent &&
+              (state.effect.processed ||
+                state.input_gen > state.effect.input_gen)
+            ) {
+              read.stage = 'finishing';
+              read.result = { status: 'uncertain' };
+              Object.assign(state, read);
+            }
+          }
+          return {
+            ok: true,
+            version: 1,
+            window_request: state.old
+              ? undefined
+              : { ...read, stage: body.window_ack ? 'finished' : read.stage }
+          };
+        }
+        if (op === 'observe' && observation) {
+          observation.started.open();
+          await observation.end.wait;
+        }
+        if (state.orphan && op === 'enter' && state.stage !== 'finished') {
+          return {
+            ok: true,
+            operation: op,
+            request_id: body.request_id,
+            outcome: 'refused',
+            reason: 'reconcile_request',
+            pending_request: state.request.request_id
+          };
+        }
+        return base.hub(op, body);
+      }
+    )
+  );
+  /** @type {{started:ReturnType<typeof barrier>,end:ReturnType<typeof barrier>}|null} */
+  let observation = null;
+  function boot() {
+    const store = createQueueStore();
+    store.load(ROOT);
+    const feed = createHistoryFeed({ workspace_root: ROOT });
+    const owner = createNoticeOwner({
+      workspace_root: ROOT,
+      feed,
+      notifier: /** @type {any} */ ({})
+    });
+    const service = deliveries.createWorkerDelivery({
+      root_dir: ROOT,
+      store,
+      feed,
+      owner,
+      hub
+    });
+    const worker = sessions.createWorkerSession({
+      root_dir: ROOT,
+      store,
+      hub,
+      windows: service.windows,
+      quiescent: () => true,
+      authorize: base.authorize
+    });
+    service.windows.connectScheduler(() => false, wake);
+    return { service, worker, store };
+  }
+  let { service, worker, store } = boot();
+  return {
+    ...base,
+    state,
+    sent,
+    wake,
+    adapter: hub,
+    get windows() {
+      return service.windows;
+    },
+    get queue() {
+      return store;
+    },
+    get worker() {
+      return worker;
+    },
+    restart() {
+      ({ service, worker, store } = boot());
+    },
+    delayObservation() {
+      observation = { started: barrier(), end: barrier() };
+      return observation;
+    },
+    /** @param {any} [patch] */
+    async approve(patch = {}) {
+      const data = await proposed(
+        service.windows,
+        base.inspect(),
+        patch.operation,
+        patch
+      );
+      state.request = originalRequest(data);
+      state.stage = 'reserving';
+      return data;
+    },
+    /** @param {any} data */
+    async reserve(data) {
+      const answer = await service.windows.handle('reserve', data);
+      if (answer.state === 'reserved') {
+        state.stage = 'reserved';
+        state.reservation = answer.reservation;
+      }
+      return answer;
+    }
+  };
+}
+
+test.each(['user', 'notice', 'scheduled'])(
+  'hands off one approved close from %s after reconciling the outstanding input once',
+  async (source) => {
+    const w = await windowFixture();
+    writeHubRecord(hubAttemptDirectory(ROOT, ID), 'control.json', {
+      ...w.inspect(),
+      request: { operation: 'enter', request_id: 'old' }
+    });
+    const before = w.inspect();
+    const data = await w.approve({ source });
+    expect(w.inspect()).toEqual(before);
+    expect(w.adapter).not.toHaveBeenCalled();
+
+    const first = await w.reserve(data);
+    const duplicate = await w.reserve(data);
+    const held = await w.windows.handle('status', data);
+    const other = await w.windows.handle('reserve', {
+      ...data,
+      request_id: 'e'.repeat(64)
+    });
+
+    expect(first).toMatchObject({
+      state: 'reserved',
+      reservation: expect.any(String),
+      held_control: windowDigest(w.inspect())
+    });
+    expect(duplicate).toEqual(first);
+    expect(held).toMatchObject({ ...first, quiescent: true });
+    expect(other.state).toBe('busy');
+    expect(other.reservation).toBeUndefined();
+    expect(
+      w.adapter.mock.calls.filter(([, body]) => body.request_id)
+    ).toHaveLength(1);
+    expect(w.operations).toEqual([]);
+    expect(w.inspect().request).toBeNull();
+  }
+);
+
+test.each([
+  'old hub',
+  'changed owner',
+  'expired',
+  'later attempt',
+  'changed turn',
+  'changed pane'
+])('refuses a handoff with %s before touching the attempt', async (problem) => {
+  const w = await windowFixture();
+  const data = await w.approve();
+  if (problem === 'old hub') {
+    w.state.old = true;
+  }
+  if (problem === 'changed owner') {
+    data.owner[0]++;
+  }
+  if (problem === 'expired') {
+    data.expires = 1;
+  }
+  if (problem === 'later attempt') {
+    w.queue.appendAttempt(ROOT, {
+      expected_revision: w.queue.snapshot(ROOT).revision,
+      attempt: /** @type {any} */ ({
+        ...w.queue.snapshot(ROOT).attempts[ID],
+        attempt_id: 'next',
+        started_at: Date.now() + 1
+      })
+    });
+  }
+  if (problem === 'changed turn' || problem === 'changed pane') {
+    writeHubRecord(hubAttemptDirectory(ROOT, ID), 'control.json', {
+      ...w.inspect(),
+      [problem === 'changed turn' ? 'turn' : 'pane']: 'other'
+    });
+  }
+  const before = w.inspect();
+
+  const result = await w.reserve(data);
+
+  expect(['refused', 'conflict']).toContain(result.state);
+  expect(result.reservation).toBeUndefined();
+  expect(w.inspect()).toEqual(before);
+  expect(w.operations).toEqual([]);
+});
+
+test('treats only a close as busy for an active turn and ignores cursor movement in its revision', async () => {
+  const w = await windowFixture();
+  const row = w.inspect();
+  const data = await w.approve();
+  const open = await w.windows.handle('inspect', {
+    ...windowTarget(row, 'input'),
+    workspace_id: ''
+  });
+  const closing = await w.windows.handle('inspect', windowTarget(row));
+  writeHubRecord(hubAttemptDirectory(ROOT, ID), 'control.json', {
+    ...row,
+    cursor: row.cursor + 1
+  });
+
+  const answer = await w.reserve(data);
+
+  expect(open).toMatchObject({
+    busy: false,
+    workspace_id: workspaceSlug(ROOT)
+  });
+  expect(closing.busy).toBe(true);
+  expect(answer).toMatchObject({
+    state: 'reserved',
+    held_control: windowDigest(w.inspect())
+  });
+});
+
+test('keeps an unconfirmed Worker action and releases only its own refused reservation', async () => {
+  const w = await windowFixture();
+  w.draft(true);
+  writeHubRecord(hubAttemptDirectory(ROOT, ID), 'control.json', {
+    ...w.inspect(),
+    request: { operation: 'enter', request_id: 'old' }
+  });
+  const input = await w.approve({ operation: 'input' });
+  const denied = await w.reserve(input);
+  const data = await w.approve({ request_id: 'e'.repeat(64) });
+
+  const answer = await w.reserve(data);
+
+  expect([denied.state, answer.state]).toEqual(['busy', 'busy']);
+  expect(answer.reservation).toBeUndefined();
+  expect(w.inspect().request.request_id).toBe('old');
+  expect(w.windows.blocked({ attempt_id: ID })).toBe(false);
+  expect(w.operations).toEqual([]);
+});
+
+test('blocks queued observation, pause, close and resume while draining a prior observation', async () => {
+  const w = await windowFixture();
+  const barrier = w.delayObservation();
+  const before = w.inspect();
+  const reading = w.worker.observe(ID);
+  await barrier.started.wait;
+  const data = await w.approve();
+
+  const reserving = w.reserve(data);
+  await vi.waitFor(() =>
+    expect(w.windows.blocked({ attempt_id: ID })).toBe(true)
+  );
+  const blocked = [
+    {},
+    { pause: true },
+    { close: 'completed' },
+    { resume: true, person: true }
+  ].map((input) => w.worker.observe(ID, input));
+  barrier.end.open();
+  await reading;
+  const held = await reserving;
+
+  expect(held.state).toBe('reserved');
+  for (const outcome of await Promise.all(blocked)) {
+    expect(outcome).toMatchObject({ ok: false, reason: 'other_operation' });
+  }
+  expect(w.inspect()).toEqual(before);
+  expect(w.operations).toEqual([]);
+});
+
+test.each(['lookup', 'drain'])(
+  'keeps a refused group release ahead of a late reserve during %s',
+  async (moment) => {
+    const w = await windowFixture();
+    const data = await w.approve();
+    const gate = barrier();
+    const observation = w.delayObservation();
+    const reading = moment === 'drain' ? w.worker.observe(ID) : null;
+    if (reading) {
+      await observation.started.wait;
+    }
+    const first = { ...w.state };
+    if (moment === 'lookup') {
+      w.adapter.mockImplementationOnce(async () => {
+        await gate.wait;
+        return { ok: true, version: 1, window_request: first };
+      });
+    }
+    const late = w.reserve(data);
+    if (reading) {
+      await vi.waitFor(() =>
+        expect(w.windows.blocked({ attempt_id: ID })).toBe(true)
+      );
+    }
+    Object.assign(w.state, {
+      stage: 'finishing',
+      result: { status: 'refused' }
+    });
+
+    const done = await w.windows.handle('finish', {
+      ...data,
+      reservation: null,
+      result: w.state.result
+    });
+    gate.open();
+    observation.end.open();
+    await reading;
+    const reply = await late;
+    w.restart();
+
+    expect(done.state).toBe('finished');
+    expect(reply.reservation).toBeUndefined();
+    expect((await w.windows.handle('status', data)).state).toBe('finished');
+    expect(w.windows.blocked({ attempt_id: ID })).toBe(false);
+    expect(w.operations).toEqual([]);
+  }
+);
+
+test.each(['checking', 'applying', 'reserved', 'reserving', 'unavailable'])(
+  'holds through %s across restart even after expiry',
+  async (stage) => {
+    const w = await windowFixture();
+    const data = await w.approve({ expires: Date.now() / 1000 + 60 });
+    const held = await w.reserve(data);
+    w.state.stage = stage;
+    w.state.down = stage === 'unavailable';
+    w.restart();
+    vi.spyOn(Date, 'now').mockReturnValue((data.expires + 5) * 1000);
+    onTestFinished(() => {
+      vi.restoreAllMocks();
+    });
+
+    await w.windows.recover();
+    const reply = await w.windows.handle('status', data);
+
+    expect(reply).toMatchObject({
+      ...held,
+      state: 'reserved',
+      quiescent: true
+    });
+    expect((await w.worker.observe(ID, { pause: true })).reason).toBe(
+      'other_operation'
+    );
+    expect(w.wake).not.toHaveBeenCalled();
+    expect(w.operations).toEqual([]);
+  }
+);
+
+test.each(['closed', 'still open', 'already finished'])(
+  'settles %s once and retries only the lost acknowledgement after restart',
+  async (ending) => {
+    const w = await windowFixture();
+    const data = await w.approve();
+    const held = await w.reserve(data);
+    const result =
+      ending === 'closed'
+        ? { status: 'done', closed_by: 'user' }
+        : { status: 'uncertain' };
+    Object.assign(w.state, {
+      stage: ending === 'already finished' ? 'finished' : 'finishing',
+      result,
+      lose_ack: true
+    });
+    w.restart();
+
+    await w.windows.recover();
+    w.restart();
+    w.state.lose_ack = false;
+    await w.windows.recover();
+    const replay = await w.windows.handle('finish', {
+      ...data,
+      reservation: held.reservation,
+      result
+    });
+    const next = await w.reserve(
+      await w.approve({ request_id: 'f'.repeat(64) })
+    );
+
+    expect(replay.state).toBe('finished');
+    expect(next.state).toBe('reserved');
+    expect(w.sent).toEqual(
+      ending === 'already finished'
+        ? []
+        : Array(2).fill([data.binding, windowDigest(result), 'finished'])
+    );
+    expect(w.wake).toHaveBeenCalledTimes(1);
+    expect(w.operations).toEqual([]);
+    expect(
+      w.windows.blocked({ bead_id: 'UI-2', session_id: 'elsewhere' })
+    ).toBe(false);
+  }
+);
+
+test('retains a live input until both sides can exclude late delivery', async () => {
+  const w = await windowFixture();
+  const data = await w.approve({ operation: 'input' });
+  await w.reserve(data);
+  Object.assign(w.state, {
+    stage: 'checking',
+    live: true,
+    input_gen: 3,
+    effect: { processed: false, input_gen: 3 }
+  });
+  w.restart();
+  const before = w.inspect();
+  const dir = hubAttemptDirectory(ROOT, ID);
+
+  await w.windows.recover();
+  const late = await w.windows.handle('status', data);
+  w.state.input_gen++;
+  writeHubRecord(dir, 'control.json', { ...before, cursor: 999 });
+  await w.windows.recover();
+  const changed = await w.windows.handle('status', data);
+  writeHubRecord(dir, 'control.json', before);
+  await w.windows.recover();
+
+  expect(late).toMatchObject({ state: 'reserved', quiescent: true });
+  expect(changed.state).toBe('reserved');
+  expect(changed.quiescent).toBeUndefined();
+  expect((await w.windows.handle('status', data)).state).toBe('finished');
+  expect(w.sent).toHaveLength(1);
+  expect(w.operations).toEqual([]);
+});
+
+test('releases a request only the hub still holds and repeats the refused operation once', async () => {
+  const w = await windowFixture();
+  await w.approve();
+  Object.assign(w.state, {
+    orphan: true,
+    stage: 'finishing',
+    result: { status: 'refused' }
+  });
+
+  await w.worker.observe(ID, { enter: 'parked' });
+  const refused = [...w.operations];
+  await w.worker.observe(ID);
+  await w.worker.observe(ID);
+
+  expect(refused).toEqual([]);
+  expect(w.operations).toEqual(['enter']);
+  expect(w.sent.map(([, , state]) => state)).toEqual(['finished']);
+});
+
+test('repeats the refused operation when the hub finishes its own release during the lookup', async () => {
+  const w = await windowFixture();
+  await w.approve();
+  Object.assign(w.state, {
+    orphan: true,
+    resends: true,
+    stage: 'finishing',
+    result: { status: 'refused' }
+  });
+
+  await w.worker.observe(ID, { enter: 'parked' });
+  await w.worker.observe(ID);
+  await w.worker.observe(ID);
+
+  expect(w.operations).toEqual(['enter']);
+  expect(w.sent[0]).toEqual(['finish', null, 'finished']);
+});
+
+test('reserves every window of one issue when a person closes their shared tab', async () => {
+  const w = await windowFixture();
+  const next = { session_id: 'other-session', pane: 'other-pane' };
+  w.queue.appendAttempt(ROOT, {
+    expected_revision: w.queue.snapshot(ROOT).revision,
+    attempt: /** @type {any} */ ({
+      ...w.queue.snapshot(ROOT).attempts[ID],
+      attempt_id: 'next',
+      session_id: next.session_id,
+      interactive: { pane_id: next.pane, mux: 'herdr' },
+      started_at: Date.now() + 1
+    })
+  });
+  const dir = hubAttemptDirectory(ROOT, 'next');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const current = { ...w.inspect(), ...next, attempt_id: 'next' };
+  writeHubRecord(dir, 'control.json', current);
+  const group = [
+    { row: current, inactive: false },
+    { row: w.inspect(), inactive: true }
+  ];
+  const states = [];
+
+  for (const { row, inactive } of group) {
+    const base = windowTarget(row, 'close-tab');
+    const target = {
+      ...base,
+      attempt_id: row.attempt_id,
+      session_id: row.session_id,
+      target: { ...base.target, pane: row.pane }
+    };
+    const { revision } = await w.windows.handle('inspect', target);
+    const data = {
+      ...target,
+      request_id: 'b'.repeat(64),
+      revision,
+      source: 'user',
+      receipt: 'callback-7',
+      fingerprint: 'd'.repeat(64),
+      inactive,
+      expires: Date.now() / 1000 + 120
+    };
+    Object.assign(w.state, {
+      request: originalRequest(data),
+      stage: 'reserving'
+    });
+    states.push((await w.windows.handle('reserve', data)).state);
+  }
+
+  expect(states).toEqual(['reserved', 'reserved']);
+  expect(w.operations).toEqual([]);
+});
+
+test('holds only the past attempt whose leftover window is being closed', async () => {
+  const w = await windowFixture();
+  w.queue.appendAttempt(ROOT, {
+    expected_revision: w.queue.snapshot(ROOT).revision,
+    attempt: /** @type {any} */ ({
+      ...w.queue.snapshot(ROOT).attempts[ID],
+      attempt_id: 'next',
+      session_id: 'other-session',
+      interactive: { pane_id: 'other-pane', mux: 'herdr' },
+      started_at: Date.now() + 1
+    })
+  });
+  const target = windowTarget(w.inspect());
+  const inspection = await w.windows.handle('inspect', target);
+  const data = {
+    ...target,
+    request_id: 'b'.repeat(64),
+    revision: inspection.revision,
+    source: 'user',
+    receipt: 'callback-7',
+    fingerprint: 'd'.repeat(64),
+    inactive: true,
+    expires: Date.now() / 1000 + 120
+  };
+  w.state.request = originalRequest(data);
+
+  const held = await w.reserve(data);
+
+  expect(inspection).toMatchObject({ state: 'inactive', busy: false });
+  expect(held.state).toBe('reserved');
+  expect(w.windows.blocked({ attempt_id: ID })).toBe(true);
+  expect(
+    w.windows.blocked({
+      attempt_id: 'next',
+      bead_id: BEAD,
+      session_id: 'other-session'
+    })
+  ).toBe(false);
+});
+
+test('keeps a damaged private reservation fenced without blocking a different issue', async () => {
+  const w = await windowFixture();
+  const data = await w.approve();
+  await w.reserve(data);
+  const dir = path.join(workspaceStateDir(ROOT), 'window-requests');
+  const file = path.join(dir, fs.readdirSync(dir)[0]);
+  const modes = [fs.statSync(dir).mode & 0o777, fs.statSync(file).mode & 0o777];
+  fs.writeFileSync(file, '{');
+  w.queue.updateAttempt(ROOT, {
+    attempt_id: ID,
+    patch: { session_id: null }
+  });
+  w.restart();
+
+  await w.windows.recover();
+  const result = await w.worker.observe(ID, { close: 'completed' });
+
+  expect(modes).toEqual([0o700, 0o600]);
+  expect(result.reason).toBe('other_operation');
+  expect(w.windows.blocked({ bead_id: BEAD })).toBe(true);
+  expect(
+    w.windows.blocked({ attempt_id: 'x', bead_id: 'UI-2', session_id: null })
+  ).toBe(false);
+  expect(w.operations).toEqual([]);
+});
+
+test('rechecks the session after hub admission without transferring a claim to its replacement', async () => {
+  const w = await windowFixture();
+  const data = await w.approve();
+  const gate = barrier();
+  w.adapter.mockImplementationOnce(async () => {
+    await gate.wait;
+    return { ok: true, version: 1, window_request: w.state };
+  });
+
+  const waiting = w.reserve(data);
+  w.queue.updateAttempt(ROOT, {
+    attempt_id: ID,
+    patch: { session_id: 'replaced' }
+  });
+  gate.open();
+  const answer = await waiting;
+
+  expect(answer.state).toBe('refused');
+  expect(w.windows.blocked({ attempt_id: ID })).toBe(false);
+  expect(w.operations).toEqual([]);
+});
+
+test('rejects forged status, result and token without releasing a reservation', async () => {
+  const w = await windowFixture();
+  const data = await w.approve();
+  const held = await w.reserve(data);
+  Object.assign(w.state, { stage: 'finishing', result: { status: 'refused' } });
+
+  const changed = await w.windows.handle('status', {
+    ...data,
+    receipt: 'other'
+  });
+  const wrong = await w.windows.handle('finish', {
+    ...data,
+    reservation: 'wrong',
+    result: w.state.result
+  });
+  const forged = await w.windows.handle('finish', {
+    ...data,
+    reservation: held.reservation,
+    result: { status: 'done', closed_by: 'user' }
+  });
+  const current = await w.windows.handle('status', data);
+
+  expect([changed, wrong, forged].map((reply) => reply.state)).toEqual([
+    'refused',
+    'refused',
+    'refused'
+  ]);
+  expect(current).toMatchObject(held);
+  expect(w.wake).not.toHaveBeenCalled();
+});
+
+test.each(['matching', 'other receipt', 'other operation'])(
+  'admits a paused Telegram decision only for its answer reservation (%s)',
+  async (kind) => {
+    const w = await telegramAnswer();
+    const data = await proposed(
+      w.windows,
+      w.inspect(),
+      kind === 'other operation' ? 'input' : 'answer',
+      { receipt: kind === 'other receipt' ? 'different' : w.data.receipt }
+    );
+    w.handoff.request = originalRequest(data);
+    const held = await w.windows.handle('reserve', data);
+    expect(held.state).toBe('reserved');
+
+    const reply = await w.send();
+
+    expect(reply?.accepted).toBe(kind === 'matching');
+    if (kind === 'matching') {
+      expect(w.status()?.accepted).toBe(true);
+    } else {
+      expect(w.status()).toBeNull();
+    }
+    expect(w.answers()).toEqual([]);
+  }
+);
 
 test('Claude 한도는 창을 조작하지 않고 현재 관찰에서만 알린다', async () => {
   const { restore, current, operations, draft } = fixture('claude');
@@ -1100,6 +1892,7 @@ async function telegramAnswer({
   const requested = /** @type {string[]} */ ([]);
   /** What the hub cannot reach right now. */
   const down = { window: false, receipt: false, journal: false };
+  const handoff = /** @type {any} */ ({ stage: 'reserving' });
   /** @param {Record<string, any>} patch */
   function reserve(patch) {
     Object.assign(event, patch);
@@ -1117,6 +1910,9 @@ async function telegramAnswer({
   }
   /** @type {import('./worker-session.js').WorkerHub} */
   const adapter = async (op, input) => {
+    if (op === 'status' && input.window_request) {
+      return { ok: true, version: 1, window_request: handoff };
+    }
     if (op === 'delivery-status') {
       if (down.journal) {
         throw new Error('hub is busy');
@@ -1171,6 +1967,7 @@ async function telegramAnswer({
       root_dir: ROOT,
       store,
       hub: adapter,
+      windows: service.windows,
       quiescent: () => true,
       authorize: async () => true,
       reservation: service.reservation
@@ -1207,6 +2004,8 @@ async function telegramAnswer({
     event,
     journal,
     told,
+    windows: service.windows,
+    handoff,
     down,
     reserve,
     /** The evidence of every answer the Worker asked the hub to send. */

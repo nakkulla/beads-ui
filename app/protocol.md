@@ -1810,6 +1810,20 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   again and answers 404 for a receipt it never stored. An accepted answer stays
   `accepted: true` after the resume, unless the hub ended the reservation before
   it was sent.
+- The hub uses `POST /api/worker/session-window/inspect` to check the current
+  attempt, session, pane and control record without changing them. The same
+  direct host and registered workspace checks apply to all four routes.
+  `POST /api/worker/session-window/reserve` verifies the complete request
+  against the hub journal and grants one reservation per attempt. An approved
+  close can wait for a Worker operation already sent. While held, the Worker
+  defers window operations, replacement launches and settlement. Only the
+  matching Telegram `answer` receipt can store a paused decision.
+  `POST /api/worker/session-window/status` reads the original reservation
+  without waiting, including whether Worker writes have stopped (`quiescent`).
+  `POST /api/worker/session-window/finish` verifies and records the hub result
+  once. Recovery checks the same request after restart and acknowledges the
+  stored result. Expiry alone never releases a reservation. A confirmed user
+  close preserves the work and grants no new resume or retry.
 - `GET /api/worker/history-feed/cause?root_dir=&source_event_id=` reads the
   failure behind an `attempt_failed` or `operation_failed` event. It returns
   `{ version: 1, source_event_id, cause }` with the same masked first line as

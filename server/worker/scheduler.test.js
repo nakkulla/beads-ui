@@ -158,7 +158,8 @@ import {
   delegationMonitorDir,
   guardHookDir,
   queueFilePath,
-  usageReceiptInboxDir
+  usageReceiptInboxDir,
+  workspaceSlug
 } from './state-paths.js';
 import {
   EXTERNAL_RESUME_PANE_MARKER,
@@ -178,6 +179,7 @@ import {
   judgeWaitReasons,
   providerWaitResumeSchedule
 } from './wait-judgment.js';
+import { createWindowRequests, windowDigest } from './window-request.js';
 import * as work_recovery_policy from './work-recovery-policy.js';
 import { createWorkerSession } from './worker-session.js';
 import { createWorktreeManager } from './worktree.js';
@@ -59832,6 +59834,10 @@ describe('session lane (UI-lbm5)', () => {
       asked: 0,
       late: []
     };
+    const window_request = /** @type {any} */ ({
+      stage: 'reserving',
+      reservation: null
+    });
     const screen = /** @type {any} */ ({
       owner: [42, 77000000],
       generation: 8,
@@ -59844,6 +59850,9 @@ describe('session lane (UI-lbm5)', () => {
       choices: []
     });
     const hub = async (/** @type {string} */ op, /** @type {any} */ body) => {
+      if (op === 'status' && body.window_request) {
+        return { ok: true, version: 1, window_request };
+      }
       if (op === 'answer-evidence') {
         return {
           ok: true,
@@ -59898,9 +59907,12 @@ describe('session lane (UI-lbm5)', () => {
       };
     };
     const reservation = vi.fn(async () => 'unknown');
+    const store = makeQueueStore();
+    const windows = createWindowRequests({ root_dir: WS, store, hub });
     const env = laneEnv({
       config: { S1: human ? { labels: ['worker-ineligible'] } : {}, S2: {} },
       extra: {
+        store,
         workspace: WS,
         sessionQuiescent: () => quiet,
         ...seams,
@@ -59916,6 +59928,7 @@ describe('session lane (UI-lbm5)', () => {
         workerDelivery: {
           ready: async () => true,
           state: () => 'active',
+          windows,
           hub,
           reservation,
           connect: () => {}
@@ -59960,6 +59973,8 @@ describe('session lane (UI-lbm5)', () => {
       actions,
       screen,
       lost,
+      windows,
+      window_request,
       ensure,
       reservation,
       idle() {
@@ -62711,6 +62726,362 @@ else:
         }
       );
 
+      /** @param {Awaited<ReturnType<typeof working>>} s */
+      async function proposalFor(s) {
+        const row = s.control();
+        const target = {
+          version: 1,
+          workspace_id: workspaceSlug(WS),
+          attempt_id: s.attempt_id,
+          session_id: row.session_id,
+          bead_id: 'S1',
+          operation: 'close-pane',
+          control: windowDigest(row),
+          binding: 'a'.repeat(64),
+          owner: row.owner,
+          target: {
+            pane: row.pane,
+            socket: row.socket,
+            terminal: 'restored',
+            run_id: 'run',
+            workspace: 'w',
+            tab: 't',
+            pgid: 42,
+            start: '77',
+            generation: '9',
+            input_gen: '5'
+          }
+        };
+        const inspection = await s.windows.handle('inspect', {
+          root_dir: WS,
+          ...target
+        });
+        const request = {
+          ...target,
+          revision: inspection.revision,
+          request_id: 'b'.repeat(64),
+          fingerprint: 'f'.repeat(64),
+          receipt: 'once',
+          expires: Date.now() / 1000 + 300,
+          source: 'scheduled',
+          inactive: false
+        };
+        s.window_request.request = request;
+        return { root_dir: WS, ...request };
+      }
+
+      /** @param {Awaited<ReturnType<typeof working>>} s */
+      async function holdWindow(s) {
+        const request = await proposalFor(s);
+        const held = await s.windows.handle('reserve', request);
+        expect(held.state).toBe('reserved');
+        Object.assign(s.window_request, {
+          stage: 'reserved',
+          reservation: held.reservation
+        });
+        return { ...request, reservation: held.reservation };
+      }
+
+      test('refuses an earlier close while its replacement is opening', async () => {
+        const s = await working('work');
+        closeWindow(s, { closed_by: 'user' });
+        await s.pass();
+        await s.env.scheduler.tick(WS);
+        s.env.store.setSlots(WS, {
+          slots: 2,
+          expected_revision: s.env.store.snapshot(WS).revision
+        });
+        const data = await proposalFor(s);
+        const launcher = s.env.launcher.launch;
+        const start = launcher.getMockImplementation();
+        let release = () => {};
+        const gate = new Promise((resolve) => {
+          release = () => resolve(true);
+        });
+        let opening = false;
+        launcher.mockImplementationOnce(async (input) => {
+          opening = true;
+          await gate;
+          if (!start) {
+            throw new Error('missing fake launcher');
+          }
+          return start(input);
+        });
+
+        const resumed = s.env.scheduler.resume(WS, s.attempt_id, person);
+        let reservation;
+        try {
+          await vi.waitFor(() => expect(opening).toBe(true));
+          reservation = await s.windows.handle('reserve', data);
+        } finally {
+          release();
+        }
+        const outcome = await resumed;
+
+        expect(outcome.ok).toBe(true);
+        expect(['busy', 'conflict', 'refused']).toContain(reservation.state);
+        expect(reservation.reservation).toBeUndefined();
+        expect(s.children()).toHaveLength(1);
+        expect([s.actions, s.lost.late]).toEqual([[], []]);
+      });
+
+      test('keeps the launch, close, limit switch and manual controls off a reserved attempt', async () => {
+        const s = await working('work');
+        const { scheduler, launcher } = s.env;
+        const before = s.control();
+        await holdWindow(s);
+        s.screen.state = 'limited';
+        s.screen.limit = {
+          source: 'grace',
+          reset_at: new Date(10000).toISOString()
+        };
+
+        const clicks = await Promise.all([
+          scheduler.resume(WS, s.attempt_id, person),
+          scheduler.withdraw(WS, s.attempt_id),
+          scheduler.pause(WS, s.attempt_id),
+          scheduler.forceEnd(WS, s.attempt_id)
+        ]);
+        await s.pass();
+        await scheduler.tick(WS);
+
+        expect(clicks.map((r) => r.reason)).toEqual(
+          Array(4).fill('other_operation')
+        );
+        expect(s.control()).toEqual(before);
+        expect(s.children()).toEqual([]);
+        expect(launcher.launch).toHaveBeenCalledTimes(1);
+        expect(s.actions).toEqual([]);
+        for (const name of ['stop.json', 'release.json']) {
+          expect(fs.existsSync(path.join(s.dir, name))).toBe(false);
+        }
+      });
+
+      test('hands over an approved close while a delegated child still runs', async () => {
+        const s = await working('work');
+        s.env.store.updateAttempt(WS, {
+          attempt_id: s.attempt_id,
+          patch: {
+            codex_children: [
+              {
+                thread_id: 'child',
+                parent_thread_id: 'parent',
+                status: 'running',
+                launch_id: null,
+                agent_path: null,
+                model: null,
+                effort: null,
+                started_at: 1000,
+                completed_at: null,
+                last_event_at: 1000,
+                usage: null
+              }
+            ]
+          }
+        });
+
+        const data = await proposalFor(s);
+        const reply = await s.windows.handle('reserve', data);
+        const held = await s.windows.handle('status', data);
+
+        expect(s.attempt().codex_children[0].status).toBe('running');
+        expect(reply.state).toBe('reserved');
+        expect(held.quiescent).toBe(true);
+      });
+
+      test.each(/** @type {const} */ (['pr', 'deployment']))(
+        'preserves the %s wait when its reserved window closes',
+        async (wait) => {
+          const s = await delivered(wait);
+          const before = s.attempt();
+          const control = s.control();
+          const data = await holdWindow(s);
+          closeWindow(s);
+          await s.pass();
+          const held = s.attempt().hub_phase;
+          const result = { status: 'done', closed_by: 'user' };
+          Object.assign(s.window_request, { stage: 'finishing', result });
+
+          await s.windows.handle('finish', { ...data, result });
+          s.window_request.stage = 'finished';
+          await s.pass();
+
+          expect(held).toBe('live');
+          expect(s.attempt()).toMatchObject({
+            status: before.status,
+            cause: before.cause,
+            hub_phase: 'closed',
+            continuity: { phase: 'waiting', wait }
+          });
+          expect(s.control()).toEqual(control);
+          expect(s.children()).toEqual([]);
+          expect(s.lost.late).toEqual([]);
+        }
+      );
+
+      test('keeps a paused decision, stop and owner when the person closes only the window', async () => {
+        const s = await working('work', {
+          phase: 'paused',
+          slot: null,
+          paused: true,
+          authorized: false,
+          wait: 'authority',
+          stop_id: 'old',
+          question_id: 'open',
+          decision: { choice: 'keep', evidence_ref: 'telegram:old' }
+        });
+        s.env.store.updateAttempt(WS, {
+          attempt_id: s.attempt_id,
+          patch: { status: 'paused', finished_at: 1000 }
+        });
+        const before = s.attempt();
+        const control = s.control();
+        const data = await holdWindow(s);
+        closeWindow(s);
+        const result = { status: 'done', closed_by: 'user' };
+        Object.assign(s.window_request, { stage: 'finishing', result });
+
+        await s.windows.handle('finish', { ...data, result });
+        s.window_request.stage = 'finished';
+        await s.pass();
+
+        expect(s.attempt().hub_phase).toBe('closed');
+        for (const key of ['phase', 'wait', 'stop_id', 'decision', 'round']) {
+          expect(s.control()[key]).toEqual(control[key]);
+        }
+        expect(s.attempt().continuity?.question).toBeUndefined();
+        expect(s.attempt().claim_actor).toBe(before.claim_actor);
+        expect(s.attempt().finished_at).toBe(before.finished_at);
+        expect(s.children()).toEqual([]);
+      });
+
+      test('defers automatic completion cleanup while the approved close owns the window', async () => {
+        const s = await delivered('pr', REFUSED_CLOSE);
+        const before = s.control();
+        await holdWindow(s);
+
+        await s.pass();
+        await s.pass();
+
+        expect(s.control()).toEqual(before);
+        expect(s.attempt().status).toBe('done');
+        expect(s.actions).toEqual([]);
+        expect(s.env.launcher.killWindow).not.toHaveBeenCalled();
+        expect(s.env.launcher.sendExit).not.toHaveBeenCalled();
+      });
+
+      test('waits for the restored marker to disappear without granting another launch', async () => {
+        const s = await working('work');
+        s.env.store.updateAttempt(WS, {
+          attempt_id: s.attempt_id,
+          patch: {
+            hub_phase: 'closed',
+            status: 'paused',
+            restored_window: 'blocked',
+            finished_at: 1000
+          }
+        });
+        const data = await holdWindow(s);
+        const before = s.env.store.snapshot(WS);
+        const result = { status: 'uncertain' };
+        Object.assign(s.window_request, { stage: 'finishing', result });
+
+        await s.windows.handle('finish', { ...data, result });
+        s.window_request.stage = 'finished';
+        await s.pass();
+        const held = s.attempt().restored_window;
+        s.env.panes.rows = [];
+        await s.pass();
+
+        expect(held).toBe('blocked');
+        expect(s.attempt().restored_window).toBeUndefined();
+        expect(s.env.store.snapshot(WS).lineages).toEqual(before.lineages);
+        expect(s.children()).toEqual([]);
+        expect(s.env.launcher.launch).toHaveBeenCalledTimes(1);
+      });
+
+      test('dispatches the queued issue as soon as its reservation is released', async () => {
+        const s = await working('work');
+        const { store, scheduler } = s.env;
+        const data = await holdWindow(s);
+        store.updateAttempt(WS, {
+          attempt_id: s.attempt_id,
+          patch: { status: 'stopped', hub_phase: 'closed', finished_at: 1000 }
+        });
+        seedQueue(store, ['S1']);
+        store.setSlots(WS, {
+          slots: 3,
+          expected_revision: store.snapshot(WS).revision
+        });
+        await scheduler.tick(WS);
+        const waiting = store.snapshot(WS).admission.S1?.reason;
+        const result = { status: 'refused' };
+        Object.assign(s.window_request, { stage: 'finishing', result });
+
+        await s.windows.handle('finish', { ...data, result });
+        s.window_request.stage = 'finished';
+
+        expect(waiting).toBe('prior_window_active');
+        await vi.waitFor(() => {
+          const snapshot = store.snapshot(WS);
+          const runs = Object.values(snapshot.attempts).filter(
+            (attempt) => attempt.bead_id === 'S1'
+          );
+          expect([snapshot.admission.S1?.reason, runs.length]).toEqual([
+            undefined,
+            2
+          ]);
+        });
+      });
+
+      test('hands over the leftover window of a past attempt while a headless one runs', async () => {
+        const s = await working('conversation');
+        const { store, scheduler } = s.env;
+        store.updateAttempt(WS, {
+          attempt_id: s.attempt_id,
+          patch: { status: 'stopped', hub_phase: 'closed', finished_at: 1000 }
+        });
+        vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', '');
+        seedQueue(store, ['S1']);
+        store.setSlots(WS, {
+          slots: 3,
+          expected_revision: store.snapshot(WS).revision
+        });
+        await scheduler.tick(WS);
+        const runs = Object.values(store.snapshot(WS).attempts).filter(
+          (attempt) => attempt.bead_id === 'S1' && attempt.status === 'running'
+        );
+
+        const data = { ...(await proposalFor(s)), inactive: true };
+        s.window_request.request.inactive = true;
+        const reply = await s.windows.handle('reserve', data);
+
+        expect(runs).toHaveLength(1);
+        expect(runs[0].transport).not.toBe('hub');
+        expect(reply.state).toBe('reserved');
+      });
+
+      test('parks only the confirmed attempt when the hub goes down after finish', async () => {
+        const s = await working('work');
+        const data = await holdWindow(s);
+        closeWindow(s);
+        s.lost.down = true;
+        await s.pass();
+        expect(s.attempt().status).toBe('running');
+        const result = { status: 'done', closed_by: 'user' };
+        Object.assign(s.window_request, { stage: 'finishing', result });
+
+        await s.windows.handle('finish', { ...data, result });
+        s.window_request.stage = 'finished';
+        await s.pass();
+        await s.windows.handle('finish', { ...data, result });
+        await s.pass();
+
+        expectParked(s);
+        expect(s.env.worktree.remove).not.toHaveBeenCalled();
+        expect(s.lost.asked).toBe(0);
+      });
+
       test('parks a window the user closed once the bootstrap it left is released', async () => {
         const s = await working('work');
         const left = closeWindow(s, { closed_by: 'user', receipt: RECEIPT });
@@ -63845,8 +64216,11 @@ console.log(JSON.stringify(record));
   );
 
   describe('Codex 대화 크레딧 소진', () => {
-    /** @param {boolean} [personal] */
-    function failure(personal = false) {
+    /**
+     * @param {boolean} [personal]
+     * @param {Record<string, any>} [seams]
+     */
+    function failure(personal = false, seams = {}) {
       const file = path.join(tmp_state, 'failure.jsonl');
       const session_id = 'sid';
       const turn_id = 'request';
@@ -63954,7 +64328,8 @@ console.log(JSON.stringify(record));
           locality: 'local',
           file,
           last_event_at: 3000
-        })
+        }),
+        ...seams
       };
       const env = laneEnv({ extra });
       env.clock.at = 4000;
@@ -64093,6 +64468,48 @@ console.log(JSON.stringify(record));
       );
       expect(io.switchAccount).not.toHaveBeenCalled();
       expect(io.report).toHaveBeenCalledWith(42, 'sid', 2, 3);
+    });
+
+    test('실패 요청을 재개하는 동안에는 창 조작권을 넘기지 않는다', async () => {
+      /** @type {(attempt: any) => boolean} */
+      let operating = () => false;
+      const { env, io, observe, sends } = failure(false, {
+        workspace: WS,
+        workerDelivery: {
+          hub: async () => ({ ok: false }),
+          ready: async () => true,
+          state: () => 'active',
+          connect: () => {},
+          windows: {
+            blocked: () => false,
+            closedByUser: () => false,
+            recover: async () => {},
+            connectSession: () => {},
+            connectScheduler: (/** @type {typeof operating} */ busy) => {
+              operating = busy;
+            }
+          }
+        }
+      });
+      const attempt = env.store.snapshot(WS).attempts['live-id'];
+      const before = operating(attempt);
+      const answer = io.hub.getMockImplementation();
+      const during = /** @type {boolean[]} */ ([]);
+      io.hub.mockImplementation(async (args) => {
+        if (args.includes('--resume')) {
+          during.push(operating(attempt));
+        }
+        return /** @type {any} */ (answer?.(args));
+      });
+
+      await observe();
+
+      expect(sends()).toHaveLength(1);
+      expect([before, ...during, operating(attempt)]).toEqual([
+        false,
+        true,
+        false
+      ]);
     });
 
     test('다른 전환이 끝난 다음 관측에서 새 로그인을 한 번만 사용한다', async () => {

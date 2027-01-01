@@ -5385,6 +5385,9 @@ export async function discardWorkerPr(workspace_root, bead_id) {
   if (!att || !att.prActions) {
     return { ok: false, reason: 'no_attachment' };
   }
+  if (att.workerDelivery?.windows?.blocked({ bead_id })) {
+    return { ok: false, reason: 'other_operation' };
+  }
   return att.prActions.discard(bead_id);
 }
 
@@ -5399,6 +5402,9 @@ export async function discardWorkerBead(workspace_root, input) {
   const att = ATTACHMENTS.get(keyFor(workspace_root));
   if (!att || !att.discardCoordinator) {
     return { ok: false, reason: 'no_attachment' };
+  }
+  if (att.workerDelivery?.windows?.blocked(input)) {
+    return { ok: false, reason: 'other_operation' };
   }
   return att.discardCoordinator.discard(input);
 }
