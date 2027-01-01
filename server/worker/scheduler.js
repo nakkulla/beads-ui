@@ -1509,6 +1509,8 @@ export function withQuickFixSelfReview(base_prompt, block) {
  *   accountRefused?: (i: { bead_id: string, attempt_id: string, outcome: string, repo?: string|null }) => void|Promise<void>,
  *   leafLimitQuestion?: (i: any) => void,
  *   resultUnconfirmed?: (i: any) => void,
+ *   hubUnconfirmed?: (i: {bead_id:string, pane_id:string, reason:string}) => void,
+ *   restoredWindow?: (i: {bead_id:string, pane_id:string}) => void,
  *   startupWait?: (i: any) => void,
  *   priorWindowDelay?: (i: { bead_id: string, repo: string, window: import('./queue-store.js').PriorWindowAdmission }) => void,
  *   startupAutoAdvance?: (i: any) => void,
@@ -3321,7 +3323,7 @@ export function createScheduler(deps) {
    * contract; this guard exists so a broken injected fake still cannot turn a
    * notification into a queue-transition failure.
    *
-   * @param {'attemptStarted'|'attemptFailed'|'attemptParked'|'awaitingUser'|'conversationConfirm'|'conversationTakeover'|'conversationResumed'|'prWaitEntered'|'providerChanged'|'accountRefused'|'startupWait'|'startupAutoAdvance'|'resultUnconfirmed'|'leafLimitQuestion'|'priorWindowDelay'} event
+   * @param {'attemptStarted'|'attemptFailed'|'attemptParked'|'awaitingUser'|'conversationConfirm'|'conversationTakeover'|'conversationResumed'|'prWaitEntered'|'providerChanged'|'accountRefused'|'startupWait'|'startupAutoAdvance'|'resultUnconfirmed'|'leafLimitQuestion'|'priorWindowDelay'|'hubUnconfirmed'|'restoredWindow'} event
    * @param {any} input
    */
   function notifyLifecycle(event, input) {
@@ -20403,6 +20405,50 @@ export function createScheduler(deps) {
   }
 
   /**
+   * Keep this interval separate from Codex's session-id conflict clock.
+   *
+   * @param {string} workspace
+   * @param {string} attempt_id
+   * @param {string} pane_id
+   * @param {string|null} reason
+   */
+  function observeHubConnection(workspace, attempt_id, pane_id, reason) {
+    const current = deps.store.snapshot(workspace).attempts[attempt_id];
+    if (current?.status !== 'running' || current.hub_phase === 'closed') {
+      return;
+    }
+    const at = now();
+    const since = reason ? (current.hub_unconfirmed_since ?? at) : undefined;
+    const overdue =
+      since !== undefined &&
+      (current.hub_unconfirmed === true || at - since >= HUB_UNCONFIRMED_MS);
+    if (
+      current.hub_unconfirmed_since === since &&
+      !!current.hub_unconfirmed === overdue
+    ) {
+      return;
+    }
+    if (
+      deps.store.updateAttempt(workspace, {
+        attempt_id,
+        patch: {
+          hub_unconfirmed_since: since,
+          hub_unconfirmed: overdue || undefined
+        }
+      }).ok
+    ) {
+      notifyChanged(workspace);
+      if (overdue) {
+        notifyLifecycle('hubUnconfirmed', {
+          bead_id: current.bead_id,
+          pane_id,
+          reason
+        });
+      }
+    }
+  }
+
+  /**
    * A waiting PR or deployment keeps its original pane after settlement.
    *
    * @param {string} workspace
@@ -20417,6 +20463,17 @@ export function createScheduler(deps) {
     const dir = hubAttemptDirectory(workspace, attempt_id);
     const shared = hasVerificationOffer({ [attempt_id]: attempt });
     const outcome = await liveSession.observe(attempt_id, { shared });
+    if (pane && !outcome.closed) {
+      observeHubConnection(
+        workspace,
+        attempt_id,
+        pane.pane,
+        outcome.confirmed ? null : outcome.reason || 'observe_only'
+      );
+      if (!outcome.confirmed) {
+        return;
+      }
+    }
     const row = readHubRecord(dir, 'control.json', attempt_id);
     if (!row) {
       return;
@@ -20804,12 +20861,9 @@ export function createScheduler(deps) {
           ? message?.first_line
           : null;
     const terminal = terminalResultOf(line);
-    const evidence = await readHubEvidence(
-      workspace,
-      current,
-      false,
-      true
-    ).catch(() => undefined);
+    const evidence = await readHubEvidence(workspace, current, {
+      strict: true
+    }).catch(() => undefined);
     if (evidence === undefined) {
       return;
     }
@@ -20828,7 +20882,9 @@ export function createScheduler(deps) {
       return;
     }
     if (evidence && ['pr', 'push', 'no_change'].includes(evidence.kind)) {
-      const verified = await readHubEvidence(workspace, current, false, true);
+      const verified = await readHubEvidence(workspace, current, {
+        strict: true
+      });
       const verdict = hubEvidenceVerdict(verified);
       if (
         !verdict ||
@@ -20955,9 +21011,8 @@ export function createScheduler(deps) {
       return;
     }
     const dir = hubAttemptDirectory(workspace, attempt_id);
-    let exit =
-      readHubRecord(dir, 'exit.json', attempt_id) ??
-      readHubRecord(dir, 'gone.json', attempt_id);
+    const receipt = readHubRecord(dir, 'exit.json', attempt_id);
+    let exit = receipt ?? readHubRecord(dir, 'gone.json', attempt_id);
     const automatic = automaticImplementationHub(attempt);
     const requested = readHubRecord(dir, 'stop.json', attempt_id);
     const saved = automatic
@@ -20985,13 +21040,14 @@ export function createScheduler(deps) {
       attempt.status === 'running' &&
       exit?.pane_id &&
       (owner?.bead_id !== bead_id ||
-        (attempt.interactive?.pane_id &&
+        (!exit.restored &&
+          attempt.interactive?.pane_id &&
           owner.pane_id !== attempt.interactive.pane_id) ||
         !matchesHubBootstrap(exit, owner))
     ) {
       return;
     }
-    const row =
+    const listed =
       rows &&
       sessionLaneWindowRow(rows, {
         ...attempt,
@@ -21002,6 +21058,62 @@ export function createScheduler(deps) {
             ? { pane_id: owner.pane_id, mux: owner.mux }
             : null)
       });
+    // Herdr can restore the marker and pane without the original execution.
+    // Do this before borrowing any conversation or state from the listed pane.
+    // A window moved between workspaces has a new pane id but the same process.
+    if (
+      !receipt &&
+      listed &&
+      listed.attempt_id === attempt_id &&
+      (attempt.status === 'running' || attempt.continuity) &&
+      attempt.hub_phase !== 'closed' &&
+      (owner || attempt.hub_phase !== 'opening')
+    ) {
+      const hold =
+        owner?.bead_id === bead_id &&
+        owner.pane_id &&
+        (!exit || matchesHubBootstrap(exit, owner))
+          ? originalHubProcessHold(owner)
+          : 'query_failed';
+      if (hold === 'query_failed') {
+        observeHubConnection(workspace, attempt_id, listed.pane, hold);
+        return;
+      }
+      if (hold === 'original_alive' && exit) {
+        return;
+      }
+      if (
+        hold === 'original_alive' &&
+        !attempt.continuity &&
+        attempt.hub_unconfirmed_since !== undefined
+      ) {
+        observeHubConnection(workspace, attempt_id, listed.pane, null);
+      }
+      if (hold === null && !exit?.restored) {
+        if (discardActive(deps.store.snapshot(workspace), attempt)) {
+          return;
+        }
+        exit = recordGoneHubExit(dir, owner, true);
+        if (!exit || !matchesHubBootstrap(exit, owner)) {
+          return;
+        }
+      }
+    }
+    if (
+      !exit &&
+      !listed &&
+      attempt.continuity &&
+      attempt.interactive?.pane_id
+    ) {
+      observeHubConnection(
+        workspace,
+        attempt_id,
+        attempt.interactive.pane_id,
+        rows ? 'owner_unconfirmed' : 'listing_unavailable'
+      );
+    }
+    // A restored window is not this attempt's any more.
+    const row = exit?.restored ? null : listed;
     const codex = automatic && attempt.runner === 'codex';
     let binding_blocked = false;
     if (codex && attempt.status === 'running' && !exit) {
@@ -21203,6 +21315,7 @@ export function createScheduler(deps) {
     if (
       liveSession &&
       attempt.continuity &&
+      !exit?.restored &&
       (!exit || attempt.continuity.phase === 'closing')
     ) {
       const current = deps.store.snapshot(workspace).attempts[attempt_id];
@@ -21216,6 +21329,14 @@ export function createScheduler(deps) {
         return;
       }
       if (binding_blocked) {
+        if (row) {
+          observeHubConnection(
+            workspace,
+            attempt_id,
+            row.pane,
+            'session_unconfirmed'
+          );
+        }
         return;
       }
     }
@@ -21520,14 +21641,8 @@ export function createScheduler(deps) {
           ['turn_failed', 'is_error', 'subtype', 'exit_nonzero'].includes(
             exit.verdict?.reason
           ));
-      const claude_turn = ownsClaudeTurn(attempt);
       if (
         automatic &&
-        ((attempt.runner === 'codex' &&
-          !attempt.quickfix_lane &&
-          exit.code === 0 &&
-          !exit.signal) ||
-          claude_turn) &&
         !requested &&
         !attempt.control &&
         !attempt.withdrawn &&
@@ -21536,25 +21651,14 @@ export function createScheduler(deps) {
         !exit.error &&
         matchesHubBootstrap(exit, owner)
       ) {
-        // A person can close a Claude window after the delivery without a stop
-        // request; the verified delivery still settles the attempt.
-        const lookup = { failed: false };
-        const recovered = claude_turn
-          ? await readHubEvidence(workspace, attempt, false, true).catch(
-              (err) => {
-                log(
-                  'hub exit result lookup failed for %s: %o',
-                  attempt_id,
-                  err
-                );
-                lookup.failed = true;
-                return null;
-              }
-            )
-          : await observeAutomaticResult(workspace, attempt, row, exit);
-        if (lookup.failed) {
-          // A failed lookup does not prove the delivery is absent; the next
-          // observation reads the same attempt again.
+        // The delivery can outlive the last turn and its exit code.
+        try {
+          hub_evidence = await readHubEvidence(workspace, attempt, {
+            on_exit: true,
+            strict: true
+          });
+        } catch (err) {
+          log('hub exit result lookup failed for %s: %o', attempt_id, err);
           return;
         }
         const queue = deps.store.snapshot(workspace);
@@ -21572,11 +21676,16 @@ export function createScheduler(deps) {
             readHubRecord(dir, 'owner.json', attempt_id),
             owner
           ) ||
-          !hubRecordAbsent(dir, 'stop.json')
+          !hubRecordAbsent(dir, 'stop.json') ||
+          !isDeepStrictEqual(
+            readHubRecord(dir, 'exit.json', attempt_id) ??
+              readHubRecord(dir, 'gone.json', attempt_id),
+            exit
+          ) ||
+          (exit.restored && originalHubProcessHold(owner) !== null)
         ) {
           return;
         }
-        hub_evidence = recovered ?? null;
       }
       const failure = {
         success: false,
@@ -21734,11 +21843,34 @@ export function createScheduler(deps) {
     ) {
       return null;
     }
+    return recordGoneHubExit(dir, owner, false);
+  }
+
+  /**
+   * @param {string} dir
+   * @param {Record<string,any>} owner
+   * @param {boolean} restored
+   */
+  function recordGoneHubExit(dir, owner, restored) {
     const exit = readHubRecord(dir, 'exit.json', owner.attempt_id);
     if (exit) {
       return exit;
     }
-    const gone = { ...owner, code: null, at: now() };
+    if (
+      !hubRecordAbsent(dir, 'exit.json') ||
+      !matchesHubBootstrap(
+        readHubRecord(dir, 'owner.json', owner.attempt_id),
+        owner
+      )
+    ) {
+      return null;
+    }
+    const gone = {
+      ...owner,
+      code: null,
+      at: now(),
+      ...(restored ? { restored: true } : {})
+    };
     writeHubRecord(dir, 'gone.json', gone);
     return gone;
   }
@@ -21753,6 +21885,12 @@ export function createScheduler(deps) {
    * @param {Record<string, any>} owner
    */
   function runnerEnded(exit, owner) {
+    if (exit.restored || predatesBoot(owner.bootstrap_started_at)) {
+      return (
+        matchesHubBootstrap(exit, owner) &&
+        originalHubProcessHold(owner) === null
+      );
+    }
     if (exit.error && exit.code == null && exit.signal == null) {
       return false;
     }
@@ -21899,7 +22037,7 @@ export function createScheduler(deps) {
     if (
       !unfinished &&
       (!control.active ||
-        control.request ||
+        (control.request && !seen.exit?.restored) ||
         !(
           control.phase === 'closing' || control.close_reason === 'completed'
         ) ||
@@ -21972,7 +22110,7 @@ export function createScheduler(deps) {
       return false;
     }
     const closed_by =
-      unsettled && (seen.exit || (rows && !row))
+      unsettled && !seen.exit?.restored && (seen.exit || (rows && !row))
         ? await liveSession.closedBy(attempt_id)
         : null;
     // A question that interrupted a stop leaves the stop standing behind it.
@@ -22004,7 +22142,9 @@ export function createScheduler(deps) {
     // two can still go back to that recovery, so they read the issue first.
     const early = delivery || closed_by === 'user' ? await lookup() : null;
     if (delivery && !early?.evidence) {
-      return false;
+      // With a restored window the exit is already recorded: an unproven
+      // delivery fails there, and only an unreadable one is asked again.
+      return !early && !!seen.exit?.restored;
     }
     const exit = closed_by && !early ? null : await provenExit(attempt, seen);
     if (delivery && !exit) {
@@ -22029,6 +22169,12 @@ export function createScheduler(deps) {
       discardActive(queue, live) ||
       deps.store.humanWaitBlocked?.(workspace, bead_id) ||
       latestImplementationAttempt(queue, bead_id)?.attempt_id !== attempt_id ||
+      (exit.restored &&
+        (!matchesHubBootstrap(
+          readHubRecord(dir, 'owner.json', attempt_id),
+          owner
+        ) ||
+          originalHubProcessHold(owner) !== null)) ||
       !isDeepStrictEqual(
         readHubRecord(dir, 'control.json', attempt_id),
         control
@@ -22135,7 +22281,9 @@ export function createScheduler(deps) {
     if (['paused', 'pausing'].includes(control.phase)) {
       return null;
     }
-    const evidence = await readHubEvidence(workspace, attempt, false, true);
+    const evidence = await readHubEvidence(workspace, attempt, {
+      strict: true
+    });
     const wait = person_closed ? null : originalWait(control);
     if (
       evidence &&
@@ -22295,14 +22443,12 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {Attempt} attempt
-   * @param {boolean} [recorded_only]
-   * @param {boolean} [strict]
+   * @param {{recorded_only?:boolean,strict?:boolean,on_exit?:boolean}} [options] - A PR after an unrequested exit needs the recorded issue result.
    */
   async function readHubEvidence(
     workspace,
     attempt,
-    recorded_only = false,
-    strict = false
+    { recorded_only = false, strict = false, on_exit = false } = {}
   ) {
     const { attempt_id, bead_id, target_base, repo } = attempt;
     if (!target_base || !repo || !deps.bd.readIssue) {
@@ -22320,12 +22466,11 @@ export function createScheduler(deps) {
         return null;
       }
       const recorded_pr = issue.metadata?.pr_url;
-      if (
-        recorded_only &&
-        (issue.status !== 'resolved' ||
-          typeof recorded_pr !== 'string' ||
-          !recorded_pr.trim())
-      ) {
+      const has_recorded_pr =
+        issue.status === 'resolved' &&
+        typeof recorded_pr === 'string' &&
+        !!recorded_pr.trim();
+      if (recorded_only && !has_recorded_pr) {
         return null;
       }
       if (
@@ -22425,6 +22570,9 @@ export function createScheduler(deps) {
           ? { kind: 'push', identity: sha, target: pins.foreign }
           : null;
       }
+      if (on_exit && !has_recorded_pr) {
+        return await handback();
+      }
       const can_recover =
         !pins.foreign &&
         !attempt.external_conflict &&
@@ -22460,12 +22608,15 @@ export function createScheduler(deps) {
         target_base,
         pushes: pushes?.ok ? pushes.entries : [],
         strict,
-        ...(recorded_only || resumed_publication ? { recorded_pr } : {}),
+        ...(recorded_only || on_exit || resumed_publication
+          ? { recorded_pr }
+          : {}),
         ...(resumed_publication ? { resumed_session: true } : {}),
         ...context
       });
       return pr &&
-        (!recorded_only || pr.slice(0, pr.lastIndexOf('@')) === recorded_pr)
+        (!(recorded_only || on_exit) ||
+          pr.slice(0, pr.lastIndexOf('@')) === recorded_pr)
         ? {
             kind: 'pr',
             identity: pr,
@@ -22641,8 +22792,8 @@ export function createScheduler(deps) {
      */
     function readDelivery(attempt) {
       return attempt.quickfix_lane
-        ? readHubEvidence(workspace, attempt, false, true)
-        : readHubEvidence(workspace, attempt, true);
+        ? readHubEvidence(workspace, attempt, { strict: true })
+        : readHubEvidence(workspace, attempt, { recorded_only: true });
     }
     /** @returns {{ attempt: Attempt }|PrRecheckResult} */
     function current() {
@@ -23442,9 +23593,8 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {Attempt} attempt
    * @param {import('./tmux-launcher.js').PaneRow|null} row
-   * @param {any} exit
    */
-  function completedCodexPr(workspace, attempt, row, exit) {
+  function completedCodexPr(workspace, attempt, row) {
     const { attempt_id, session_id } = attempt;
     if (
       attempt.runner !== 'codex' ||
@@ -23452,13 +23602,12 @@ export function createScheduler(deps) {
       !session_id ||
       attempt.leaf_limit_question ||
       hasRunningHubChild(workspace, attempt) ||
-      (!exit && row?.agent_running !== '1') ||
-      (row &&
-        (row.attempt_id !== attempt_id ||
-          row.session_id !== session_id ||
-          row.pane !== attempt.interactive?.pane_id ||
-          row.running_known === false ||
-          !['', 'done', 'answer'].includes(row.agent_attention)))
+      row?.agent_running !== '1' ||
+      row.attempt_id !== attempt_id ||
+      row.session_id !== session_id ||
+      row.pane !== attempt.interactive?.pane_id ||
+      row.running_known === false ||
+      !['', 'done', 'answer'].includes(row.agent_attention)
     ) {
       return null;
     }
@@ -23479,11 +23628,7 @@ export function createScheduler(deps) {
         : !hubRecordAbsent(dir, 'conversation.json')) ||
       !hubRecordAbsent(dir, 'stop.json') ||
       !hubRecordAbsent(dir, 'gone.json') ||
-      (exit
-        ? !matchesHubBootstrap(exit, owner) ||
-          JSON.stringify(readHubRecord(dir, 'exit.json', attempt_id)) !==
-            JSON.stringify(exit)
-        : !hubRecordAbsent(dir, 'exit.json'))
+      !hubRecordAbsent(dir, 'exit.json')
     ) {
       return null;
     }
@@ -23515,9 +23660,8 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {Attempt} attempt
    * @param {import('./tmux-launcher.js').PaneRow|null} row
-   * @param {any} [exit]
    */
-  async function observeAutomaticResult(workspace, attempt, row, exit = null) {
+  async function observeAutomaticResult(workspace, attempt, row) {
     const { attempt_id, bead_id } = attempt;
     const dir = hubAttemptDirectory(workspace, attempt_id);
     const current = () => {
@@ -23536,18 +23680,19 @@ export function createScheduler(deps) {
         !launching_children.has(attempt_id) &&
         !discardActive(q, a) &&
         !settling.has(attempt_id) &&
-        !(
-          exit
-            ? ['stop.json', 'gone.json']
-            : ['stop.json', 'exit.json', 'gone.json']
-        ).some((f) => readHubRecord(dir, f, attempt_id))
+        !['stop.json', 'exit.json', 'gone.json'].some((f) =>
+          readHubRecord(dir, f, attempt_id)
+        )
         ? a
         : null;
     };
     /** @param {Attempt} a */
     async function observeEvidence(a) {
       try {
-        return await readHubEvidence(workspace, a, !!completed, true);
+        return await readHubEvidence(workspace, a, {
+          recorded_only: !!completed,
+          strict: true
+        });
       } catch (err) {
         log('hub result lookup failed for %s: %o', attempt_id, err);
         return undefined;
@@ -23569,7 +23714,7 @@ export function createScheduler(deps) {
     /** @param {Attempt} subject */
     function unconfirmedActivity(subject) {
       if (completed) {
-        const checked = completedCodexPr(workspace, subject, row, exit);
+        const checked = completedCodexPr(workspace, subject, row);
         return checked?.key === completed.key ? completed.at : null;
       }
       return idleActivityAt(workspace, subject, row);
@@ -23652,16 +23797,10 @@ export function createScheduler(deps) {
     if (!a) {
       return;
     }
-    if (!exit && (await observeLeafLimitQuestion(workspace, a, row))) {
+    if (await observeLeafLimitQuestion(workspace, a, row)) {
       return;
     }
-    const completed =
-      exit || row?.agent_running === '1'
-        ? completedCodexPr(workspace, a, row, exit)
-        : null;
-    if (exit && !completed) {
-      return;
-    }
+    const completed = completedCodexPr(workspace, a, row);
     const grace = claudeContinuationIdle(workspace, a, row);
     const candidate = completed
       ? null
@@ -23754,20 +23893,12 @@ export function createScheduler(deps) {
           return;
         }
         const checked_row = sessionLaneWindowRow(listing.rows, latest);
-        if (completed) {
-          if (
-            (!checked_row &&
-              listing.rows.some(
-                (p) => p.pane === owner.pane_id || p.attempt_id === attempt_id
-              )) ||
-            completedCodexPr(workspace, latest, checked_row, exit)?.key !==
-              completed.key
-          ) {
-            return;
-          }
-          if (exit) {
-            return verified;
-          }
+        if (
+          completed &&
+          completedCodexPr(workspace, latest, checked_row)?.key !==
+            completed.key
+        ) {
+          return;
         }
         if (
           verified?.resumed_publication &&
@@ -24933,15 +25064,53 @@ export function createScheduler(deps) {
   }
 
   /**
+   * A PID and a group number can both be reused after boot. Allow for
+   * whole-second process timestamps and small clock adjustments at boot.
+   *
+   * @param {number} started_at
+   */
+  function predatesBoot(started_at) {
+    try {
+      const uptime = os.uptime();
+      return (
+        started_at > 0 &&
+        Number.isFinite(uptime) &&
+        uptime > 0 &&
+        started_at + PID_START_TOLERANCE_MS < now() - uptime * 1000
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * @param {Record<string, any>} owner
    */
   function originalHubProcessHold(owner) {
+    if (
+      !Number.isInteger(owner.bootstrap_pid) ||
+      owner.bootstrap_pid <= 0 ||
+      !Number.isInteger(owner.pane_group) ||
+      owner.pane_group <= 0 ||
+      !Number.isFinite(owner.bootstrap_started_at) ||
+      owner.bootstrap_started_at <= 0
+    ) {
+      return 'query_failed';
+    }
+    if (predatesBoot(owner.bootstrap_started_at)) {
+      return null;
+    }
     const group = processGroupAlive(owner.pane_group);
     if (group === true) {
       return 'original_alive';
     }
     const original = inspectProcess(owner.bootstrap_pid);
-    if (group !== false || !original?.ok) {
+    if (
+      group !== false ||
+      !original?.ok ||
+      typeof original.alive !== 'boolean' ||
+      (original.alive && !Number.isFinite(original.started_at))
+    ) {
       return 'query_failed';
     }
     if (original.alive && original.started_at === owner.bootstrap_started_at) {
@@ -25236,6 +25405,7 @@ export function createScheduler(deps) {
       !owner ||
       owner.bead_id !== attempt.bead_id ||
       (mode !== 'manual' &&
+        !exit?.restored &&
         attempt.interactive?.pane_id &&
         owner.pane_id !== attempt.interactive.pane_id)
     ) {
@@ -25268,6 +25438,26 @@ export function createScheduler(deps) {
         });
       }
       return { ok: false, reason: 'hub_runner_stopping' };
+    }
+    if (
+      !exit_receipt &&
+      (exit.restored === true || predatesBoot(owner.bootstrap_started_at))
+    ) {
+      // A restored pane has no bootstrap to release. The Worker has no
+      // authority to reclaim the conversation now running behind its marker.
+      if (
+        !matchesHubBootstrap(exit, owner) ||
+        originalHubProcessHold(owner) !== null
+      ) {
+        return { ok: false, reason: 'hub_owner_unconfirmed' };
+      }
+      return recordHubWindowClosed(
+        workspace,
+        attempt,
+        pane_id,
+        automatic,
+        exit.restored === true
+      );
     }
     if (!readHubRecord(dir, 'release.json', attempt_id)) {
       writeHubRecord(dir, 'release.json', { attempt_id });
@@ -25341,17 +25531,32 @@ export function createScheduler(deps) {
         return reclaimed;
       }
     }
-    const key = attempt.bead_id + ':' + SESSION_LANE_KIND;
-    if (
-      deps.store.snapshot(workspace).interactive_sessions[key]?.attempt_id ===
-      attempt_id
-    ) {
-      deps.store.removeInteractiveSession(workspace, key);
-    }
+    return recordHubWindowClosed(workspace, attempt, pane, automatic, false);
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {string} pane
+   * @param {boolean} automatic
+   * @param {boolean} restored
+   */
+  function recordHubWindowClosed(
+    workspace,
+    attempt,
+    pane,
+    automatic,
+    restored
+  ) {
+    const { attempt_id } = attempt;
+    removeRetainedRecord(workspace, attempt);
     const result = deps.store.updateAttempt(workspace, {
       attempt_id,
       patch: {
         hub_phase: 'closed',
+        ...(restored && attempt.status !== 'done'
+          ? { restored_window: /** @type {const} */ ('pending') }
+          : {}),
         interactive: {
           pane_id: pane,
           tmux_window: null,
@@ -25372,6 +25577,59 @@ export function createScheduler(deps) {
       }
     }
     return { ok: result.ok, reason: result.reason };
+  }
+
+  /**
+   * Only reopening the conversation waits. A failed listing cannot prove that
+   * the old marker disappeared, and must not reset an earlier notification.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {import('./tmux-launcher.js').PaneRow[]|null} [rows]
+   */
+  async function restoredWindowBlocks(workspace, attempt, rows) {
+    const { attempt_id, bead_id } = attempt;
+    if (rows === undefined) {
+      try {
+        const listing = await deps.interactiveLauncher?.listPanesExtended(
+          SESSION_LANE_PANE_MARKER,
+          true
+        );
+        rows = listing?.ok ? listing.rows : null;
+      } catch (err) {
+        log('restored window listing failed for %s: %o', attempt_id, err);
+        rows = null;
+      }
+    }
+    const current = deps.store.snapshot(workspace).attempts[attempt_id];
+    if (!current?.restored_window) {
+      return false;
+    }
+    const marker = rows?.find(
+      (row) => row.dead === '0' && row.attempt_id === attempt_id
+    );
+    const state = rows
+      ? marker
+        ? 'blocked'
+        : undefined
+      : current.restored_window === 'blocked'
+        ? 'blocked'
+        : 'unconfirmed';
+    if (state !== current.restored_window) {
+      if (
+        !deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: { restored_window: state }
+        }).ok
+      ) {
+        return true;
+      }
+      notifyChanged(workspace);
+      if (marker) {
+        notifyLifecycle('restoredWindow', { bead_id, pane_id: marker.pane });
+      }
+    }
+    return state !== undefined;
   }
 
   /**
@@ -26169,6 +26427,10 @@ export function createScheduler(deps) {
     } catch {
       log('session activity unavailable');
     }
+    const restored = Object.values(hub_queue.attempts).filter(
+      (attempt) =>
+        attempt.restored_window && attempt.restored_window !== 'pending'
+    );
     const hub_targets = Object.values(hub_queue.attempts).filter(
       (attempt) =>
         hubWindowPending(attempt) ||
@@ -26196,10 +26458,15 @@ export function createScheduler(deps) {
       launcher.listPanesExtended(RESOLVE_PANE_MARKER),
       launcher.listPanesExtended(INQUIRY_PANE_MARKER),
       launcher.listPanesExtended(EXTERNAL_RESUME_PANE_MARKER),
-      launcher.listPanesExtended(
-        SESSION_LANE_PANE_MARKER,
-        hub_targets.length > 0
-      ),
+      launcher
+        .listPanesExtended(
+          SESSION_LANE_PANE_MARKER,
+          hub_targets.length > 0 || restored.length > 0
+        )
+        .catch((error) => ({
+          ok: /** @type {const} */ (false),
+          error: String(error)
+        })),
       launcher.listPanesExtended(SPEC_AUTHORING_PANE_MARKER)
     ]);
     const partial =
@@ -26209,6 +26476,35 @@ export function createScheduler(deps) {
       !session_lane_panes.ok ||
       !spec_authoring_panes.ok;
     if (session_lane_panes.ok) {
+      let retry = false;
+      let resume = false;
+      for (const attempt of restored) {
+        try {
+          if (
+            !(await restoredWindowBlocks(
+              workspace,
+              attempt,
+              session_lane_panes.rows
+            ))
+          ) {
+            retry ||= attempt.status === 'retry_wait';
+            resume ||=
+              !!hub_queue.attempt_failure_resumes[attempt.bead_id]?.reservation;
+          }
+        } catch (err) {
+          log('restored pane check failed for %s: %o', attempt.attempt_id, err);
+        }
+      }
+      if (retry) {
+        await runDueRetries(workspace).catch((err) =>
+          log('restored window retry failed: %o', err)
+        );
+      }
+      if (resume) {
+        await tick(workspace).catch((err) =>
+          log('restored window resume failed: %o', err)
+        );
+      }
       for (const [key, record] of Object.entries(records)) {
         if (
           record.kind !== SESSION_LANE_KIND ||
@@ -35889,6 +36185,13 @@ export function createScheduler(deps) {
   async function resumeAttempt(workspace, attempt_id, continuation = {}) {
     const initial = deps.store.snapshot(workspace);
     const subject = initial.attempts[attempt_id];
+    // Check before a person's click can clear an automatic reservation.
+    if (
+      subject?.restored_window &&
+      (await restoredWindowBlocks(workspace, subject))
+    ) {
+      return { ok: false, reason: PRIOR_WINDOW_ACTIVE };
+    }
     const worker_override = continuation.exec_override?.exec === 'worker';
     if (
       subject &&
@@ -37147,6 +37450,12 @@ export function createScheduler(deps) {
     }
     if (held && !hasRoom()) {
       return waitForRoom();
+    }
+    if (
+      prior.restored_window &&
+      (await restoredWindowBlocks(workspace, prior))
+    ) {
+      return refuse(PRIOR_WINDOW_ACTIVE, true);
     }
     const inquiry = deps.directionInquiry;
     if (
@@ -43540,6 +43849,12 @@ export function createScheduler(deps) {
       ? failureResumeLaunchFence(workspace, prior, reservation)
       : 'attempt_not_found';
     try {
+      if (
+        prior?.restored_window &&
+        (await restoredWindowBlocks(workspace, prior))
+      ) {
+        return;
+      }
       if (reason === null) {
         reason = await checkFailureResumeLaunch(workspace, prior, reservation);
       }
@@ -44186,7 +44501,21 @@ export function createScheduler(deps) {
       log('retry timer arm failed for %s: %o', workspace, err);
       return;
     }
-    const earliest = earliestRetryAt(state);
+    // An overdue rung behind a restored marker wakes on the next listing.
+    // Preserve its original deadline without repeatedly firing a zero timer.
+    const waiting = new Set(
+      Object.values(deps.store.snapshot(workspace).attempts)
+        .filter(
+          (a) =>
+            a.status === 'retry_wait' &&
+            a.restored_window &&
+            a.restored_window !== 'pending'
+        )
+        .map((a) => a.bead_id)
+    );
+    const earliest = earliestRetryAt({
+      lineages: state.lineages.filter(({ bead_id }) => !waiting.has(bead_id))
+    });
     if (earliest === null) {
       return;
     }
@@ -44589,6 +44918,13 @@ export function createScheduler(deps) {
     let dispatched = false;
     for (const lineage of dueRetries(state, at)) {
       const bead_id = lineage.bead_id;
+      const latest_attempt = latestImplementationAttempt(q, bead_id);
+      if (
+        latest_attempt?.restored_window &&
+        (await restoredWindowBlocks(workspace, latest_attempt))
+      ) {
+        continue;
+      }
       if (
         claimed.has(bead_id) ||
         active.has(bead_id) ||
@@ -44621,7 +44957,6 @@ export function createScheduler(deps) {
       // ready, bd snapshot failure, worktree residue, lane refusal), and
       // marking the lineage dispatched before that would burn the retry with
       // nothing to show for it — the ladder would silently stop climbing.
-      const latest_attempt = latestImplementationAttempt(q, bead_id);
       const before_attempt_id = latest_attempt?.attempt_id ?? null;
       if (latest_attempt?.conflict_resolution) {
         const entry = q.merge_queue.find(

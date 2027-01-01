@@ -26,6 +26,8 @@ export const RUNNER_MISMATCH_SENTENCE =
   '실행기가 바뀌어 이전 대화를 이어갈 수 없습니다. 작업 파일은 그대로 유지됩니다.';
 
 const CHECK_WINDOW = '이전 창을 직접 확인하고 닫아 주세요.';
+export const RESTORED_WINDOW_SENTENCE =
+  '같은 대화가 열려 있어 기다리고 있습니다. 복원된 창을 닫아 주세요.';
 const FINISH_WINDOW_WORK = '작업 중이면 마친 뒤 이전 창을 닫아 주세요.';
 const PRIOR_WINDOW_HOLDS = new Map([
   [

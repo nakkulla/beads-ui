@@ -377,12 +377,17 @@ test.each(/** @type {const} */ (['worker-queue', 'monitor-pipeline']))(
           continuity: { phase: 'paused', slot: false }
         }
       },
-      { bead_id: 'UI-4', status: 'failed' },
+      {
+        bead_id: 'UI-4',
+        status: 'failed',
+        facts: { restored_window: 'blocked' }
+      },
       {
         bead_id: 'UI-9',
         status: 'running',
         facts: {
           runner: 'codex',
+          hub_unconfirmed: true,
           result_unconfirmed_notified: true,
           verify_repair: true,
           pr_url

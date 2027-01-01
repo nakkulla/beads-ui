@@ -9920,7 +9920,28 @@ describe('점유 행 배지 (UI-ey6v §3.2)', () => {
     };
   }
 
+  test.each(['retry_wait', 'failed'])(
+    'shows why a restored window holds a %s attempt on its card',
+    (status) => {
+      const attempts = attemptOf({
+        status,
+        cause: 'session_failed:session_exited',
+        restored_window: 'blocked',
+        retry: { attempts: 1, max: 3, next_at: 5000 },
+        attempt_failure_resume_pending: status === 'failed'
+      });
+      const lanes = buildLanes([workspace({ attempts })], [state()]);
+      const host = document.createElement('div');
+
+      render(runningTile(runningTileInput(lanes.running[0]), 5000), host);
+
+      expect(host.textContent).toContain('복원된 창을 닫아 주세요');
+      expect(lanes.running[0].run_state).toBe(status);
+    }
+  );
+
   test.each([
+    ['hub_unconfirmed', '세션 연결 확인 필요'],
     ['session_unconfirmed', '세션 연결 확인 필요'],
     ['result_unconfirmed_notified', '결과 확인 필요']
   ])(

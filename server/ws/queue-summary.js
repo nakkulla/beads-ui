@@ -78,6 +78,8 @@ const ACTIVE_FIELDS = [
   'control',
   'hub_handoff_accounts',
   'session_unconfirmed',
+  'hub_unconfirmed',
+  'restored_window',
   'result_unconfirmed_notified',
   'verify_repair',
   'pr_url',

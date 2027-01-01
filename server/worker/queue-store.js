@@ -282,6 +282,9 @@
  * @property {{ awaiting_user: string|null, blockers: string[] }} [hub_initial_wait]
  * @property {import('./hub-delivery.js').InitialDelivery} [hub_initial_delivery]
  * @property {true} [session_unconfirmed]
+ * @property {number} [hub_unconfirmed_since]
+ * @property {true} [hub_unconfirmed]
+ * @property {'pending'|'unconfirmed'|'blocked'} [restored_window] - The old marker must disappear before reopening the conversation.
  * @property {number|null} [session_conflict_since]
  * @property {number|null} [result_unconfirmed_since]
  * @property {boolean} [result_unconfirmed_notified]
@@ -7117,6 +7120,24 @@ export function makeAttempt(fields) {
       typeof fields.hub_initial_wait.awaiting_user === 'string') &&
     Array.isArray(fields.hub_initial_wait.blockers)
       ? { hub_initial_wait: fields.hub_initial_wait }
+      : {}),
+    ...(fields.transport === 'hub' &&
+    fields.status === 'running' &&
+    fields.hub_phase !== 'closed' &&
+    Number.isFinite(fields.hub_unconfirmed_since)
+      ? {
+          hub_unconfirmed_since: fields.hub_unconfirmed_since,
+          ...(fields.hub_unconfirmed === true
+            ? { hub_unconfirmed: /** @type {const} */ (true) }
+            : {})
+        }
+      : {}),
+    ...(fields.transport === 'hub' &&
+    fields.hub_phase === 'closed' &&
+    (fields.restored_window === 'pending' ||
+      fields.restored_window === 'unconfirmed' ||
+      fields.restored_window === 'blocked')
+      ? { restored_window: fields.restored_window }
       : {}),
     ...(fields.status === 'running' &&
     fields.runner === 'codex' &&
