@@ -12,6 +12,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import { adviseWording } from '../../server/worker/advisory-check.js';
 import { resolveRepoOps } from '../../server/worker/repo-ops-resolver.js';
 import { RECORD_DISCORD, opsCalls } from '../../test/ops-sender.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
@@ -715,6 +716,7 @@ fi`,
     const env = fixture({
       npm_body: `if [ "$1" = test ]; then
   for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo "warning: retried: $i"; done
+  echo "warning: baseline: old"
 fi`,
       discord_body: 'printf "%s\\n" "$9" >> "$CALL_LOG"'
     });
@@ -722,11 +724,12 @@ fi`,
     const result = run(env);
 
     expect(result.status, result.stderr).toBe(0);
-    expect(
-      calls(env)
-        .filter((line) => line.startsWith('무슨 일 · '))
-        .slice(-2)
-    ).toEqual(['무슨 일 · retried: 10', '무슨 일 · 2 more in the log']);
+    const notices = calls(env).filter((line) => line.startsWith('무슨 일 · '));
+    expect(notices[0]).toBe('무슨 일 · baseline: old');
+    expect(notices.slice(-2)).toEqual([
+      '무슨 일 · retried: 9',
+      '무슨 일 · 3 more in the log'
+    ]);
   });
 
   test('keeps the output of the suite in its log', () => {
@@ -901,24 +904,26 @@ describe('repo-ops/config.toml verify declaration', () => {
   }
 
   test('links the GitHub Actions instructions to an accepted decision in the active index', () => {
-    const directory = path.join(REPO_ROOT, 'docs', 'adr');
-    const index = fs.readFileSync(path.join(directory, 'README.md'), 'utf8');
-    const active =
-      index.split('## 현재 유효한 결정')[1]?.split('\n## ')[0] || '';
+    adviseWording('AGENTS.md GitHub Actions decision', () => {
+      const directory = path.join(REPO_ROOT, 'docs', 'adr');
+      const index = fs.readFileSync(path.join(directory, 'README.md'), 'utf8');
+      const active =
+        index.split('## 현재 유효한 결정')[1]?.split('\n## ')[0] || '';
 
-    const id = /\bADR (UI-[a-z0-9-]+)\b/u.exec(actionInstructions())?.[1];
-    const row = active
-      .split('\n')
-      .find((line) => line.split('|')[1]?.trim() === id);
-    const file = /\]\(([^/)]+\.md)\)/u.exec(row || '')?.[1];
+      const id = /\bADR (UI-[a-z0-9-]+)\b/u.exec(actionInstructions())?.[1];
+      const row = active
+        .split('\n')
+        .find((line) => line.split('|')[1]?.trim() === id);
+      const file = /\]\(([^/)]+\.md)\)/u.exec(row || '')?.[1];
 
-    expect(id).toBeTruthy();
-    expect(file).toBeTruthy();
-    const decision = fs
-      .readFileSync(path.join(directory, file || ''), 'utf8')
-      .split('\n---')[0];
-    expect(/^id:\s*['"]?([\w-]+)['"]?\s*$/mu.exec(decision)?.[1]).toBe(id);
-    expect(decision).toMatch(/^status:\s*['"]?accepted['"]?\s*$/mu);
+      expect(id).toBeTruthy();
+      expect(file).toBeTruthy();
+      const decision = fs
+        .readFileSync(path.join(directory, file || ''), 'utf8')
+        .split('\n---')[0];
+      expect(/^id:\s*['"]?([\w-]+)['"]?\s*$/mu.exec(decision)?.[1]).toBe(id);
+      expect(decision).toMatch(/^status:\s*['"]?accepted['"]?\s*$/mu);
+    });
   });
 
   test('names the declared verification script in the GitHub Actions instructions', async () => {
@@ -928,11 +933,13 @@ describe('repo-ops/config.toml verify declaration', () => {
       gitRun
     });
 
-    const script = /`\[verify\]`\s*\(`([^`]+)`\)/u.exec(
-      actionInstructions()
-    )?.[1];
+    adviseWording('AGENTS.md GitHub Actions verification script', () => {
+      const script = /`\[verify\]`\s*\(`([^`]+)`\)/u.exec(
+        actionInstructions()
+      )?.[1];
 
-    expect(script).toBe(path.relative(REPO_ROOT, ADAPTER));
-    expect(script).toBe(resolved.verify?.script);
+      expect(script).toBe(path.relative(REPO_ROOT, ADAPTER));
+      expect(script).toBe(resolved.verify?.script);
+    });
   });
 });

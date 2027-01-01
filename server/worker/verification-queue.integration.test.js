@@ -2406,6 +2406,10 @@ test.each([
         rerun: {
           version: 1,
           failed: broken ? ['d.test.js'] : [],
+          baseline: [],
+          warnings: expect.arrayContaining([
+            'warnings: 2 (retried=2 baseline=0 advisory=0)'
+          ]),
           retried: ['b.test.js', 'c.test.js'],
           final: broken,
           ...(broken ? { run_failures: { full: failure, alone: failure } } : {})
@@ -3835,22 +3839,124 @@ test('returns a Worker to its implementation after its shared check passed a sec
 }, 60000);
 
 /**
+ * Put the declaration on the remote base before preparing a new candidate.
+ *
+ * @param {Awaited<ReturnType<typeof isolated>>} fixture
+ */
+function declareFailure({ repo, git }) {
+  fs.mkdirSync(path.join(repo, 'scripts'));
+  fs.writeFileSync(
+    path.join(repo, 'scripts/verification-inputs.json'),
+    JSON.stringify({
+      version: 1,
+      common: ['package.json'],
+      tests: { 'old.test.js': ['input'] }
+    })
+  );
+  fs.writeFileSync(path.join(repo, 'old.test.js'), '');
+  fs.writeFileSync(path.join(repo, '.gitignore'), 'node_modules/\n');
+  git('add', '.');
+  git('commit', '-m', 'base with known failure');
+  git('push', 'origin', 'HEAD:main');
+}
+
+/**
+ * @param {string} home
+ * @param {string} repo
+ */
+function failOnBoth(home, repo) {
+  fs.mkdirSync(path.join(repo, 'node_modules'));
+  const run = `const file = process.env.VERIFICATION_MODULES_FILE;
+    const record=JSON.parse(fs.readFileSync(file,'utf8'));
+    for(const item of record.modules){
+      item.file=process.cwd()+'/'+item.file.split('/').at(-1);
+      item.errors=[{test:'case',message:'same',diff:'same diff'}];
+    }
+    record.advisories=['warning: advisory: fixture'];
+    fs.writeFileSync(file,JSON.stringify(record));
+    console.log('fixture');`;
+  planVitest(home, repo, [
+    {
+      exit: 1,
+      states: { 'old.test.js': 'failed', 'other.test.js': 'passed' },
+      run
+    },
+    { exit: 1, states: { 'old.test.js': 'failed' }, run },
+    { exit: 1, states: { 'old.test.js': 'failed' }, run }
+  ]);
+}
+
+test.skipIf(!rounds_supported).each([false, true])(
+  'binds the baseline to a Worker round (shared=%s)',
+  async (shared) => {
+    const fixture = await isolated('beads-ui', INSTALLED);
+    declareFailure(fixture);
+    failOnBoth(fixture.home, fixture.repo);
+    fs.writeFileSync(path.join(fixture.repo, 'change'), 'new');
+    fixture.git('add', 'change');
+    const { launch, home } = await approvedCheck(
+      'attempt-round',
+      shared,
+      {},
+      fixture
+    );
+
+    const result = launch();
+
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.stdout).toContain('warning: baseline: old.test.js');
+    expect(runCount(home)).toBe(3);
+  },
+  40000
+);
+
+test.each([false, true])(
+  'keeps a failure outside a bound round (base=%s)',
+  async (with_base) => {
+    const fixture = await isolated('beads-ui', INSTALLED);
+    declareFailure(fixture);
+    failOnBoth(fixture.home, fixture.repo);
+    fs.writeFileSync(path.join(fixture.repo, 'change'), 'new');
+    const request = fixture.quick(1);
+
+    const exit = fixture.check({
+      ...request,
+      // The host takes a target only together with its base.
+      ...(with_base
+        ? {}
+        : { base_sha: undefined, remote: undefined, branch: undefined })
+    });
+
+    expect(exit).toBe(1);
+    expect(runCount(fixture.home)).toBe(2);
+  },
+  30000
+);
+
+/**
  * Run the checks of one approved PR through the installed host, taking its
  * landing turn as often as a test needs.
+ *
+ * @param {boolean} [with_failure]
  */
-async function landing() {
+async function landing(with_failure = false) {
   const { createLandingTurns, operationTurn, operationContext, LandingIssue } =
     await import('./verification-turns.js');
   const { digest, privateRecord, savePrivate } =
     await import('./verification-queue.js');
-  const { home, env, git, host, repo, candidate, tip } = await isolated(
-    'beads-ui',
-    INSTALLED
-  );
+  const fixture = await isolated('beads-ui', INSTALLED);
+  if (with_failure) {
+    declareFailure(fixture);
+  }
+  const { home, env, git, host, repo, candidate, tip } = fixture;
   const checkout = path.join(home, 'verification');
   const target = candidate(1);
   git('worktree', 'add', '--detach', checkout, target.base_sha);
-  const tree = git('write-tree');
+  if (with_failure) {
+    fs.writeFileSync(path.join(checkout, 'change'), 'squashed');
+    git('-C', checkout, 'add', 'change');
+  }
+  const tree = git('-C', checkout, 'write-tree');
   const clock = { now: Date.now, sleep: async () => {} };
   /** @param {Record<string,unknown>} [extra] */
   const acquire = (extra = {}) =>
@@ -3870,7 +3976,7 @@ async function landing() {
    */
   function start(file, request_id, kind, options) {
     const command = ['vitest', kind === 'test' ? 'run' : kind, ...options];
-    return spawnSync(process.execPath, [RUNNER, kind, ...command], {
+    const result = spawnSync(process.execPath, [RUNNER, kind, ...command], {
       cwd: checkout,
       env: {
         ...env,
@@ -3884,7 +3990,9 @@ async function landing() {
       },
       encoding: 'utf8',
       timeout: 20000
-    }).status;
+    });
+    output.push(result.stdout);
+    return result.status;
   }
   /**
    * @param {string} id
@@ -3984,8 +4092,15 @@ async function landing() {
       }
     );
   }
-  planVitest(home, checkout, Array(4).fill({ exit: 0 }));
+  /** @type {string[]} */
+  const output = [];
+  if (with_failure) {
+    failOnBoth(home, checkout);
+  } else {
+    planVitest(home, checkout, Array(4).fill({ exit: 0 }));
+  }
   return {
+    output,
     home,
     host,
     checkout,
@@ -4048,7 +4163,7 @@ test('lands on a turn acquired again without running its finished checks again',
 }, 60000);
 
 test('reuses finished PR checks after the turn is lost twice', async () => {
-  const { home, take, lose } = await landing();
+  const { home, take, lose, output } = await landing();
   const first = await take('one');
   first.run('typecheck');
   first.run('test');
@@ -4058,6 +4173,10 @@ test('reuses finished PR checks after the turn is lost twice', async () => {
   const third = await take('three');
 
   expect([third.run('typecheck'), third.run('test')]).toEqual([0, 0]);
+  expect(output.at(-2)).not.toContain('warning items unavailable');
+  expect(output.at(-1)).toContain(
+    'verification: warn: warning items unavailable'
+  );
   expect(runCount(home)).toBe(2);
 }, 60000);
 
@@ -4141,7 +4260,7 @@ test.each(['reporter', 'maxWorkers'])(
 );
 
 test('reuses a finished full PR check whose result was never confirmed', async () => {
-  const { home, take, lose } = await landing();
+  const { home, host, take, lose, output, target } = await landing(true);
   frontHost(
     home,
     `if sys.argv[1:3] == ['queue', 'result'] and (home / 'unconfirmed').exists():
@@ -4155,13 +4274,23 @@ test('reuses a finished full PR check whose result was never confirmed', async (
   await lose(first.turn);
 
   const second = await take('two');
+  const before = (await host.history()).warning_items;
   const again = second.run('test');
 
   expect(missed).toBe(125);
   expect(finished).toMatchObject({ state: 'finished', exit: 0 });
   expect(finished.confirmed_ms ?? null).toBeNull();
   expect(again).toBe(0);
-  expect(runCount(home)).toBe(1);
+  expect(runCount(home)).toBe(3);
+  expect(output.at(-1)).toContain(
+    [
+      'warnings: 2 (retried=0 baseline=1 advisory=1)',
+      'warning: baseline: old.test.js fails the same way on base ' +
+        target.base_sha.slice(0, 12),
+      'warning: advisory: fixture'
+    ].join('\n')
+  );
+  expect((await host.history()).warning_items).toEqual(before);
 }, 60000);
 
 test('drops a finished short PR check whose result was never confirmed', async () => {

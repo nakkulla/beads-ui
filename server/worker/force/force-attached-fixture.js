@@ -30,7 +30,7 @@ import { createForceHandler } from './handler.js';
 /**
  * The state of one Bead `bd` would report.
  *
- * @typedef {{ status?: string, ready?: boolean, blocked?: boolean, metadata?: Record<string, any>, labels?: string[], route?: string|null, spec_id?: string, deps?: any[] }} FakeBead
+ * @typedef {{ status?: string, close_reason?: string, ready?: boolean, blocked?: boolean, metadata?: Record<string, any>, labels?: string[], route?: string|null, spec_id?: string, deps?: any[] }} FakeBead
  */
 
 const OK = { code: 0, stdout: '', stderr: '' };
@@ -175,8 +175,17 @@ export function createAttachedForceFixture(input = {}) {
       };
     },
     readStatus: async (/** @type {string} */ id) => beadOf(id).status,
+    async closeAfterLanding(
+      /** @type {string} */ id,
+      /** @type {string} */ kind,
+      /** @type {string} */ sha
+    ) {
+      await this.setStatus(id, 'closed');
+      beadOf(id).close_reason = kind + ': ' + sha;
+    },
     async setStatus(/** @type {string} */ id, /** @type {string} */ status) {
       beadOf(id).status = status;
+      delete beadOf(id).close_reason;
     },
     readMetadata: async (
       /** @type {string} */ id,

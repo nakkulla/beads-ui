@@ -7945,6 +7945,45 @@ describe('same-session conversation return (UI-nuwy)', () => {
     );
 
     test.each([
+      { kind: /** @type {const} */ ('merged'), require_merge: false },
+      { kind: /** @type {const} */ ('landed'), require_merge: false },
+      { kind: /** @type {const} */ ('landed'), require_merge: true }
+    ])(
+      '교체된 선행의 실제 종료 사유로 복귀를 판정한다 · $kind, merge_sha=$require_merge',
+      async ({ kind, require_merge }) => {
+        const env = require_merge
+          ? await prepare(
+              'user',
+              '주 브랜치 반영',
+              false,
+              gitEvidence(),
+              undefined,
+              { kind: 'merge', branch, sha: 'merge_sha' }
+            )
+          : await prepare();
+        await replacePrerequisites(env, {
+          status: 'resolved',
+          close_reason: undefined
+        });
+        const adapter = createBdMetadata({
+          requireCapability: async () => ({ ok: true }),
+          runJson: /** @type {any} */ (async () => ({ ok: true, data: [] })),
+          run: async (args) => {
+            expect(args.slice(0, 2)).toEqual(['close', next]);
+            env.bd.statuses[next] = env.config[next].status = 'closed';
+            env.config[next].close_reason = args[args.indexOf('--reason') + 1];
+            return { code: 0, stdout: '', stderr: '' };
+          }
+        });
+
+        await adapter.closeAfterLanding(next, kind, commit);
+        await env.complete();
+
+        expect(env.runner.spawnOrder).toEqual(require_merge ? [id] : [id, id]);
+      }
+    );
+
+    test.each([
       ['없으면', undefined],
       ['공백이면', '  \n']
     ])(
@@ -73055,6 +73094,9 @@ describe('scheduler quick_fix deployment continuation', () => {
     const notify = { attemptFailed: vi.fn(), needsHuman: vi.fn() };
     let status = 'resolved';
     const bd = {
+      async closeAfterLanding(/** @type {string} */ id) {
+        await this.setStatus(id, 'closed');
+      },
       readIssue: async () => ({ status }),
       readStatus: async () => status,
       readMetadata: async (

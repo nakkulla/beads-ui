@@ -88,6 +88,7 @@ const DELIVERY_METADATA_KEYS = Object.freeze([
  *   unsetMetadata: (bead_id: string, key: string) => Promise<void>,
  *   readMetadata: (bead_id: string, key: string) => Promise<string|null>,
  *   setStatus: (bead_id: string, status: string) => Promise<void>,
+ *   closeAfterLanding: (bead_id:string, kind:'merged'|'landed', sha?:string|null) => Promise<void>,
  *   ensureWorkerClaim: (bead_id:string, actor:string,current?:()=>boolean,expected?:{updated_at:string}) => Promise<{claimed:true}|{claimed:false,reason:string}>,
  *   proveLegacyClaim: (id:string,actor:string,updated_at:string,start:number,end:number) => Promise<boolean>,
  *   releaseWorkerClaim: (bead_id:string, actor:string,current?:()=>boolean) => Promise<'released'|'not_held'|'unknown'>,
@@ -644,6 +645,41 @@ export function createBdMetadata(deps = {}) {
       if (r.code !== 0) {
         throw new Error(
           `bd dep add ${from_id} ${to_id} failed (${r.code}): ${(r.stderr || '').trim()}`
+        );
+      }
+    },
+
+    /**
+     * A reasoned close can also close a parent. Only use it when we know
+     * this issue has none. The landing caller owns readback and rollback.
+     *
+     * @param {string} bead_id
+     * @param {'merged'|'landed'} kind
+     * @param {string|null} [sha]
+     */
+    async closeAfterLanding(bead_id, kind, sha) {
+      if (!sha || !/^[0-9a-f]{40}$/i.test(sha)) {
+        return adapter.setStatus(bead_id, 'closed');
+      }
+      const deps = await adapter.listDeps(bead_id).catch(() => null);
+      if (
+        !deps ||
+        deps.some(
+          ({ dependency_type }) =>
+            typeof dependency_type !== 'string' ||
+            !dependency_type.trim() ||
+            dependency_type.trim() === 'parent-child'
+        )
+      ) {
+        return adapter.setStatus(bead_id, 'closed');
+      }
+      const result = await run(
+        ['close', bead_id, '--force', '--reason', kind + ': ' + sha],
+        opts
+      );
+      if (result.code !== 0) {
+        throw new Error(
+          `bd close ${bead_id} failed (${result.code}): ${result.stderr.trim()}`
         );
       }
     },

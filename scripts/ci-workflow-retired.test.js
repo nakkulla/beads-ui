@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, test } from 'vitest';
+import { adviseWording } from '../server/worker/advisory-check.js';
 
 const REPO_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const WORKFLOWS_DIR = path.join(REPO_ROOT, '.github', 'workflows');
@@ -24,8 +25,10 @@ describe('GitHub Actions retirement', () => {
   });
 
   test('states no vacuous-pass special case in AGENTS', () => {
-    const agents = fs.readFileSync(path.join(REPO_ROOT, 'AGENTS.md'), 'utf8');
+    adviseWording('AGENTS.md vacuous pass', () => {
+      const agents = fs.readFileSync(path.join(REPO_ROOT, 'AGENTS.md'), 'utf8');
 
-    expect(agents).not.toContain('vacuous pass');
+      expect(agents).not.toContain('vacuous pass');
+    });
   });
 });

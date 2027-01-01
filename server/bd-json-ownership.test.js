@@ -1,6 +1,7 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, test } from 'vitest';
+import { adviseWording } from './worker/advisory-check.js';
 
 const REPO_ROOT = path.join(import.meta.dirname, '..');
 const SCANNED_DIRS = ['server', 'scripts'];
@@ -220,16 +221,18 @@ describe('bd JSON ownership', () => {
   });
 
   test('every bd JSON consumer appears in the compatibility matrix document', () => {
-    const matrix = readFileSync(
-      path.join(REPO_ROOT, 'docs/bd-json-compatibility.md'),
-      'utf8'
-    );
-    const consumers = filesMatching(
-      /\brunBdJsonProjected\b|\bkvGetJson\b|\bkvSetJson\b/
-    ).filter((file) => file !== 'server/bd.js');
+    adviseWording('bd JSON compatibility matrix', () => {
+      const matrix = readFileSync(
+        path.join(REPO_ROOT, 'docs/bd-json-compatibility.md'),
+        'utf8'
+      );
+      const consumers = filesMatching(
+        /\brunBdJsonProjected\b|\bkvGetJson\b|\bkvSetJson\b/
+      ).filter((file) => file !== 'server/bd.js');
 
-    const undocumented = consumers.filter((file) => !matrix.includes(file));
+      const undocumented = consumers.filter((file) => !matrix.includes(file));
 
-    expect(undocumented).toEqual([]);
+      expect(undocumented).toEqual([]);
+    });
   });
 });

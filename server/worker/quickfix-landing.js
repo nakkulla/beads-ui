@@ -265,6 +265,7 @@ function cleanupBackupReceipt(value) {
  *     readIssue: (bead_id: string) => Promise<Record<string, any>>,
  *     readStatus: (bead_id: string) => Promise<string|null>,
  *     setStatus: (bead_id: string, status: string) => Promise<void>,
+ *     closeAfterLanding: ReturnType<typeof import('./bd-metadata.js').createBdMetadata>['closeAfterLanding'],
  *     readMetadata: (bead_id: string, key: string) => Promise<string|null>
  *   },
  *   gitRun: (args: string[], options: { cwd?: string }) => Promise<{ code: number, stdout: string, stderr: string }>,
@@ -1274,12 +1275,13 @@ export function createQuickfixLanding(deps) {
    * failure may have landed, so its caller restores `resolved` on failure.
    *
    * @param {string} bead_id
+   * @param {string|null} head_sha
    * @returns {Promise<{ ok: boolean, wrote: boolean }>}
    */
-  async function closeBead(bead_id) {
+  async function closeBead(bead_id, head_sha) {
     let wrote = false;
     try {
-      await deps.bd.setStatus(bead_id, 'closed');
+      await deps.bd.closeAfterLanding(bead_id, 'landed', head_sha);
       wrote = true;
       return { ok: (await deps.bd.readStatus(bead_id)) === 'closed', wrote };
     } catch (err) {
@@ -2248,7 +2250,7 @@ export function createQuickfixLanding(deps) {
       return { ok: true, pending: true };
     }
     markStep(attempt_id, 'parent_close', head_sha, landing_extra, bound);
-    const closed = await closeBead(bead_id);
+    const closed = await closeBead(bead_id, head_sha);
     if (!closed.ok) {
       if (closed.wrote) {
         await restoreResolved(bead_id);

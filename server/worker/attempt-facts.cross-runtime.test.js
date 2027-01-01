@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, test } from 'vitest';
+import { adviseWording } from './advisory-check.js';
 
 const DOTFILES_ROOT =
   process.env.DOTFILES_ROOT || path.join(os.homedir(), 'GitHub', 'dotfiles');
@@ -33,24 +34,28 @@ describeCrossRuntime('attempt stage-read reference headings', () => {
   test.each(HEADINGS)(
     'finds exactly one %s line across references',
     (heading) => {
-      const lines = fs
-        .readdirSync(REFERENCES)
-        .filter((file) => file.endsWith('.md'))
-        .flatMap((file) =>
-          fs.readFileSync(path.join(REFERENCES, file), 'utf8').split(/\r?\n/)
-        );
+      adviseWording('attempt reference: ' + heading, () => {
+        const lines = fs
+          .readdirSync(REFERENCES)
+          .filter((file) => file.endsWith('.md'))
+          .flatMap((file) =>
+            fs.readFileSync(path.join(REFERENCES, file), 'utf8').split(/\r?\n/)
+          );
 
-      const matches = lines.filter((line) => line === heading);
+        const matches = lines.filter((line) => line === heading);
 
-      expect(matches).toHaveLength(1);
+        expect(matches).toHaveLength(1);
+      });
     }
   );
 
   test('finds the whole-file unattended wait reference', () => {
-    const file = path.join(REFERENCES, 'unattended-waits.md');
+    adviseWording('unattended wait reference', () => {
+      const file = path.join(REFERENCES, 'unattended-waits.md');
 
-    const content = fs.readFileSync(file, 'utf8');
+      const content = fs.readFileSync(file, 'utf8');
 
-    expect(content.trim().length).toBeGreaterThan(0);
+      expect(content.trim().length).toBeGreaterThan(0);
+    });
   });
 });

@@ -373,6 +373,7 @@ function authoritativeMergeSha(pr) {
  *   activity?: ReturnType<typeof import('./activity-store.js').createActivityStore>,
  *   bd: {
  *     setStatus: (bead_id: string, status: string) => Promise<void>,
+ *     closeAfterLanding: ReturnType<typeof import('./bd-metadata.js').createBdMetadata>['closeAfterLanding'],
  *     readStatus: (bead_id: string) => Promise<string|null>,
  *     unsetMetadata: (bead_id: string, key: string) => Promise<void>,
  *     readMetadata: (bead_id: string, key: string) => Promise<string|null>,
@@ -2855,12 +2856,13 @@ export function createPrActions(deps) {
    * must still restore the status rather than assume nothing happened.
    *
    * @param {string} id
+   * @param {string|null} [merge_sha]
    * @returns {Promise<{ ok: boolean, wrote: boolean }>}
    */
-  async function closeBead(id) {
+  async function closeBead(id, merge_sha) {
     let wrote = false;
     try {
-      await deps.bd.setStatus(id, 'closed');
+      await deps.bd.closeAfterLanding(id, 'merged', merge_sha);
       wrote = true;
       return { ok: (await deps.bd.readStatus(id)) === 'closed', wrote };
     } catch (err) {
@@ -3400,9 +3402,9 @@ export function createPrActions(deps) {
     }
     const shared = sharedMarked(issue?.metadata);
     const closed =
-      shared && issue?.status === 'closed'
+      issue?.status === 'closed'
         ? { ok: true, wrote: false }
-        : await closeBead(bead_id);
+        : await closeBead(bead_id, row.merge_sha);
     if (!closed.ok) {
       return failCleanup(
         bead_id,
@@ -8470,9 +8472,10 @@ export function createPrActions(deps) {
    *
    * @param {string} bead_id
    * @param {(prior_status: string) => boolean} [beforeClose]
+   * @param {string|null} [merge_sha]
    * @returns {Promise<{ ok: true, wrote: boolean, prior_status: string }|{ ok: false, reason: string }>}
    */
-  async function closeLanded(bead_id, beforeClose = () => true) {
+  async function closeLanded(bead_id, beforeClose = () => true, merge_sha) {
     /** @type {string|null} */
     let prior_status;
     try {
@@ -8490,7 +8493,7 @@ export function createPrActions(deps) {
     if (!beforeClose(prior_status)) {
       return { ok: false, reason: 'close_mark_not_saved' };
     }
-    return (await closeBead(bead_id)).ok
+    return (await closeBead(bead_id, merge_sha)).ok
       ? { ok: true, wrote: true, prior_status }
       : { ok: false, reason: 'bd_close_failed' };
   }

@@ -30,6 +30,7 @@ import {
   savePrivate
 } from './verification-queue.js';
 import {
+  IDLE_MS,
   createSeats,
   discardProgress,
   effectiveScope,
@@ -52,7 +53,7 @@ export function watchModules(stop) {
   // A null entry remembers a completed file without retaining all its tests.
   /** @type {Map<string, {file:string,project:string,ids:Set<string>,last:string|null}|null>} */
   const modules = new Map();
-  const timer = setTimeout(stop, 300000);
+  const timer = setTimeout(stop, IDLE_MS);
   return {
     /** @param {string} line */
     receive(line) {
@@ -642,16 +643,19 @@ export async function executeLeased(file, command, workers) {
    * @param {string[]} argv
    * @param {string} modules_file
    * @param {boolean} [first]
+   * @param {string} [cwd]
    */
-  async function phase(argv, modules_file, first = false) {
+  async function phase(argv, modules_file, first = false, cwd) {
     let timed_out = false;
     let lost = false;
     const pool = first ? seats : null;
     const serial = !first && seats?.active;
     const actual = serial ? serialCommand(argv) : argv;
     const child = spawn(actual[0], actual.slice(1), {
+      cwd,
       env: {
         ...base_env,
+        ...(cwd ? { PWD: cwd } : {}),
         ...(whole ? { VERIFICATION_MODULES_FILE: modules_file } : {}),
         ...(pool ? { VERIFICATION_SEATS: String(requested) } : {}),
         ...(serial ? { VITEST_MAX_WORKERS: '1' } : {})
@@ -782,16 +786,19 @@ export async function executeLeased(file, command, workers) {
             command,
             base,
             code,
-            async (argv, modules_file) => {
+            async (argv, modules_file, cwd) => {
               if (first && seats && !(await seats.begin('alone'))) {
                 return null;
               }
-              const alone = await phase(argv, modules_file);
+              const alone = await phase(argv, modules_file, false, cwd);
               return complete && !alone.lost && !alone.timed_out
                 ? alone.code
                 : null;
             },
-            say
+            say,
+            request.base_sha && (request.turn || request.worker_round)
+              ? { base_sha: request.base_sha, deadline_ms: request.deadline_ms }
+              : undefined
           ).catch(() => null)
         : null;
     if (first) {
@@ -1494,6 +1501,59 @@ function monitorConsumers(host, subscribers, execution) {
 }
 
 /**
+ * Replay only the original test output that feeds the PR notification.
+ * The host already counted those items when the run finished.
+ *
+ * @param {string} directory
+ * @param {any} operation
+ */
+function replayWarnings(directory, { reference, token }) {
+  try {
+    const { generation, fence } = reference.adopted.checks.test;
+    const request_id = reference.request_id + '/test';
+    const name =
+      digest(request_id) +
+      (generation === 1 ? '' : '-' + generation) +
+      '-fence-' +
+      fence;
+    const receipt = privateRecord(path.join(directory, name + '.json'));
+    const request = receipt?.request;
+    if (
+      !request ||
+      request.request_id !== request_id ||
+      request.owner !== token.owner ||
+      request.turn?.fence !== fence ||
+      request.candidate !== token.candidate ||
+      request.base_sha !== token.base_sha
+    ) {
+      throw new Error('warning receipt mismatch');
+    }
+    const evidence = privateRecord(receipt.output + '.exit');
+    const lines = evidence?.rerun?.warnings;
+    if (
+      evidence?.binding !== digest(receipt) ||
+      evidence.exit !== 0 ||
+      !Array.isArray(lines) ||
+      !lines.every(
+        (line) =>
+          typeof line === 'string' &&
+          /^(?:warnings: |warning: (?:baseline|retried|advisory): )/.test(
+            line
+          ) &&
+          !/[\r\n]/.test(line)
+      )
+    ) {
+      throw new Error('warning evidence missing');
+    }
+    for (const line of lines) {
+      console.log(line);
+    }
+  } catch {
+    console.log('verification: warn: warning items unavailable');
+  }
+}
+
+/**
  * @param {{script:string,kind:string,command:string[],requested:number,file:string,supervisor?:{subscribers:string,consumer:any,inputs:any}}} input
  * @returns {Promise<number|null>}
  */
@@ -1544,6 +1604,9 @@ export async function managedCommand({
       adopted.checks[kind]?.command_sha256 === commandDigest(leased)
     ) {
       console.log('verification: reusing the confirmed result: ' + kind);
+      if (kind === 'test') {
+        replayWarnings(host.directory, operation);
+      }
       return 0;
     }
     // Queue from the stable owner worktree. The leased adapter enters the

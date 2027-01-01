@@ -784,6 +784,7 @@ describe('worker e2e — worker-dispatched quick_fix lands without a PR', () => 
       // scheduler's optional spec-path probe on for every test in this file.
       bd: {
         ...bd,
+        closeAfterLanding: async (id) => bd.setStatus(id, 'closed'),
         readIssue: async (/** @type {string} */ id) => ({
           id,
           status: await bd.readStatus(id)
@@ -1106,6 +1107,9 @@ describe('worker e2e — the human [머지] click carries the bead to done', () 
       bd: {
         // bd cannot take the close — the parent stays `resolved` and the stop is
         // recorded for the human instead of being retried (§6).
+        async closeAfterLanding(id) {
+          await this.setStatus(id, 'closed');
+        },
         setStatus: async (
           /** @type {string} */ _id,
           /** @type {string} */ status
@@ -1824,6 +1828,9 @@ describe('worker e2e — manual continuation under auto_merge=false (UI-58w8)', 
         closePr: async () => ({ state: 'error', reason: 'unexpected' })
       },
       bd: {
+        async closeAfterLanding(id) {
+          await this.setStatus(id, 'closed');
+        },
         setStatus: async (
           /** @type {string} */ _id,
           /** @type {string} */ status

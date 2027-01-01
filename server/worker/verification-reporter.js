@@ -19,12 +19,19 @@ function moduleErrors(module) {
       test: suite.fullName,
       errors: suite.errors()
     })),
-    ...[...module.children.allTests('failed')].map((test) => ({
-      test: test.fullName,
-      errors: test.result().errors ?? []
-    }))
+    ...[...module.children.allTests('failed')].map((test) => {
+      const errors = test.result().errors;
+      // A failed case with no readable error must not disappear beside another failure.
+      return { test: test.fullName, errors: errors?.length ? errors : [null] };
+    })
   ].flatMap(({ test, errors }) =>
-    errors.map(({ message }) => ({ test, message: String(message) }))
+    errors.map((error) => {
+      if (!error) {
+        return { test };
+      }
+      const { message, diff, expected, actual } = error;
+      return { test, message, ...(diff ? { diff } : { expected, actual }) };
+    })
   );
 }
 

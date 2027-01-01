@@ -209,6 +209,9 @@ function makeLanding(options = {}) {
     }))
   };
   const bd = {
+    async closeAfterLanding(/** @type {string} */ id) {
+      await this.setStatus(id, 'closed');
+    },
     readStatus: vi.fn(async () => {
       calls.push(`bd:readStatus:${bead_status}`);
       return bead_status;
@@ -1635,11 +1638,26 @@ test('continues at parent close after restoring a confirmed deploy and completed
     }
   });
 
+  const close = vi.spyOn(bd, 'closeAfterLanding');
+
   expect(await settle(landing)).toEqual({ ok: true });
 
+  expect(close).toHaveBeenCalledExactlyOnceWith(BEAD, 'landed', HEAD_SHA);
   expect(repoOperations.deploymentEvidence).not.toHaveBeenCalled();
   expect(worktree.removeCompleted).not.toHaveBeenCalled();
   expect(bd.setStatus).toHaveBeenCalledExactlyOnceWith(BEAD, 'closed');
+});
+
+test('restores resolved after a direct landing close loses readback', async () => {
+  const { landing, bd } = makeLanding();
+  bd.readStatus.mockRejectedValueOnce(new Error('unavailable'));
+
+  await settle(landing);
+
+  expect(bd.setStatus.mock.calls).toEqual([
+    [BEAD, 'closed'],
+    [BEAD, 'resolved']
+  ]);
 });
 
 test('propagates terminal deployment failure', async () => {
@@ -3138,6 +3156,9 @@ describe('post_merge_jobs step (UI-1eag §3.1)', () => {
       throw new Error(`unexpected git call: ${args.join(' ')}`);
     });
     const bd = {
+      async closeAfterLanding(/** @type {string} */ id) {
+        await this.setStatus(id, 'closed');
+      },
       readIssue: vi.fn(async () => ({ status: bead_status })),
       readStatus: vi.fn(async () => bead_status),
       setStatus: vi.fn(async (/** @type {string} */ _id, status) => {

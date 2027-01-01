@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, test } from 'vitest';
+import { adviseWording } from '../server/worker/advisory-check.js';
 import {
   MESSAGE_TYPES,
   decodeReply,
@@ -462,14 +463,19 @@ describe('server/protocol', () => {
     expect(MESSAGE_TYPES).toContain('worker-queue-start-now');
   });
 
-  test('registers the ADR channel message types and documents them', () => {
-    const doc = readFileSync('app/protocol.md', 'utf8');
-    const adr_types = ['subscribe-adr', 'unsubscribe-adr', 'adr-snapshot'];
+  const adr_types = ['subscribe-adr', 'unsubscribe-adr', 'adr-snapshot'];
 
-    const undocumented = adr_types.filter((type) => !doc.includes(type));
-
+  test('registers the ADR channel message types', () => {
     expect(MESSAGE_TYPES).toEqual(expect.arrayContaining(adr_types));
-    expect(undocumented).toEqual([]);
+  });
+
+  test('documents the ADR channel message types', () => {
+    adviseWording('protocol.md ADR channel message types', () => {
+      const doc = readFileSync('app/protocol.md', 'utf8');
+      const undocumented = adr_types.filter((type) => !doc.includes(type));
+
+      expect(undocumented).toEqual([]);
+    });
   });
 
   test('registers every client-sent server dispatch type', () => {

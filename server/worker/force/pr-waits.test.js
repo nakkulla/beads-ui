@@ -915,6 +915,7 @@ describe('forced settle', () => {
       ])
     );
     expect(beads['UI-1'].status).toBe('closed');
+    expect(beads['UI-1'].close_reason).toBe('merged: ' + MERGE_SHA);
     expect(queue().pr_wait).toEqual([]);
     expect(queue().done.map((row) => row.bead_id)).toEqual(['UI-1']);
   });
