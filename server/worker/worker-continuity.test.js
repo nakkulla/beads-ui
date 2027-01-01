@@ -754,6 +754,59 @@ test('releases a request only the hub still holds and repeats the refused operat
   expect(w.sent.map(([, , state]) => state)).toEqual(['finished']);
 });
 
+test('reserves every window of one issue when a person closes their shared tab', async () => {
+  const w = await windowFixture();
+  const next = { session_id: 'other-session', pane: 'other-pane' };
+  w.queue.appendAttempt(ROOT, {
+    expected_revision: w.queue.snapshot(ROOT).revision,
+    attempt: /** @type {any} */ ({
+      ...w.queue.snapshot(ROOT).attempts[ID],
+      attempt_id: 'next',
+      session_id: next.session_id,
+      interactive: { pane_id: next.pane, mux: 'herdr' },
+      started_at: Date.now() + 1
+    })
+  });
+  const dir = hubAttemptDirectory(ROOT, 'next');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const current = { ...w.inspect(), ...next, attempt_id: 'next' };
+  writeHubRecord(dir, 'control.json', current);
+  const group = [
+    { row: current, inactive: false },
+    { row: w.inspect(), inactive: true }
+  ];
+  const states = [];
+
+  for (const { row, inactive } of group) {
+    const base = windowTarget(row, 'close-tab');
+    const target = {
+      ...base,
+      attempt_id: row.attempt_id,
+      session_id: row.session_id,
+      target: { ...base.target, pane: row.pane }
+    };
+    const { revision } = await w.windows.handle('inspect', target);
+    const data = {
+      ...target,
+      request_id: 'b'.repeat(64),
+      revision,
+      source: 'user',
+      receipt: 'callback-7',
+      fingerprint: 'd'.repeat(64),
+      inactive,
+      expires: Date.now() / 1000 + 120
+    };
+    Object.assign(w.state, {
+      request: originalRequest(data),
+      stage: 'reserving'
+    });
+    states.push((await w.windows.handle('reserve', data)).state);
+  }
+
+  expect(states).toEqual(['reserved', 'reserved']);
+  expect(w.operations).toEqual([]);
+});
+
 test('holds only the past attempt whose leftover window is being closed', async () => {
   const w = await windowFixture();
   w.queue.appendAttempt(ROOT, {
@@ -802,6 +855,10 @@ test('keeps a damaged private reservation fenced without blocking a different is
   const file = path.join(dir, fs.readdirSync(dir)[0]);
   const modes = [fs.statSync(dir).mode & 0o777, fs.statSync(file).mode & 0o777];
   fs.writeFileSync(file, '{');
+  w.queue.updateAttempt(ROOT, {
+    attempt_id: ID,
+    patch: { session_id: null }
+  });
   w.restart();
 
   await w.windows.recover();
@@ -810,7 +867,9 @@ test('keeps a damaged private reservation fenced without blocking a different is
   expect(modes).toEqual([0o700, 0o600]);
   expect(result.reason).toBe('other_operation');
   expect(w.windows.blocked({ bead_id: BEAD })).toBe(true);
-  expect(w.windows.blocked({ bead_id: 'UI-2' })).toBe(false);
+  expect(
+    w.windows.blocked({ attempt_id: 'x', bead_id: 'UI-2', session_id: null })
+  ).toBe(false);
   expect(w.operations).toEqual([]);
 });
 

@@ -184,11 +184,10 @@ function revisionOf(row, attempt) {
  * @param {any} subject
  */
 function matches(record, subject) {
-  return (
-    record.attempt_id === subject.attempt_id ||
-    record.session_id === subject.session_id ||
-    (!record.inactive && record.bead_id === subject.bead_id)
-  );
+  // Neither side always has a session, and two missing ones are no match.
+  return ['attempt_id', 'session_id', ...(record.inactive ? [] : ['bead_id'])]
+    .filter((key) => present(record[key]))
+    .some((key) => record[key] === subject[key]);
 }
 
 /** @param {any} request
@@ -322,6 +321,16 @@ export function createWindowRequests({ root_dir, store, hub }) {
     } catch {
       return true;
     }
+  }
+
+  /**
+   * Whether another reservation stands on this very window. Closing a group
+   * reserves windows of the same issue one after another.
+   *
+   * @param {any} request
+   */
+  function taken({ attempt_id, session_id }) {
+    return blocked({ attempt_id, session_id });
   }
 
   /** @param {any} request */
@@ -549,7 +558,7 @@ export function createWindowRequests({ root_dir, store, hub }) {
     if (prior) {
       return prior;
     }
-    if (blocked(request)) {
+    if (taken(request)) {
       return { state: 'busy' };
     }
     const reason = refusal(request, inspect(request));
@@ -565,7 +574,7 @@ export function createWindowRequests({ root_dir, store, hub }) {
       return { state: 'refused' };
     }
     const changed = refusal(request, inspect(request));
-    if (changed || blocked(request)) {
+    if (changed || taken(request)) {
       return { state: changed || 'busy' };
     }
     const file = fileOf(request.attempt_id);
@@ -829,7 +838,7 @@ export function createWindowRequests({ root_dir, store, hub }) {
         if (now.control !== request.control) {
           return { ...echo, state: 'refused' };
         }
-        const held = blocked(request);
+        const held = taken(request);
         if (held && now.state === 'inactive') {
           return { ...echo, state: 'busy' };
         }

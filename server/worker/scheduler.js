@@ -2368,6 +2368,29 @@ export function createScheduler(deps) {
   const windows = delivery?.windows;
   /** @type {Set<string>} */
   const window_operations = new Set();
+  /**
+   * Attempts this server is typing into or closing beside their observation.
+   *
+   * @type {Set<string>}
+   */
+  const window_inputs = new Set();
+  /**
+   * @template T
+   * @param {string|false|null|undefined} id
+   * @param {() => Promise<T>} work
+   * @returns {Promise<T>}
+   */
+  async function whileTyping(id, work) {
+    if (!id) {
+      return work();
+    }
+    window_inputs.add(id);
+    try {
+      return await work();
+    } finally {
+      window_inputs.delete(id);
+    }
+  }
   /** @param {any} subject */
   function windowHeld(subject) {
     return (
@@ -2546,10 +2569,15 @@ export function createScheduler(deps) {
       (attempt) => {
         const { attempt_id: id, bead_id } = attempt;
         return (
-          claimed.has(bead_id) ||
+          // A headless run keeps its claim to the end, but it has no window.
+          (claimed.has(bead_id) &&
+            ![...running].some(
+              ([other, run]) => other !== id && run.bead_id === bead_id
+            )) ||
           launching_children.has(id) ||
           settling.has(id) ||
           window_operations.has(id) ||
+          window_inputs.has(id) ||
           pausing.has(id) ||
           closed_wait_turns.has(id) ||
           resume_in_flight.has(id) ||
@@ -27056,20 +27084,15 @@ export function createScheduler(deps) {
         /** @type {import('./tmux-launcher.js').StartupAdvanceResult} */
         let sent;
         const id = record.kind === SESSION_LANE_KIND && record.attempt_id;
-        if (id) {
-          window_operations.add(id);
-        }
         try {
-          sent = await launcher.startupAdvance({
-            ...target,
-            fingerprint: screen.fingerprint
-          });
+          sent = await whileTyping(id, () =>
+            launcher.startupAdvance({
+              ...target,
+              fingerprint: screen.fingerprint
+            })
+          );
         } catch (err) {
           sent = { ok: false, error: String(err) };
-        } finally {
-          if (id) {
-            window_operations.delete(id);
-          }
         }
         if (!sent.ok) {
           log('startup advance failed for %s/%s: %o', workspace, key, sent);
@@ -27180,10 +27203,14 @@ export function createScheduler(deps) {
       if (!launcher || !isCurrent(key, record)) {
         return;
       }
-      const result = await launcher.killWindow(
-        record.tmux_session,
-        record.tmux_window,
-        recordWindowTarget(record)
+      const result = await whileTyping(
+        record.kind === SESSION_LANE_KIND && record.attempt_id,
+        () =>
+          launcher.killWindow(
+            record.tmux_session,
+            record.tmux_window,
+            recordWindowTarget(record)
+          )
       );
       if (!result.ok) {
         log('interactive kill failed for %s/%s: %o', workspace, key, result);
@@ -28330,6 +28357,7 @@ export function createScheduler(deps) {
         );
       };
       const reserved = '재개 결과 불명';
+      const { file } = location;
       if (
         !attempt.codex_account &&
         record.turn_state !== 'question' &&
@@ -28352,21 +28380,23 @@ export function createScheduler(deps) {
         ? '계정 고정'
         : record.turn_state === 'question'
           ? '질문 또는 권한 대기 중'
-          : await resumeCodexLimit({
-              io: deps.codexLimitIO,
-              recover: deps.recoverCodexLimit,
-              attempt_id: attempt.attempt_id,
-              workspace,
-              report: (reason) => log('Codex limit %d %s', now(), reason),
-              session_id,
-              pane: record.pane_id,
-              bead: attempt.bead_id,
-              file: location.file,
-              turn,
-              current,
-              policy: () => providerLimitPolicyOf(workspace, 'codex'),
-              holds: () => snapshot().provider_hold
-            });
+          : await whileTyping(attempt.attempt_id, () =>
+              resumeCodexLimit({
+                io: deps.codexLimitIO,
+                recover: deps.recoverCodexLimit,
+                attempt_id: attempt.attempt_id,
+                workspace,
+                report: (reason) => log('Codex limit %d %s', now(), reason),
+                session_id,
+                pane: record.pane_id,
+                bead: attempt.bead_id,
+                file,
+                turn,
+                current,
+                policy: () => providerLimitPolicyOf(workspace, 'codex'),
+                holds: () => snapshot().provider_hold
+              })
+            );
       // A read-only failure gets one more observation. No switch or send
       // outcome, including timeout, can replenish this budget.
       const reason = typeof result === 'string' ? result : result.pending;
@@ -29220,9 +29250,9 @@ export function createScheduler(deps) {
       if (record.provider !== 'claude') {
         await kill(key, record);
       } else if (isCurrent(key, record)) {
-        const result = await launcher.sendExit(
-          record.pane_id,
-          recordWindowTarget(record)
+        const result = await whileTyping(
+          record.kind === SESSION_LANE_KIND && record.attempt_id,
+          () => launcher.sendExit(record.pane_id, recordWindowTarget(record))
         );
         if (result.ok) {
           update(key, record, { state: 'exiting', exit_requested_at: now() });

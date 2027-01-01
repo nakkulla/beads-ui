@@ -63034,6 +63034,33 @@ else:
         });
       });
 
+      test('hands over the leftover window of a past attempt while a headless one runs', async () => {
+        const s = await working('conversation');
+        const { store, scheduler } = s.env;
+        store.updateAttempt(WS, {
+          attempt_id: s.attempt_id,
+          patch: { status: 'stopped', hub_phase: 'closed', finished_at: 1000 }
+        });
+        vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', '');
+        seedQueue(store, ['S1']);
+        store.setSlots(WS, {
+          slots: 3,
+          expected_revision: store.snapshot(WS).revision
+        });
+        await scheduler.tick(WS);
+        const runs = Object.values(store.snapshot(WS).attempts).filter(
+          (attempt) => attempt.bead_id === 'S1' && attempt.status === 'running'
+        );
+
+        const data = { ...(await proposalFor(s)), inactive: true };
+        s.window_request.request.inactive = true;
+        const reply = await s.windows.handle('reserve', data);
+
+        expect(runs).toHaveLength(1);
+        expect(runs[0].transport).not.toBe('hub');
+        expect(reply.state).toBe('reserved');
+      });
+
       test('parks only the confirmed attempt when the hub goes down after finish', async () => {
         const s = await working('work');
         const data = await holdWindow(s);
@@ -64189,8 +64216,11 @@ console.log(JSON.stringify(record));
   );
 
   describe('Codex 대화 크레딧 소진', () => {
-    /** @param {boolean} [personal] */
-    function failure(personal = false) {
+    /**
+     * @param {boolean} [personal]
+     * @param {Record<string, any>} [seams]
+     */
+    function failure(personal = false, seams = {}) {
       const file = path.join(tmp_state, 'failure.jsonl');
       const session_id = 'sid';
       const turn_id = 'request';
@@ -64298,7 +64328,8 @@ console.log(JSON.stringify(record));
           locality: 'local',
           file,
           last_event_at: 3000
-        })
+        }),
+        ...seams
       };
       const env = laneEnv({ extra });
       env.clock.at = 4000;
@@ -64437,6 +64468,48 @@ console.log(JSON.stringify(record));
       );
       expect(io.switchAccount).not.toHaveBeenCalled();
       expect(io.report).toHaveBeenCalledWith(42, 'sid', 2, 3);
+    });
+
+    test('실패 요청을 재개하는 동안에는 창 조작권을 넘기지 않는다', async () => {
+      /** @type {(attempt: any) => boolean} */
+      let operating = () => false;
+      const { env, io, observe, sends } = failure(false, {
+        workspace: WS,
+        workerDelivery: {
+          hub: async () => ({ ok: false }),
+          ready: async () => true,
+          state: () => 'active',
+          connect: () => {},
+          windows: {
+            blocked: () => false,
+            closedByUser: () => false,
+            recover: async () => {},
+            connectSession: () => {},
+            connectScheduler: (/** @type {typeof operating} */ busy) => {
+              operating = busy;
+            }
+          }
+        }
+      });
+      const attempt = env.store.snapshot(WS).attempts['live-id'];
+      const before = operating(attempt);
+      const answer = io.hub.getMockImplementation();
+      const during = /** @type {boolean[]} */ ([]);
+      io.hub.mockImplementation(async (args) => {
+        if (args.includes('--resume')) {
+          during.push(operating(attempt));
+        }
+        return /** @type {any} */ (answer?.(args));
+      });
+
+      await observe();
+
+      expect(sends()).toHaveLength(1);
+      expect([before, ...during, operating(attempt)]).toEqual([
+        false,
+        true,
+        false
+      ]);
     });
 
     test('다른 전환이 끝난 다음 관측에서 새 로그인을 한 번만 사용한다', async () => {
