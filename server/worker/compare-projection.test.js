@@ -4086,7 +4086,10 @@ describe('implementation recovery from original Codex turns', () => {
       });
       /** @param {number} offset */
       const id = (offset) =>
-        `${(at + offset).toString(16).replace(/^(.{8})(.{4})$/u, '$1-$2')}-7000-8000-000000000001`;
+        `${(at + offset)
+          .toString(16)
+          .padStart(12, '0')
+          .replace(/^(.{8})(.{4})$/u, '$1-$2')}-7000-8000-000000000001`;
       const root = id(0);
       const child = id(200);
       const directory = path.join(sessions_root, codexRolloutDateDirs(at)[0]);
