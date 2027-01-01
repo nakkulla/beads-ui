@@ -190,7 +190,9 @@ test('binds a finished check to the turn acquired again when the host calls it u
     fence: 2,
     candidate: h.candidate,
     base_sha: h.base_sha,
-    checks: { test: { command_sha256: 'a'.repeat(64), fence: 1 } }
+    checks: {
+      test: { command_sha256: 'a'.repeat(64), fence: 1, generation: 1 }
+    }
   });
   expect(h.asked).toEqual([
     { stage: 'repo-ops-test', command_sha256: 'a'.repeat(64) }

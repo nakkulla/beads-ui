@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "common": [
+    "package.json",
+    "package-lock.json",
+    "vitest.config.mjs",
+    "test/",
+    "generated/contracts/",
+    "scripts/run-verification.js",
+    "server/worker/verification-command.js",
+    "server/worker/verification-rerun.js",
+    "server/worker/verification-reporter.js",
+    "server/worker/failure-class.js"
+  ],
+  "tests": {
+    "server/placement/question.cross-runtime.test.js": [
+      "server/placement/question.js",
+      "server/placement/wire.js"
+    ],
+    "server/worker/codex-model-list.cross-runtime.test.js": [
+      "server/worker/codex-model-list.js",
+      "server/worker/runner-catalog.js",
+      "server/worker/__fixtures__/codex-model-list-cases.json"
+    ],
+    "server/worker/compare-first-review.cross-runtime.test.js": [
+      "server/workflow-enrich.js",
+      "server/worker/compare-projection.js"
+    ],
+    "server/worker/quick-fix-handoff.cross-runtime.test.js": [
+      "server/worker/quick-fix-handoff.js",
+      "server/worker/operation-recovery.js",
+      "server/worker/__fixtures__/quick-fix-handoff-cases.json"
+    ],
+    "server/worker/review-selector.cross-runtime.test.js": [
+      "server/session-defaults.js",
+      "server/worker/difficulty.js",
+      "server/worker/execution-defaults.js",
+      "server/worker/review-selection.js",
+      "server/worker/exec-enums.js"
+    ],
+    "server/worker/spec-authoring.cross-runtime.test.js": [
+      "server/worker/direction-inquiry.js",
+      "server/worker/spec-authoring.js",
+      "server/worker/verify-authoring-placement.py"
+    ]
+  }
+}

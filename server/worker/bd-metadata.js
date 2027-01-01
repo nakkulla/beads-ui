@@ -73,6 +73,49 @@ const DELIVERY_METADATA_KEYS = Object.freeze([
 ]);
 
 /**
+ * What {@link closeAfterLanding} needs of a `bd` adapter.
+ *
+ * @typedef {{
+ *   setStatus: (bead_id: string, status: string) => Promise<void>,
+ *   listDeps?: (bead_id: string) => Promise<Record<string, any>[]>,
+ *   closeForced?: (bead_id: string, reason: string) => Promise<void>
+ * }} LandingCloser
+ */
+
+/**
+ * Close an issue the Worker landed and leave the landed commit as its reason.
+ * A reasoned close can also close a parent, which the caller's rollback would
+ * not reopen, so an issue with one, or whose relations cannot be read, only
+ * changes its status. So does one whose commit is unknown. The caller owns the
+ * readback and the rollback.
+ *
+ * @param {LandingCloser} bd
+ * @param {string} bead_id
+ * @param {'merged'|'landed'} kind
+ * @param {string|null} [sha]
+ */
+export async function closeAfterLanding(bd, bead_id, kind, sha) {
+  /** @type {Record<string, any>[]|null} */
+  let deps = null;
+  if (bd.closeForced && /^[0-9a-f]{40}$/i.test(sha ?? '')) {
+    try {
+      deps = (await bd.listDeps?.(bead_id)) ?? null;
+    } catch {
+      // Unread relations name no parent to spare.
+    }
+  }
+  const alone = deps?.every(
+    ({ dependency_type: type }) =>
+      typeof type === 'string' && type.trim() && type.trim() !== 'parent-child'
+  );
+  if (!alone || !bd.closeForced) {
+    await bd.setStatus(bead_id, 'closed');
+    return;
+  }
+  await bd.closeForced(bead_id, kind + ': ' + sha);
+}
+
+/**
  * @param {{
  *   run?: (args: string[], options?: any) => Promise<{ code: number, stdout: string, stderr: string }>,
  *   requireCapability?: (command_family: string) => Promise<{ ok: true } | { ok: false, error: { code: string } }>,
@@ -88,6 +131,7 @@ const DELIVERY_METADATA_KEYS = Object.freeze([
  *   unsetMetadata: (bead_id: string, key: string) => Promise<void>,
  *   readMetadata: (bead_id: string, key: string) => Promise<string|null>,
  *   setStatus: (bead_id: string, status: string) => Promise<void>,
+ *   closeForced: (bead_id: string, reason: string) => Promise<void>,
  *   ensureWorkerClaim: (bead_id:string, actor:string,current?:()=>boolean,expected?:{updated_at:string}) => Promise<{claimed:true}|{claimed:false,reason:string}>,
  *   proveLegacyClaim: (id:string,actor:string,updated_at:string,start:number,end:number) => Promise<boolean>,
  *   releaseWorkerClaim: (bead_id:string, actor:string,current?:()=>boolean) => Promise<'released'|'not_held'|'unknown'>,
@@ -644,6 +688,26 @@ export function createBdMetadata(deps = {}) {
       if (r.code !== 0) {
         throw new Error(
           `bd dep add ${from_id} ${to_id} failed (${r.code}): ${(r.stderr || '').trim()}`
+        );
+      }
+    },
+
+    /**
+     * Close one issue with a reason even while a prerequisite is open. It can
+     * also close a parent, and it confirms nothing by itself; see
+     * {@link closeAfterLanding}.
+     *
+     * @param {string} bead_id
+     * @param {string} reason
+     */
+    async closeForced(bead_id, reason) {
+      const r = await run(
+        ['close', bead_id, '--force', '--reason', reason],
+        opts
+      );
+      if (r.code !== 0) {
+        throw new Error(
+          `bd close ${bead_id} failed (${r.code}): ${(r.stderr || '').trim()}`
         );
       }
     },

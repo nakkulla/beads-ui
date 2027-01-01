@@ -1,6 +1,9 @@
 import { describe, expect, test, vi } from 'vitest';
 import { normalizeBdIssue, normalizeBdIssueList } from '../bd-json.js';
-import { createBdMetadata as createBdMetadataModule } from './bd-metadata.js';
+import {
+  closeAfterLanding,
+  createBdMetadata as createBdMetadataModule
+} from './bd-metadata.js';
 import { RECEIPT_METADATA_KEYS } from './receipt-check.js';
 
 /**
@@ -667,6 +670,48 @@ describe('worker/bd-metadata top-level issue mutators', () => {
     await expect(
       createBdMetadata({ run }).addDep('UI-9', 'UI-1', 'blocks')
     ).rejects.toThrow(/dep add UI-9 UI-1 failed \(1\)/);
+  });
+
+  test('closes a landed issue once despite an open prerequisite', async () => {
+    const run = vi.fn(async () => ({ code: 0, stdout: '', stderr: '' }));
+    const runJson = vi.fn(async () => ({
+      code: 0,
+      stdoutJson: [{ id: 'UI-2', dependency_type: 'blocks', status: 'open' }]
+    }));
+    const bd = createBdMetadata({ run, runJson, cwd: '/repo' });
+
+    await closeAfterLanding(bd, 'UI-1', 'merged', 'a'.repeat(40));
+
+    expect(run).toHaveBeenCalledExactlyOnceWith(
+      ['close', 'UI-1', '--force', '--reason', 'merged: ' + 'a'.repeat(40)],
+      { cwd: '/repo' }
+    );
+    expect(runJson).toHaveBeenCalledTimes(1);
+  });
+
+  test.each(
+    /** @type {const} */ ([
+      ['missing commit', null, []],
+      ['partial commit', 'abc', []],
+      [
+        'parent',
+        'b'.repeat(40),
+        [{ id: 'UI-2', dependency_type: 'parent-child' }]
+      ],
+      ['unknown relationship', 'b'.repeat(40), [{ id: 'UI-2' }]],
+      ['failed lookup', 'b'.repeat(40), null]
+    ])
+  )('only changes status for a %s', async (_, sha, deps) => {
+    const run = vi.fn(async () => ({ code: 0, stdout: '', stderr: '' }));
+    const runJson = async () => ({ code: deps ? 0 : 1, stdoutJson: deps });
+    const bd = createBdMetadata({ run, runJson });
+
+    await closeAfterLanding(bd, 'UI-1', 'landed', sha);
+
+    expect(run).toHaveBeenCalledExactlyOnceWith(
+      ['update', 'UI-1', '--status', 'closed'],
+      undefined
+    );
   });
 
   test('closes with the contract reason and confirms the close', async () => {

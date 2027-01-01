@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { beforeAll, expect, test } from 'vitest';
+import { adviseWording } from '../server/worker/advisory-check.js';
 import { handleMessage } from '../server/ws/connection.js';
 
 /**
@@ -215,56 +216,60 @@ test('refuses to start the session outside the isolated runner', () => {
 });
 
 test('links both change examples to a full checklist and a verified feature', () => {
-  const docs = path.join(import.meta.dirname, '../docs');
-  const guide = readFileSync(path.join(docs, 'design-system.md'), 'utf8');
-  const ledger = readFileSync(path.join(docs, 'ui-baseline.md'), 'utf8');
+  adviseWording('design-system change examples', () => {
+    const docs = path.join(import.meta.dirname, '../docs');
+    const guide = readFileSync(path.join(docs, 'design-system.md'), 'utf8');
+    const ledger = readFileSync(path.join(docs, 'ui-baseline.md'), 'utf8');
 
-  const examples = guide
-    .split('\n')
-    .filter((line) => /^\|\s*(CHIP|SETTING)\s*\|/.test(line))
-    .map((line) =>
-      line
-        .split('|')
-        .slice(1, -1)
-        .map((cell) => cell.trim())
-    );
+    const examples = guide
+      .split('\n')
+      .filter((line) => /^\|\s*(CHIP|SETTING)\s*\|/.test(line))
+      .map((line) =>
+        line
+          .split('|')
+          .slice(1, -1)
+          .map((cell) => cell.trim())
+      );
 
-  expect(examples.map(([kind]) => kind)).toEqual(['CHIP', 'SETTING']);
-  for (const row of examples) {
-    expect(row).toHaveLength(9);
-    expect(row).not.toContain('');
-    expect(row[7]).toMatch(/^[A-F]\d\d$/);
-    expect(ledger).toContain('| ' + row[7] + ' |');
-  }
+    expect(examples.map(([kind]) => kind)).toEqual(['CHIP', 'SETTING']);
+    for (const row of examples) {
+      expect(row).toHaveLength(9);
+      expect(row).not.toContain('');
+      expect(row[7]).toMatch(/^[A-F]\d\d$/);
+      expect(ledger).toContain('| ' + row[7] + ' |');
+    }
+  });
 });
 
 test('maps each feature to an existing named preservation test', () => {
-  const root = path.join(import.meta.dirname, '..');
-  const ledger = readFileSync(path.join(root, 'docs/ui-baseline.md'), 'utf8');
-  const rows = ledger
-    .split('\n')
-    .filter((line) => /^\|\s*[A-Z]\d\d\s*\|/.test(line));
+  adviseWording('ui-baseline preservation tests', () => {
+    const root = path.join(import.meta.dirname, '..');
+    const ledger = readFileSync(path.join(root, 'docs/ui-baseline.md'), 'utf8');
+    const rows = ledger
+      .split('\n')
+      .filter((line) => /^\|\s*[A-Z]\d\d\s*\|/.test(line));
 
-  const groups = { A: 15, B: 23, C: 13, D: 15, E: 16, F: 12 };
-  expect(rows.map((row) => row.split('|')[1].trim())).toEqual(
-    Object.entries(groups).flatMap(([group, count]) =>
-      Array.from(
-        { length: count },
-        (_, index) => group + String(index + 1).padStart(2, '0')
+    const groups = { A: 15, B: 23, C: 13, D: 15, E: 16, F: 12 };
+    expect(rows.map((row) => row.split('|')[1].trim())).toEqual(
+      Object.entries(groups).flatMap(([group, count]) =>
+        Array.from(
+          { length: count },
+          (_, index) => group + String(index + 1).padStart(2, '0')
+        )
       )
-    )
-  );
-  for (const row of rows) {
-    const cells = row
-      .split('|')
-      .slice(1, -1)
-      .map((cell) => cell.trim());
-    expect(cells, row).toHaveLength(9);
-    expect(cells, row).not.toContain('');
-    const [, file, title] =
-      /^`([\w./-]+\.test\.js)` (.+)$/.exec(cells[8]) || [];
-    expect(file, row).toBeTruthy();
-    const source = readFileSync(path.join(root, file), 'utf8');
-    expect(source, row).toContain("test('" + title + "'");
-  }
+    );
+    for (const row of rows) {
+      const cells = row
+        .split('|')
+        .slice(1, -1)
+        .map((cell) => cell.trim());
+      expect(cells, row).toHaveLength(9);
+      expect(cells, row).not.toContain('');
+      const [, file, title] =
+        /^`([\w./-]+\.test\.js)` (.+)$/.exec(cells[8]) || [];
+      expect(file, row).toBeTruthy();
+      const source = readFileSync(path.join(root, file), 'utf8');
+      expect(source, row).toContain("test('" + title + "'");
+    }
+  });
 });

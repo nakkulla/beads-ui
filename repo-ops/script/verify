@@ -77,9 +77,12 @@ cwd="$(pwd -P)"
 #
 # `npm test` is a blocking bundle. A condition in it that hangs on load or
 # timing blocks only when it also fails alone: a file that failed in the full
-# run and passed alone prints `warning: retried`. A size limit that ordinary
-# additions trip prints `warning: advisory` and never fails. Step 5 reports both
-# as warnings of a passing run.
+# run and passed alone prints `warning: retried`. An unrelated failure reproduced
+# on the bound base prints `warning: baseline`. Size and wording checks print
+# `warning: advisory`. This repository also treats four documentation checks as
+# advisory even for edits to those documents: the protocol inventory, design
+# examples, feature checklist and bd compatibility matrix describe behavior
+# covered by separate blocking checks. Prose drift alone need not block a merge.
 #
 # A warning prints one `repo-ops verify: warn:` line, keeps exit 0, and the run
 # sends one Discord notification at the end. The limits are constants the
@@ -307,7 +310,7 @@ found = []
 
 def collect(line):
     line = re.sub(rb"\x1b\[[0-9;]*m", b"", line).strip()
-    if line.startswith((b"warning: retried: ", b"warning: advisory: ")):
+    if line.startswith((b"warning: baseline: ", b"warning: retried: ", b"warning: advisory: ")):
         found.append(line.removeprefix(b"warning: "))
 
 
@@ -349,7 +352,7 @@ while True:
 # A process the suite left behind can hold the pipe open past the suite.
 reader.join(5)
 try:
-    warnings = list(dict.fromkeys(found))
+    warnings = sorted(dict.fromkeys(found), key=lambda line: not line.startswith(b"baseline: "))
     lines = warnings[:LIMIT]
     if len(warnings) > LIMIT:
         lines.append(b"%d more in the log" % (len(warnings) - LIMIT))

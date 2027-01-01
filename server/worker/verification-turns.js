@@ -116,13 +116,13 @@ export async function transitionPrCheck(host, action, request, previous) {
  * @param {any} token
  * @param {any} reference
  * @param {string[]} stages
- * @returns {Promise<Record<string,{command_sha256:string,fence:number}>|null>}
+ * @returns {Promise<Record<string,{command_sha256:string,fence:number,generation:number}>|null>}
  */
 async function reusableChecks(host, token, reference, stages) {
   /** @param {string} stage */
   const root = (stage) =>
     path.join(host.directory, digest(reference.request_id + '/' + stage));
-  /** @type {Record<string,{command_sha256:string,fence:number}>} */
+  /** @type {Record<string,{command_sha256:string,fence:number,generation:number}>} */
   const checks = {};
   /** @param {any} run */
   const passed = (run) =>
@@ -173,6 +173,7 @@ async function reusableChecks(host, token, reference, stages) {
       }
       checks[stage] = {
         command_sha256: command.command_sha256,
+        generation: row.generation,
         fence: command.fence
       };
     }

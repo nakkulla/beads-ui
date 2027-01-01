@@ -282,6 +282,10 @@ function makeActions(options = {}) {
   };
 
   const bd = {
+    listDeps: async () => [],
+    async closeForced(/** @type {string} */ id) {
+      await this.setStatus(id, 'closed');
+    },
     setStatus: vi.fn(async (/** @type {string} */ id, s) => {
       calls.push(`bd:setStatus:${id}:${s}`);
       if (options.bdFail && options.bdFail('setStatus', id)) {
@@ -315,7 +319,7 @@ function makeActions(options = {}) {
         spec_id: options.bdSpecId ?? null,
         // The CLICK-TIME guard answer, kept apart from `bd_status` (which
         // models the cleanup's own close/restore readbacks).
-        status: (options.bdStatus || {})[id] ?? bd_status.get(id) ?? 'closed',
+        status: (options.bdStatus || {})[id] ?? bd_status.get(id) ?? 'resolved',
         metadata: {
           route: 'quick_fix',
           ...(options.bdMetadata || {}),
@@ -4094,6 +4098,7 @@ describe('post-merge cleanup — the externally-observed MERGED trigger (§4/§6
     const h = makeActions({
       details: [prOf({ state: 'MERGED', merge_sha })]
     });
+    const close = vi.spyOn(h.bd, 'closeForced');
     const poller = createPrPoller({
       workspace: WS,
       repo: REPO,
@@ -4108,6 +4113,7 @@ describe('post-merge cleanup — the externally-observed MERGED trigger (§4/§6
 
     await poller.tick();
     // No merge was performed by us — the cleanup ran off the OBSERVATION.
+    expect(close).toHaveBeenCalledExactlyOnceWith(BEAD, 'merged: ' + merge_sha);
     expect(h.gh.mergeSquash).not.toHaveBeenCalled();
     expect(
       h.calls.filter(
@@ -12517,15 +12523,32 @@ describe('[완료로 내리기] — a merged row ends on a person’s confirmati
   test('closes a bead that is still open', async () => {
     const h = makeSettle();
     h.bd.readStatus.mockResolvedValueOnce('resolved');
+    const close = vi.spyOn(h.bd, 'closeForced');
 
-    const closed = await h.actions.closeLanded(BEAD);
+    const closed = await h.actions.closeLanded(BEAD, undefined, 'b'.repeat(40));
 
+    expect(close).toHaveBeenCalledExactlyOnceWith(
+      BEAD,
+      'merged: ' + 'b'.repeat(40)
+    );
     expect(closed).toEqual({
       ok: true,
       wrote: true,
       prior_status: 'resolved'
     });
     expect(h.calls).toContain(`bd:setStatus:${BEAD}:closed`);
+  });
+
+  test('returns a failed manual close readback without rolling back the write', async () => {
+    const h = makeSettle();
+    h.bd.readStatus
+      .mockResolvedValueOnce('resolved')
+      .mockRejectedValueOnce(new Error('unavailable'));
+
+    const result = await h.actions.closeLanded(BEAD);
+
+    expect(result).toEqual({ ok: false, reason: 'bd_close_failed' });
+    expect(h.bd.setStatus).toHaveBeenCalledExactlyOnceWith(BEAD, 'closed');
   });
 
   test('leaves the worktree and branch untouched', async () => {
@@ -12653,6 +12676,21 @@ describe('shared acceptance failures at the parent close (UI-laef)', () => {
     }
     return { store, env, finish, waits, pass };
   }
+
+  test('keeps the shared issue closed when its readback fails', async () => {
+    const row = sharedRow('lane', []);
+    row.env.bd.readStatus.mockRejectedValueOnce(new Error('unavailable'));
+
+    await row.pass();
+
+    expect(row.env.bd.setStatus).toHaveBeenCalledExactlyOnceWith(
+      BEAD,
+      'closed'
+    );
+    expect(row.store.snapshot(WS).cleanup_failed[BEAD]).toMatchObject({
+      reason: 'bd_close_failed'
+    });
+  });
 
   /**
    * The real acceptance over a real shared design whose first `fault` fails,

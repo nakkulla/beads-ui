@@ -264,7 +264,8 @@ async function finishRow(ctx, run, bead_id, merge_sha) {
   await clearTheWay(ctx, run, bead_id);
   const closed = await actions.closeLanded(
     bead_id,
-    (/** @type {string} */ status) => markClosing(ctx, { bead_id, status })
+    (/** @type {string} */ status) => markClosing(ctx, { bead_id, status }),
+    merge_sha
   );
   if (!closed.ok) {
     throw new ForceFailure(closed.reason);

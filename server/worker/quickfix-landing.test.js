@@ -209,6 +209,10 @@ function makeLanding(options = {}) {
     }))
   };
   const bd = {
+    listDeps: async () => [],
+    async closeForced(/** @type {string} */ id) {
+      await this.setStatus(id, 'closed');
+    },
     readStatus: vi.fn(async () => {
       calls.push(`bd:readStatus:${bead_status}`);
       return bead_status;
@@ -1635,11 +1639,26 @@ test('continues at parent close after restoring a confirmed deploy and completed
     }
   });
 
+  const close = vi.spyOn(bd, 'closeForced');
+
   expect(await settle(landing)).toEqual({ ok: true });
 
+  expect(close).toHaveBeenCalledExactlyOnceWith(BEAD, 'landed: ' + HEAD_SHA);
   expect(repoOperations.deploymentEvidence).not.toHaveBeenCalled();
   expect(worktree.removeCompleted).not.toHaveBeenCalled();
   expect(bd.setStatus).toHaveBeenCalledExactlyOnceWith(BEAD, 'closed');
+});
+
+test('restores resolved after a direct landing close loses readback', async () => {
+  const { landing, bd } = makeLanding();
+  bd.readStatus.mockRejectedValueOnce(new Error('unavailable'));
+
+  await settle(landing);
+
+  expect(bd.setStatus.mock.calls).toEqual([
+    [BEAD, 'closed'],
+    [BEAD, 'resolved']
+  ]);
 });
 
 test('propagates terminal deployment failure', async () => {
