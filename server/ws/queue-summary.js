@@ -87,9 +87,73 @@ const ACTIVE_FIELDS = [
   'auto_resume_kind',
   'account_switched_from',
   'external_conflict',
-  // done 이력에는 싣지 않는다: 판정 근거가 커서 첫 화면 요약을 키운다.
   'difficulty'
 ];
+
+/**
+ * @param {Record<string,any>} record
+ * @param {string[]} fields
+ */
+function pickFields(record, fields) {
+  return Object.fromEntries(
+    fields
+      .filter((key) => Object.hasOwn(record, key))
+      .map((key) => [key, record[key]])
+  );
+}
+
+/**
+ * Only the recorded assignment chip and its dialog need historical settings.
+ *
+ * @param {Record<string, any>} difficulty
+ */
+function recordedAssignment(difficulty) {
+  const assignment = pickFields(difficulty, [
+    'status',
+    'grade',
+    'rating_source',
+    'source',
+    'name',
+    'mismatch',
+    'legacy',
+    'dispatch',
+    'session_read_failed',
+    'reason',
+    'values',
+    'recommendation',
+    'sources'
+  ]);
+  const controller = difficulty.controller;
+  if (controller) {
+    assignment.controller = pickFields(controller, [
+      'status',
+      'axes',
+      'reason',
+      'grade_table'
+    ]);
+    const selection = controller.selection;
+    if (selection) {
+      const selected = pickFields(selection, [
+        'runtime',
+        'model',
+        'effort',
+        'source',
+        'tier',
+        'effort_range',
+        'table_version',
+        'assessment'
+      ]);
+      if (selection.controller_grade_table) {
+        selected.controller_grade_table = pickFields(
+          selection.controller_grade_table,
+          ['source', 'revision']
+        );
+      }
+      assignment.controller.selection = selected;
+    }
+  }
+  return assignment;
+}
 
 /**
  * @param {Record<string, any>} queue
@@ -184,13 +248,16 @@ export function summarizeQueue(queue, catalog = queue.runner_catalog ?? null) {
     const fields = active
       ? [...ATTEMPT_FIELDS, ...ACTIVE_FIELDS]
       : ATTEMPT_FIELDS;
-    projected[id] = Object.fromEntries(
-      fields
-        .filter((field) => Object.hasOwn(attempt, field))
-        .map((field) => [field, attempt[field]])
-    );
+    projected[id] = pickFields(attempt, fields);
     if (active) {
       projected[id].human_resume = humanResumeOf(attempt, queue);
+    } else if (attempt.difficulty) {
+      projected[id].difficulty = recordedAssignment(attempt.difficulty);
+      if (attempt.delegation_sessions?.length) {
+        projected[id].delegation_sessions = attempt.delegation_sessions.map(
+          (/** @type {any} */ { model, effort }) => ({ model, effort })
+        );
+      }
     }
     const detail = attempt.cause_detail;
     if (active && detail) {

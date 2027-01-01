@@ -7,6 +7,7 @@ import {
 import { isMessageType } from '../../app/protocol.js';
 import { providerUsageBadges } from '../../app/utils/token-usage.js';
 import { crossRepoTokenTotal } from '../../app/views/monitor/usage.js';
+import { assignmentChip } from '../../app/views/worker/difficulty.js';
 import { buildLanes } from '../../app/views/worker/lane-model.js';
 import { prWaitRowsOf } from '../../app/views/worker/pr-wait-row.js';
 import { pushKeyed, pushQueueFrames } from './push-patch.js';
@@ -241,6 +242,23 @@ function historicalQueue(revision, body_size) {
           kind: i === 198 ? 'review_session' : 'implementation',
           origin: i === 198 ? 'auto' : undefined,
           cause_detail: { raw: 'x'.repeat(body_size) },
+          difficulty: {
+            source: 'auto',
+            values: { impl_model: 'astra' },
+            controller: {
+              status: 'ready',
+              selection: {
+                model: 'opus',
+                effort: 'high',
+                controller_grade_table: {
+                  source: 'server',
+                  revision: 2,
+                  rows_digest: 'x'.repeat(body_size)
+                }
+              }
+            },
+            settings: { unused: 'x'.repeat(body_size) }
+          },
           usage: { input_tokens: 100, output_tokens: 20, total_cost_usd: 1 }
         }
       ])
@@ -400,7 +418,17 @@ test.each(/** @type {const} */ (['worker-queue', 'monitor-pipeline']))(
       ...pr_wait.map(({ bead_id }) => ({
         bead_id,
         status: 'done',
-        facts: { discord_delivery }
+        facts: {
+          discord_delivery,
+          difficulty: {
+            source: 'manual',
+            values: { impl_model: 'astra' },
+            controller: {
+              status: 'ready',
+              selection: { model: 'astra', effort: 'medium' }
+            }
+          }
+        }
       }))
     ];
     const snapshot = {
@@ -471,7 +499,16 @@ test.each(/** @type {const} */ (['worker-queue', 'monitor-pipeline']))(
           discord: row.discord_delivery,
           usage_badges: providerUsageBadges(row.usage)
         })),
-        done: model.done.map(laneCard),
+        assignments: [...model.done, ...model.pr_wait].map((item) => ({
+          id: item.id,
+          model: item.difficulty?.controller?.selection?.model,
+          chip: assignmentChip(item),
+          values: item.difficulty?.values
+        })),
+        done: model.done.map((item) => ({
+          ...laneCard(item),
+          difficulty: item.difficulty?.source
+        })),
         total: crossRepoTokenTotal(model.done)
       };
     };
@@ -493,6 +530,11 @@ test.each(/** @type {const} */ (['worker-queue', 'monitor-pipeline']))(
     expect(expected.queue.map((card) => card.id)).toEqual(['UI-7', 'UI-8']);
     expect(expected.pr_wait.map((card) => card.id)).toEqual(['UI-5', 'UI-6']);
     expect(expected.pr_wait[0].usage_badges).not.toHaveLength(0);
+    expect(expected.assignments.map((item) => item.model)).toEqual([
+      'opus',
+      'astra',
+      'astra'
+    ]);
     expect(actual).toEqual(expected);
   }
 );

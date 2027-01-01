@@ -1756,13 +1756,25 @@ function heldBodyTemplate(
  * stall-reconcile D7); the server refuses the same case as
  * `interactive_session_active`.
  *
- * @param {import('./lane-model.js').InteractiveSessionView[]|undefined} views
+ * @param {RunningTile} tile
  * @returns {boolean}
  */
-function conversationHolds(views) {
+function conversationHolds(tile) {
+  const views = tile.interactive_sessions;
   return (
-    Array.isArray(views) &&
-    views.some((view) => Boolean(view) && view.settled_at === null)
+    tile.continuity?.phase === 'conversation' ||
+    (Array.isArray(views) &&
+      views.some(
+        (view) =>
+          Boolean(view) &&
+          view.settled_at === null &&
+          // The hub exposes its own window through continuity on the tile.
+          !(
+            view.kind === 'session_lane' &&
+            (tile.exec === 'session' || tile.continuity) &&
+            view.attempt_id === tile.attempt_id
+          )
+      ))
   );
 }
 
@@ -2400,7 +2412,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
     !(waiting && !external.badge) &&
     tile.conflict_resolution !== true &&
     !discard_running &&
-    !conversationHolds(tile.interactive_sessions)
+    !conversationHolds(tile)
       ? html`<button
           type="button"
           class="op-btn op-btn--icon op-btn--ghost rtile__withdraw"

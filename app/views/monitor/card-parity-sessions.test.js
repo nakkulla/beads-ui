@@ -1227,6 +1227,16 @@ describe('slot-released wait parity (UI-h75o)', () => {
   test('draws the same waiting tile on both tabs', async () => {
     const raw = rawQueue();
     const { worker, monitor } = await drawBothTabs(undefined, {
+      interactive_sessions: {
+        'R-1:session_lane': {
+          bead_id: 'R-1',
+          kind: 'session_lane',
+          provider: 'claude',
+          attempt_id: 'att-r1',
+          state: 'live',
+          settled_at: null
+        }
+      },
       attempts: {
         ...raw.attempts,
         'att-r1': {
@@ -1243,6 +1253,7 @@ describe('slot-released wait parity (UI-h75o)', () => {
       return {
         parts: partsOf(card),
         grey: card.classList.contains('rtile--held'),
+        withdraw: card.querySelector('.rtile__withdraw') !== null,
         clock: card.querySelector('.rtile__elapsed')?.textContent?.trim(),
         reason: card.querySelector('.ui-notice')?.textContent?.trim(),
         accent: card.querySelector('.rtile__accent') !== null
@@ -1251,6 +1262,7 @@ describe('slot-released wait parity (UI-h75o)', () => {
 
     expect(worker_tile).toMatchObject({
       grey: true,
+      withdraw: true,
       clock: '대기 중',
       reason: '선행 작업 대기',
       accent: false

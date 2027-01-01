@@ -5097,6 +5097,24 @@ describe('실행 중 칸의 ✕ 내리기 (stall-reconcile D7)', () => {
     return /** @type {HTMLElement} */ (mount.querySelector('.rtile'));
   }
 
+  test.each([
+    ['work', false, true],
+    ['waiting', false, true],
+    ['conversation', false, false],
+    ['waiting', true, false]
+  ])('checks ✕ during %s with another window=%s', (phase, other, visible) => {
+    const own = { kind: 'session_lane', attempt_id: 'a1', settled_at: null };
+    const sessions = other ? [own, { ...own, attempt_id: 'a2' }] : [own];
+
+    const tile = renderTile({
+      status: 'running',
+      continuity: { phase, slot: phase === 'work' },
+      interactive_sessions: sessions
+    });
+
+    expect(Boolean(tile.querySelector('.rtile__withdraw'))).toBe(visible);
+  });
+
   test.each(Object.keys(WITHDRAWABLE))(
     'ends slot 1 of a %s tile with ✕ and ⋯',
     (kind) => {
