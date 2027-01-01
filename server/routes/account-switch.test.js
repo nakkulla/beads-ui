@@ -1160,7 +1160,7 @@ describe('claude active-account return through the shared switch path', () => {
     expect(invalidateUsageCache).toHaveBeenCalledExactlyOnceWith(4);
     expect(listener).toHaveBeenCalledExactlyOnceWith('claude');
     expect(order).toEqual(['invalidate', 'listener']);
-    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledExactlyOnceWith(expect.any(String), 'info');
   });
 
   test('records the auto switch for error attribution', async () => {

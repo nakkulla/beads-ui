@@ -21,6 +21,7 @@ import {
   verifyHistoricalReviewResponse
 } from '../../scripts/compare-review-evidence.js';
 import { HISTORICAL_REVIEW_RANGE } from '../../server/worker/compare-review-evidence.js';
+import { RECORD_DISCORD, opsCalls } from '../../test/ops-sender.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 
 // Every test below runs the REAL deploy script, which spawns `git`, a shell,
@@ -222,7 +223,7 @@ exec "$BDUI_TEST_PYTHON" "$@"
   fs.mkdirSync(path.join(home, 'bin'), { recursive: true });
   fs.writeFileSync(
     path.join(root, 'discord'),
-    `#!/bin/sh\nprintf 'discord %s\\n' "$1 $2" >> "$CALL_LOG"\n${options.discord_body || ''}\n`,
+    `#!/bin/sh\n${RECORD_DISCORD}\nprintf 'discord %s\\n' "$1 $2" >> "$CALL_LOG"\n${options.discord_body || ''}\n`,
     'utf8'
   );
   fs.symlinkSync(TOOL_LAUNCHER, path.join(home, 'bin', 'discord'));
@@ -1352,7 +1353,7 @@ exec "${process.execPath}" "$@"
       'authoring-compat: dotfiles=ac88b2a7 beads-ui=authoring-v1/bb6ab6ad auto=pass click=human copy=human report=1';
     const env = fixture({
       compat_output: report,
-      discord_body: 'printf "%s\\n" "$7" >> "$CALL_LOG"'
+      discord_body: 'printf "%s\\n" "$9" >> "$CALL_LOG"'
     });
 
     const result = run(env);
@@ -1366,12 +1367,25 @@ exec "${process.execPath}" "$@"
     const env = fixture({
       npm_body:
         'if [ "$1" = "run" ]; then echo private-build-output; exit 8; fi',
-      discord_body: 'printf "%s\\n" "$7" >> "$CALL_LOG"'
+      discord_body: 'printf "%s\\n" "$9" >> "$CALL_LOG"'
     });
 
     const result = run(env, { detached: false });
 
     expect(result.status).toBe(1);
+    expect(opsCalls(env.home)).toEqual([
+      [
+        '--channel',
+        'ops',
+        '--severity',
+        'failure',
+        '-c',
+        'red',
+        '-t',
+        'beads-ui 배포 실패',
+        expect.any(String)
+      ]
+    ]);
     expect(
       calls(env).filter((line) => line === 'discord --channel ops')
     ).toHaveLength(1);
@@ -1439,12 +1453,25 @@ exec "${process.execPath}" "$@"
       health: `ok ${STUB_INSTANCE_ID} bd_workspace_probe_red`,
       compat_output: 'private checker output',
       compat_exit: 3,
-      discord_body: 'printf "%s\\n" "$7" >> "$CALL_LOG"'
+      discord_body: 'printf "%s\\n" "$9" >> "$CALL_LOG"'
     });
 
     const result = run(env);
 
     expect(result.status).toBe(0);
+    expect(opsCalls(env.home)).toEqual([
+      [
+        '--channel',
+        'ops',
+        '--severity',
+        'warning',
+        '-c',
+        'yellow',
+        '-t',
+        '⚠️ beads-ui 배포 경고',
+        expect.any(String)
+      ]
+    ]);
     expect(
       calls(env).filter((line) => line === 'discord --channel ops')
     ).toHaveLength(1);
