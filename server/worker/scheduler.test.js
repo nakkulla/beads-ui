@@ -19987,6 +19987,10 @@ describe('scheduler provider hold and recovery', () => {
       raw.shift();
     }
     if (conditions.relayed) {
+      vi.stubEnv('CODEX_HOME', undefined);
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
       writeCodexRollouts(path.join(tmp_state, '.codex', 'sessions'), {
         root: 'codex-review-session',
         at: 850,

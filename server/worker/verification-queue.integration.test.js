@@ -717,6 +717,179 @@ const rounds_supported =
 const stopped_supported = installed_features.includes('stopped-check-v1');
 
 test.skipIf(!rounds_supported)(
+  'confirms an approved recheck only for the Worker session that resumed the turn',
+  async () => {
+    const { home, repo, env, git, quick } = await isolated(
+      'beads-ui',
+      INSTALLED
+    );
+    const bead_id = 'UI-1';
+    const worktree = path.join(repo, '.worktrees', bead_id);
+    // The host binds the approved command to this worktree's runner path.
+    fs.symlinkSync(path.dirname(RUNNER), path.join(repo, 'scripts'));
+    git('add', 'scripts');
+    git('commit', '-m', 'runner');
+    git('push', 'origin', 'HEAD:main');
+    const runner = path.join(worktree, 'scripts', 'run-verification.js');
+    git('worktree', 'add', '-b', bead_id, worktree);
+    fs.writeFileSync(path.join(worktree, 'change'), 'ready');
+    git('-C', worktree, 'add', 'change');
+    git('-C', worktree, 'commit', '-m', 'change');
+    planVitest(home, worktree, [{ exit: 1 }, { exit: 0 }]);
+    const original = 'UI-1-1823344567890-1';
+    const resumed = 'UI-1-1823344567890-2';
+    const worker = {
+      ...env,
+      WORKFLOW_BEAD_ID: bead_id,
+      BDUI_ATTEMPT_ID: original,
+      CODEX_THREAD_ID: 'thread-1',
+      CODEX_SILENT: '1',
+      BDUI_WORKER_DECISION: '1'
+    };
+    const options = {
+      cwd: worktree,
+      env: worker,
+      encoding: /** @type {const} */ ('utf8'),
+      timeout: 20000
+    };
+    const base = quick(1);
+    function prepareTurn() {
+      const ready = JSON.parse(
+        execFileSync(
+          'python3',
+          [
+            path.join(WORKFLOW, 'land-quick-fix.py'),
+            '--repo',
+            worktree,
+            '--remote',
+            'origin',
+            '--base',
+            'main',
+            '--pinned-base',
+            base.base_sha,
+            '--path',
+            'change',
+            '--message',
+            'change',
+            '--prepare-turn',
+            '--execution',
+            '-'
+          ],
+          {
+            ...options,
+            input: JSON.stringify({
+              bead_id,
+              parent_id: original,
+              owner_pid: process.pid,
+              request_id: 'landing'
+            })
+          }
+        )
+      );
+      expect(ready.result).toBe('ready');
+      return ready.turn;
+    }
+    const command = ['vitest', 'run'];
+    /**
+     * @param {string} owner
+     * @param {ReturnType<typeof prepareTurn>} turn
+     */
+    function approve(owner, turn) {
+      const approval = path.join(home, owner + '.json');
+      fs.writeFileSync(
+        approval,
+        JSON.stringify({
+          approval_id: owner,
+          approved: true,
+          paths: ['change'],
+          progress_version: 1,
+          repair_allowed: false,
+          command: [process.execPath, runner, 'managed-child', ...command],
+          request: {
+            ...base,
+            worktree,
+            bead_id,
+            owner,
+            attempt_id: owner,
+            request_id: owner,
+            route: 'check',
+            stage: 'pre-handoff',
+            obligation: 'automatic',
+            candidate: turn.candidate,
+            turn,
+            attempt_limit: 1
+          }
+        }),
+        { mode: 0o600 }
+      );
+      const receipt = spawnSync(
+        'python3',
+        [REPAIR, '--approval', approval],
+        options
+      );
+      expect(receipt.status, receipt.stdout + receipt.stderr).toBe(0);
+      return JSON.parse(receipt.stdout).file;
+    }
+    /**
+     * @param {string} file
+     * @param {string} [thread]
+     */
+    function launch(file, thread = worker.CODEX_THREAD_ID) {
+      return spawnSync(process.execPath, [runner, 'test', ...command], {
+        ...options,
+        env: {
+          ...worker,
+          CODEX_THREAD_ID: thread,
+          VERIFICATION_QUEUE_FILE: file
+        }
+      });
+    }
+    const first = launch(approve(original, prepareTurn()));
+    expect(first.status, first.stderr).toBe(1);
+    const turn = prepareTurn();
+    const identity = {
+      bead_id,
+      repo,
+      runner: 'codex',
+      session_id: worker.CODEX_THREAD_ID,
+      target_base: 'main',
+      kind: 'implementation',
+      dispatch_route: 'quick_fix',
+      exec_profile: {}
+    };
+    const key = createHash('sha256').update(repo).digest('hex').slice(0, 12);
+    const state = path.join(home, '.local/state/bdui', 'beads-ui-' + key);
+    fs.mkdirSync(state, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(state, 'queue.json'),
+      JSON.stringify({
+        attempts: {
+          [original]: { ...identity, attempt_id: original, status: 'waiting' },
+          [resumed]: {
+            ...identity,
+            attempt_id: resumed,
+            status: 'running',
+            continuation_mode: 'session',
+            resumed_from: original
+          }
+        }
+      }),
+      { mode: 0o600 }
+    );
+    worker.BDUI_ATTEMPT_ID = resumed;
+    const file = approve(resumed, turn);
+
+    const rejected = launch(file, 'another-thread');
+    const result = launch(file);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(rejected.status, rejected.stderr).toBe(125);
+    expect(runCount(home)).toBe(2);
+  },
+  60000
+);
+
+test.skipIf(!rounds_supported)(
   'worker_decision_roundtrip refreshes only the failed check on the same PR turn',
   async () => {
     const { createLandingTurns, operationTurn, operationContext } =

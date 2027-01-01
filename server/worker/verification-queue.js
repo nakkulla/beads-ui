@@ -182,7 +182,12 @@ export function createVerificationQueue(home = os.homedir()) {
     HOME: home,
     PATH: process.env.PATH,
     LC_ALL: 'C',
-    PYTHONDONTWRITEBYTECODE: '1'
+    PYTHONDONTWRITEBYTECODE: '1',
+    WORKFLOW_BEAD_ID: process.env.WORKFLOW_BEAD_ID,
+    BDUI_ATTEMPT_ID: process.env.BDUI_ATTEMPT_ID,
+    CODEX_THREAD_ID: process.env.CODEX_THREAD_ID,
+    CLAUDE_CODE_SESSION_ID: process.env.CLAUDE_CODE_SESSION_ID,
+    ANTIGRAVITY_CONVERSATION_ID: process.env.ANTIGRAVITY_CONVERSATION_ID
   };
 
   /**

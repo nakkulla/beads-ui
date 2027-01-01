@@ -1872,6 +1872,11 @@ export async function managedCommand({
       rounds
         ? {
             ...original,
+            // A resumed check must prove its checkout and original landing turn.
+            worktree: request.worktree,
+            bead_id: request.bead_id,
+            branch: request.branch,
+            turn: request.turn,
             worker_repair: request.worker_repair,
             attempt_id: request.attempt_id,
             worker_round: request.worker_round,
