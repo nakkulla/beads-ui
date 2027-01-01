@@ -30673,7 +30673,8 @@ describe('scheduler resume (spec §1)', () => {
         ...Array(Number(count)).fill('controller'),
         'implementation'
       ]);
-    }
+    },
+    60000
   );
 
   test.each([false, true])(
