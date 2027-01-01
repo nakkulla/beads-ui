@@ -400,9 +400,11 @@ export function providerResumeDialogTemplate(
     visibleModelChoices([model], disabled_models).length > 0;
   return html`<dialog
     class="op-dialog provider-resume-dialog"
-    aria-label=${handoff ? '워커로 이어가기' : '다른 방법으로 이어하기'}
+    aria-label=${handoff
+      ? 'Worker에 작업 재개 요청'
+      : '다른 방법으로 작업 재개'}
   >
-    <h2>${handoff ? '워커로 이어가기' : '다른 방법으로 이어하기'}</h2>
+    <h2>${handoff ? 'Worker에 작업 재개 요청' : '다른 방법으로 작업 재개'}</h2>
     <div class="provider-resume-dialog__fields">
       ${handoff
         ? ''
@@ -519,7 +521,7 @@ export function providerResumeDialogTemplate(
             ? '선택한 계정을 사용할 수 없습니다'
             : ''}
       >
-        이어하기
+        작업 재개
       </button>
     </div>
   </dialog>`;

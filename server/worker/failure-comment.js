@@ -90,6 +90,8 @@ export function attemptFailureComment(input) {
     }`,
     ...summaryRow(input?.summary),
     logRow(input?.log_path),
+    // dotfiles `bead-inputs.py` matches this line byte for byte to tell the
+    // record from a person's comment. A reworded one would hold the next claim.
     `- 다음: ${
       parked
         ? '파킹 타일의 [세션에서 이어가기] · [폐기]'

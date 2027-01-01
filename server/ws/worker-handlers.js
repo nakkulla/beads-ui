@@ -141,6 +141,11 @@ import {
   findAttemptPrompts,
   readAttemptPrompts
 } from '../worker/attempt-prompts.js';
+import {
+  attemptReturnKind,
+  focusAttemptWindow,
+  isPlainRestore
+} from '../worker/attempt-return.js';
 import { createBdMetadata } from '../worker/bd-metadata.js';
 import {
   applyDefer,
@@ -377,9 +382,12 @@ import {
   trimQueueProjection
 } from './snapshot-retention.js';
 import {
+  DIRECT_CAPABILITIES,
   SESSION_FINISH_SENT,
+  createSessionContinue,
   createSessionFinish,
   realpathOf,
+  repositoryRoot,
   runSessionHub
 } from './worker-handlers.session-finish.js';
 import {
@@ -1900,7 +1908,7 @@ export function beadTimelinesFor(workspace_key, queue, repo_operations = null) {
           : event.detail === 'auto_recovery'
             ? '자동 복구'
             : event.detail === 'manual_resume'
-              ? '수동 이어하기'
+              ? '수동 작업 재개'
               : null;
       if (label) {
         recorded.add(event.attempt_id);
@@ -5716,6 +5724,37 @@ export function decorateQueue(
   const ledger = /** @type {import('../worker/queue-store.js').Queue} */ (
     /** @type {unknown} */ (overlaid)
   );
+  const projected_attempts = attemptsWithUsage(queue, workspace_key);
+  for (const [bead_id, attempt] of latestImplementationAttempts(
+    ledger.attempts
+  )) {
+    const projected = /** @type {any} */ (
+      projected_attempts[attempt.attempt_id]
+    );
+    if (!projected) {
+      continue;
+    }
+    const kind = attemptReturnKind(workspace_key, source, attempt);
+    if (
+      !kind ||
+      (kind === 'restore' &&
+        (wait_state.external_waits.some(
+          (row) => row.root_dir === workspace_key && row.bead_id === bead_id
+        ) ||
+          resolveFailureContext(
+            ledger,
+            bead_id,
+            /** @type {any} */ (pr_observations[bead_id])?.foreign ?? null,
+            workspace_key
+          )))
+    ) {
+      continue;
+    }
+    projected_attempts[attempt.attempt_id] = {
+      ...projected,
+      session_return: kind
+    };
+  }
   const pr_wait = queue.pr_wait.map((/** @type {any} */ entry) => {
     const id = entry.bead_id;
     const observed = /** @type {any} */ (pr_observations[id]);
@@ -5806,7 +5845,7 @@ export function decorateQueue(
     declared_base,
     // Attempts carry the LIVE usage tally while they run (UI-raqh §1); the
     // persisted `Attempt.usage` stands on its own once they end.
-    attempts: attemptsWithUsage(queue, workspace_key),
+    attempts: projected_attempts,
     // `repo_ops` is the pinned declaration consumed by verify and deploy, plus
     // the canonical `repo_id` the attachment resolves it against.
     workspace_info: {
@@ -5940,6 +5979,7 @@ export function decorateQueue(
     // 버킷을 워커 채널 스냅샷도 싣는다 — 워커 탭 실행중 그리드가 같은 세션
     // 타일을 그린다. 제외 집합은 이 스냅샷의 레인·attempt에서 그 자리에서
     // 계산하므로 캐시가 낡아도 한 bead가 두 레인에 그려지지 않는다.
+    direct_session: DIRECT_CAPABILITIES.peek(),
     session_active: withSessionScope(
       mergeSessionRows(sessionActiveRows(workspace_key, queue), pending),
       bead_scope
@@ -7474,6 +7514,11 @@ export function handleSubscribeWorkerQueue(ws, req) {
   };
   subscribersFor(key).add(sub);
   log('subscribe-worker-queue %s ws=%s', client_id, key);
+  void DIRECT_CAPABILITIES.refresh(() => {
+    if (subscribersFor(key).has(sub)) {
+      fanout(key, queueStore().snapshot(key));
+    }
+  }).catch((err) => log('direct capabilities refresh failed: %o', err));
   ws.send(JSON.stringify(makeOk(req, { id: client_id })));
   try {
     const body = {
@@ -9319,8 +9364,8 @@ export async function handleWorkerExternalWait(ws, req) {
             : p.mode === 'fresh'
               ? '[새 세션으로]'
               : p.mode === 'session'
-                ? '[세션에서 이어가기]'
-                : '[워커로 이어가기]';
+                ? '[이어하기]'
+                : '[Worker에 작업 재개 요청]';
   if ('bead_id' in record) {
     queueStore().recordTimelineEvent(key, {
       bead_id: record.bead_id,
@@ -10164,7 +10209,17 @@ export async function handleWorkerAttemptResume(ws, req) {
     exec_override === undefined &&
     p.stop_id === undefined &&
     p.restart !== true &&
-    p.hub_account_handoff === undefined;
+    p.hub_account_handoff === undefined &&
+    // A person's reopened conversation still runs this session. Going on would
+    // put a second process on it, so the click is told to use or close it.
+    !(
+      result.reason === 'conversation_live' &&
+      isPlainRestore(
+        current.interactive_sessions?.[
+          current.attempts?.[p.attempt_id]?.bead_id + ':inquiry'
+        ]
+      )
+    );
   const force =
     !result.ok && !result.continuation_mismatch && plain
       ? await forceFromButton(key, {
@@ -12378,9 +12433,34 @@ export async function handleWorkerResolveInSession(ws, req) {
       (record) =>
         record.bead_id === p.bead_id && isImplementationAttempt(record)
     );
+  if (
+    p.attempt_id !== undefined &&
+    p.attempt_id !== latest_attempt?.attempt_id
+  ) {
+    ws.send(
+      JSON.stringify(
+        makeOk(req, {
+          bead_id: p.bead_id,
+          launched: false,
+          conflict: true,
+          session: 'not_launched',
+          reason: 'selection_changed',
+          queue: decorateQueue(key, current)
+        })
+      )
+    );
+    return;
+  }
+  const return_kind = attemptReturnKind(key, current, latest_attempt);
+  const lane = current.interactive_sessions?.[p.bead_id + ':session_lane'];
   const retained = latest_attempt?.continuity?.phase === 'conversation';
   const kind = retained ? 'session_lane' : 'inquiry';
   const original = current.interactive_sessions?.[p.bead_id + ':' + kind];
+  const restored =
+    !retained && original?.settled_at === null && isPlainRestore(original);
+  const focus_attempt = restored
+    ? matchesFocus(p, 'inquiry', original)
+    : return_kind === 'focus' && matchesFocus(p, 'session_lane', lane);
   const reenter =
     retained ||
     (original &&
@@ -12424,12 +12504,62 @@ export async function handleWorkerResolveInSession(ws, req) {
         );
         return;
       }
+    } else if (focus_attempt) {
+      live_window = await besideHaltActions(key, p.bead_id, async () => {
+        const bound = restored ? original : lane;
+        if (
+          !latest_attempt ||
+          latest_attempt.repo !== key ||
+          beadHoldsHandoffReservation(
+            current.interactive_sessions,
+            p.bead_id
+          ) ||
+          (bound?.settled_at === null &&
+            (bound.state !== 'live' ||
+              bound.attempt_id !== latest_attempt.attempt_id ||
+              bound.session_id !== latest_attempt.session_id ||
+              bound.provider !== latest_attempt.runner))
+        ) {
+          return null;
+        }
+        return focusAttemptWindow(
+          getWorkerRuntime().interactiveLauncher,
+          latest_attempt,
+          async (pane) => {
+            await review(null, 'conversation', pane);
+            if (queueStore().snapshot(key).revision !== current.revision) {
+              throw new Error('record_changed');
+            }
+          },
+          restored ? (original.pane_id ?? '') : null
+        );
+      }).catch((err) => {
+        if (err instanceof SessionReviewReply) {
+          throw err;
+        }
+        return null;
+      });
+      if (!live_window) {
+        ws.send(
+          JSON.stringify(
+            makeOk(req, {
+              bead_id: p.bead_id,
+              launched: false,
+              session: 'not_launched',
+              reason: 'window_unavailable',
+              queue: decorateQueue(key, queueStore().snapshot(key))
+            })
+          )
+        );
+        return;
+      }
     } else if (p.precheck === true) {
       for (const [kind, marker] of Object.entries(CONVERSATION_PANE_MARKERS)) {
         const record =
           current.interactive_sessions?.[`${p.bead_id}:${kind}`] ||
           (kind === 'resolve' ? sharedWindow(current, p.bead_id) : null);
         if (
+          (kind === 'session_lane' && record?.attempt_id) ||
           !matchesFocus(p, kind, record) ||
           !record ||
           record.state !== 'live' ||
@@ -12469,6 +12599,9 @@ export async function handleWorkerResolveInSession(ws, req) {
     return;
   }
   if (live_window !== null) {
+    if (focus_attempt) {
+      recordUserAction(key, p.bead_id, 'resolve_in_session', '[이어하기] 클릭');
+    }
     ws.send(
       JSON.stringify(
         makeOk(req, {
@@ -12522,18 +12655,21 @@ export async function handleWorkerResolveInSession(ws, req) {
   // outlived the settle window, read by the same predicate the judgment uses.
   /** @type {Record<string, any>|undefined} */
   let takeover_job;
+  let external_wait = false;
   if (!recovery) {
     try {
       const found = getWorkerRuntime().externalWaitStore?.findByBead(
         key,
         p.bead_id
       );
+      external_wait = !!found;
       completing =
         found?.stage === 'completing' && found.owner.kind === 'session'
           ? found
           : null;
       takeover_job = unresolvedTakeoverJob(found, Date.now());
     } catch (err) {
+      external_wait = true;
       log('external wait read failed for %s/%s: %o', key, p.bead_id, err);
     }
   }
@@ -12577,12 +12713,16 @@ export async function handleWorkerResolveInSession(ws, req) {
       : null;
   // A handoff reservation of any kind is an operation in progress for this
   // Bead (UI-18a5 §3.4): only the pass that settles it may end it.
+  const restore =
+    return_kind === 'restore' && !external_wait && failure === null && !paused;
   const refusal =
-    failure === null && completing === null && paused === null
-      ? 'no_terminal_failure'
-      : beadHoldsHandoffReservation(current.interactive_sessions, p.bead_id)
-        ? 'handoff_pending'
-        : null;
+    recovery && latest_attempt?.resume_reserved
+      ? 'resume_reserved'
+      : failure === null && completing === null && paused === null && !restore
+        ? 'no_terminal_failure'
+        : beadHoldsHandoffReservation(current.interactive_sessions, p.bead_id)
+          ? 'handoff_pending'
+          : null;
   if (refusal !== null) {
     ws.send(
       JSON.stringify(
@@ -12606,25 +12746,27 @@ export async function handleWorkerResolveInSession(ws, req) {
   let result;
   // Row order mirrors `tileResolveFields`: recovery, takeover, 외부 작업
   // 완료, then a failure or the park, and last a person's own pause.
-  /** @type {'stop'|'failure'|'external'|'takeover'|'paused'} */
-  const row = recovery
-    ? 'stop'
-    : takeover_job
-      ? 'takeover'
-      : completing
-        ? 'external'
-        : paused
-          ? 'paused'
-          : failure?.failure_class === '파킹'
-            ? 'stop'
-            : 'failure';
+  /** @type {'stop'|'failure'|'external'|'takeover'|'paused'|'restore'} */
+  const row = restore
+    ? 'restore'
+    : recovery
+      ? 'stop'
+      : takeover_job
+        ? 'takeover'
+        : completing
+          ? 'external'
+          : paused
+            ? 'paused'
+            : failure?.failure_class === '파킹'
+              ? 'stop'
+              : 'failure';
   // A newer session owns the Bead its failed attempt sits on (UI-68r5 §3.4):
   // no failure conversation is opened on that failure, whatever a stale screen
   // drew. Only the failure row is judged — a successor session's own 외부
   // 작업 완료 row keeps its click and its own resume checks.
   /** @type {string|null} */
   let owner_refusal = null;
-  if (row === 'failure') {
+  if (row === 'failure' || row === 'restore') {
     try {
       owner_refusal = await workerSessionOwnerRefusal(key, p.bead_id);
     } catch (err) {
@@ -12681,6 +12823,28 @@ export async function handleWorkerResolveInSession(ws, req) {
               command: null,
               bridge_active: false
             };
+    } else if (row === 'restore') {
+      result = await besideHaltActions(key, p.bead_id, () =>
+        getWorkerRuntime().directionInquiry.restoreForClick(
+          key,
+          latest_attempt,
+          () => {
+            const fresh = queueStore().snapshot(key, { strict: true });
+            if (
+              fresh.revision !== current.revision ||
+              getWorkerRuntime().humanWaitStore.blocks(key, p.bead_id) ||
+              attemptReturnKind(
+                key,
+                fresh,
+                fresh.attempts[latest_attempt.attempt_id]
+              ) !== 'restore'
+            ) {
+              throw new Error('record_changed');
+            }
+          },
+          review
+        )
+      );
     } else if (row === 'stop') {
       result = await besideHaltActions(key, p.bead_id, () =>
         getWorkerRuntime().directionInquiry.launchForClick(
@@ -12746,12 +12910,7 @@ export async function handleWorkerResolveInSession(ws, req) {
     ws.send(JSON.stringify(makeOk(req, { ...result, launched: false, row })));
     return;
   }
-  recordUserAction(
-    key,
-    p.bead_id,
-    'resolve_in_session',
-    '[세션에서 이어가기] 클릭'
-  );
+  recordUserAction(key, p.bead_id, 'resolve_in_session', '[이어하기] 클릭');
   const latest = /** @type {any} */ (queueStore().snapshot(key));
   ws.send(
     JSON.stringify(
@@ -12783,11 +12942,13 @@ export async function handleWorkerResolveInSession(ws, req) {
         ...(row === 'external'
           ? { owner_tmux: result.owner_tmux || null }
           : {}),
-        failure_class: failure
-          ? failure.failure_class
-          : paused
-            ? '일시정지'
-            : '외부 작업 완료',
+        failure_class: restore
+          ? null
+          : failure
+            ? failure.failure_class
+            : paused
+              ? '일시정지'
+              : '외부 작업 완료',
         queue: decorateQueue(key, latest)
       })
     )
@@ -12894,12 +13055,20 @@ export async function handleWorkerSpecAuthoringSession(ws, req) {
 }
 
 /**
- * Session ids with a `[마무리]` send under way in this server process. Memory
+ * Bead keys and session ids with a direct action under way. Memory
  * only: a restart forgets it, as the spec's `in_flight` contract says.
  *
  * @type {Set<string>}
  */
 const SESSION_FINISH_IN_FLIGHT = new Set();
+
+/**
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
+export async function handleWorkerSessionContinue(ws, req) {
+  await handleDirectSession(ws, req, 'continue');
+}
 
 /**
  * Send the finish directive to a direct session tile's own session (UI-lxxf).
@@ -12911,7 +13080,26 @@ const SESSION_FINISH_IN_FLIGHT = new Set();
  * @param {RequestEnvelope} req
  */
 export async function handleWorkerSessionFinish(ws, req) {
+  await handleDirectSession(ws, req, 'finish');
+}
+
+/**
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ * @param {'continue'|'finish'} operation
+ */
+async function handleDirectSession(ws, req, operation) {
   const p = /** @type {any} */ (req.payload || {});
+  const socket = /** @type {any} */ (ws);
+  if (
+    socket.read_only === true ||
+    socket.can_write === false ||
+    p.read_only === true ||
+    p.can_write === false
+  ) {
+    ws.send(JSON.stringify(makeError(req, 'read_only', 'read only')));
+    return;
+  }
   if (typeof p.bead_id !== 'string' || p.bead_id.trim().length === 0) {
     ws.send(
       JSON.stringify(
@@ -12924,8 +13112,20 @@ export async function handleWorkerSessionFinish(ws, req) {
   if (key === null) {
     return;
   }
-  const finish = createSessionFinish(sessionDependencies(ws));
-  const result = await finish({ root_dir: key, bead_id: p.bead_id });
+  const request = {
+    root_dir: key,
+    bead_id: p.bead_id,
+    request_id: p.request_id,
+    session: p.session
+  };
+  if (operation === 'continue') {
+    const result = await createSessionContinue(sessionDependencies(ws))(
+      request
+    );
+    ws.send(JSON.stringify(makeOk(req, result)));
+    return;
+  }
+  const result = await createSessionFinish(sessionDependencies(ws))(request);
   if (result.sent === true) {
     SESSION_FINISH_SENT.remember(key, p.bead_id, new Date().toISOString());
   }
@@ -12961,12 +13161,11 @@ function sessionDependencies(ws) {
         : null;
     },
     snapshot: (root_dir) => {
-      const queue = withExternalPrWait(
-        root_dir,
-        queueStore().snapshot(root_dir)
-      );
+      const raw = queueStore().snapshot(root_dir, { strict: true });
+      const queue = withExternalPrWait(root_dir, raw);
       return {
         ...queue,
+        session_handoffs: raw.session_handoffs,
         session_ownership: sessionOwnershipFor(root_dir, queue)
       };
     },
@@ -12985,6 +13184,7 @@ function sessionDependencies(ws) {
       };
     },
     runHub: runSessionHub,
+    repositoryRoot,
     realpath: realpathOf
   };
 }
@@ -13119,6 +13319,8 @@ async function focusLiveConversation(queue, bead_id, payload, beforeFocus) {
       queue.interactive_sessions?.[`${bead_id}:${kind}`] ||
       (kind === 'resolve' ? sharedWindow(queue, bead_id) : null);
     if (
+      // An attempt-backed lane must pass the stronger identity checks above.
+      (kind === 'session_lane' && record?.attempt_id) ||
       !matchesFocus(payload, kind, record) ||
       !record ||
       record.state !== 'live' ||
@@ -13567,7 +13769,7 @@ export async function handleWorkerConversationHandoff(ws, req) {
     key,
     p.bead_id,
     'conversation_handoff',
-    '[워커로 이어가기] 클릭'
+    '[Worker에 작업 재개 요청] 클릭'
   );
   const latest = /** @type {any} */ (queueStore().snapshot(key));
   ws.send(

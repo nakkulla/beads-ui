@@ -30,7 +30,7 @@ export function chooseContinuation(mismatch, doc = document) {
   }
   prior.type = 'button';
   prior.className = 'op-btn';
-  prior.textContent = '기존 session 이어하기';
+  prior.textContent = '기존 세션에서 작업 재개';
   prior.disabled = mismatch.prior_available === false;
   fresh.type = 'button';
   fresh.className = 'op-btn';

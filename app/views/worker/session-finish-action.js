@@ -1,13 +1,7 @@
 import { showToast } from '../../utils/toast.js';
 import { defaultExternalWaitConfirm } from './external-wait-action.js';
 
-/**
- * Shared click rule for the `[마무리]` button of a direct session tile on the
- * Worker and Monitor tabs (UI-lxxf §3.3): one confirm, one
- * `worker-session-finish` request, one sentence per reply.
- */
-
-/** The request type; the server never receives a session id from the card. */
+export const SESSION_CONTINUE_DIRECT = 'worker-session-continue';
 export const SESSION_FINISH_OP = 'worker-session-finish';
 
 /** Sentence per `delivery` of a `sent: true` reply. */
@@ -19,8 +13,44 @@ const DELIVERY_TEXT = {
 
 /** Sentence per refusal code that has its own wording. */
 const REFUSAL_TEXT = {
+  conflict: '작업 폴더나 요청 대상이 다릅니다 · 최신 카드를 확인하세요',
+  state_changed: '창이나 실행이 바뀌었습니다 · 최신 카드를 확인하세요',
+  ambiguous_target: '같은 대화가 여러 창에 있습니다 · 원래 창을 확인하세요',
+  process_remains: '남아 있는 실행을 확인한 뒤 원래 창으로 돌아가세요',
+  worker_owned: 'Worker가 맡은 작업입니다 · Worker 카드를 확인하세요',
+  account_changed: '대화 계정을 확인할 수 없습니다 · 원래 계정을 확인하세요',
+  not_resumable: '대화 기록을 읽지 못했습니다 · 원래 계정과 기록을 확인하세요',
+  session_starting: '같은 대화를 열고 있습니다 · 잠시 뒤 다시 확인하세요',
+  startup_screen: '시작 화면에서 기다립니다 · 이어하기로 창에 가서 답하세요',
+  start_failed: '실행기를 시작하지 못했습니다 · 실행기 설정을 확인하세요',
+  select_failed: '창을 선택하지 못했습니다 · 원래 창을 확인하세요',
+  already_attempted:
+    '최근에 마감 지시를 이미 보냈습니다 · 세션 기록을 확인하세요',
+  reconcile_request: '앞선 요청이 끝났는지 같은 버튼으로 확인하세요',
+  not_delivered: '마감 지시가 전달되지 않았습니다 · 세션 기록을 확인하세요',
+  interrupted: '처리가 중단됐습니다 · 원래 창과 세션 기록을 확인하세요',
+  ended: '확인 전에 창이 닫혔습니다 · 세션 기록을 확인하세요',
+  request_missing: '요청 내역을 찾지 못했습니다 · 세션 기록을 확인하세요',
+  session_changed: '현재 대화가 바뀌었습니다 · 최신 카드를 확인하세요',
+  not_local: '이 기기에서 확인할 수 없습니다 · 원래 기기에서 대화를 확인하세요',
+  handoff_pending: '인계가 남아 있습니다 · 다른 작업에서 인계를 이어가세요',
+  hub_unverified:
+    '허브 지원 여부를 확인하지 못했습니다 · 잠시 뒤 다시 확인하세요',
+  hub_unsupported:
+    '이 허브는 요청을 지원하지 않습니다 · 설치 버전을 확인하세요',
+  hub_unavailable: '세션 허브에 연결하지 못했습니다 · 세션 기록을 확인하세요',
+  hub_invalid_response: '허브 응답을 읽지 못했습니다 · 세션 기록을 확인하세요',
+  no_session_ref: '대화 정보가 없습니다 · 최신 카드를 확인하세요',
+  provider_unsupported:
+    '지원하지 않는 실행기입니다 · 원래 실행기에서 확인하세요',
+  invalid_request_id: '요청 번호가 올바르지 않습니다 · 화면을 새로 고치세요',
+  unsafe_session_id: '대화 식별자가 올바르지 않습니다 · 최신 카드를 확인하세요',
+  invalid_bead_id: '이슈 식별자가 올바르지 않습니다 · 최신 카드를 확인하세요',
+  repo_not_allowed: '허용된 저장소와 작업 폴더를 확인하세요',
+  conversation_live: '대화 창에서 이어가거나 창을 닫은 뒤 다시 재개하세요',
   session_open: '세션이 아직 열려 있습니다',
-  session_unverified: '세션이 닫혔는지 확인할 수 없습니다',
+  session_unverified:
+    '세션이 닫혔는지 확인할 수 없습니다 · 원래 창을 확인하세요',
   prior_attempt_present: '이 작업은 이미 Worker에 있거나 사람이 인수했습니다',
   worker_ineligible: 'Worker 무인 실행이 허용되지 않은 작업입니다',
   human_wait: '사람의 답을 기다리는 보류 요청이 있습니다',
@@ -39,17 +69,17 @@ const REFUSAL_TEXT = {
     '세션 창을 열었지만 폴더 신뢰 확인에서 멈췄습니다 · 그 창에서 답하면 지시가 이어집니다',
   resume_unconfirmed:
     '지시를 보냈지만 전달을 확인하지 못했습니다 · ▤ 세션에서 확인하세요',
-  not_confirmed:
-    '지시를 보냈지만 전달을 확인하지 못했습니다 · ▤ 세션에서 확인하세요',
+  not_confirmed: '결과를 확인하지 못했습니다 · 세션 기록을 확인하세요',
   modal_blocked:
-    '세션이 질문·승인 창을 띄운 상태라 보내지 않았습니다 · 그 창에 먼저 답하세요',
-  user_typing: '세션 입력란이 비었는지 확인하지 못해 보내지 않았습니다',
+    '세션이 질문·승인 창을 띄운 상태라 보내지 않았습니다 · 이어하기로 그 창에 가서 먼저 답하세요',
+  user_typing:
+    '세션에 입력 중일 수 있습니다 · 이어하기로 그 창에 가서 먼저 답하세요',
   observe_only: '이 세션에는 입력할 수 없습니다 · 그 창에서 직접 마무리하세요',
   busy: '다른 조작이 이 세션을 쓰는 중입니다 · 잠시 뒤 다시 누르세요',
   in_flight: '다른 조작이 이 세션을 쓰는 중입니다 · 잠시 뒤 다시 누르세요',
   not_session_tile: '직접 세션 타일이 아닙니다 · 화면을 새로 고치세요',
   session_mismatch:
-    '기록된 세션이 이 저장소의 세션인지 확인하지 못해 보내지 않았습니다'
+    '기록된 세션이 이 저장소의 세션인지 확인하지 못해 중단했습니다 · 최신 카드를 확인하세요'
 };
 
 /**
@@ -89,10 +119,23 @@ export async function sendClosedHandoff(send) {
 /**
  * The toast text and tone of one `worker-session-finish` reply.
  *
- * @param {{ sent?: boolean, delivery?: string|null, reason?: string|null }|null|undefined} res
+ * @param {{ window?:string,outcome?:string,selected?:boolean,sent?: boolean, delivery?: string|null, reason?: string|null }|null|undefined} res
  * @returns {{ text: string, variant: 'success'|'warning'|'error' }}
  */
 export function sessionFinishToast(res) {
+  if (
+    res?.selected === true &&
+    res.outcome !== 'unknown' &&
+    res.outcome !== 'in_progress'
+  ) {
+    return {
+      text:
+        res.window === 'restored'
+          ? '같은 대화를 복원하고 창으로 이동했습니다'
+          : '원래 대화 창으로 이동했습니다',
+      variant: 'success'
+    };
+  }
   if (res?.sent === true) {
     const text = Object.hasOwn(DELIVERY_TEXT, String(res.delivery))
       ? DELIVERY_TEXT[/** @type {keyof typeof DELIVERY_TEXT} */ (res.delivery)]
@@ -100,57 +143,168 @@ export function sessionFinishToast(res) {
     return { text, variant: 'success' };
   }
   const reason = typeof res?.reason === 'string' ? res.reason : '';
-  if (Object.hasOwn(REFUSAL_TEXT, reason)) {
-    return {
-      text: REFUSAL_TEXT[/** @type {keyof typeof REFUSAL_TEXT} */ (reason)],
-      variant: 'warning'
-    };
-  }
+  const known = Object.hasOwn(REFUSAL_TEXT, reason);
+  const message = known
+    ? REFUSAL_TEXT[/** @type {keyof typeof REFUSAL_TEXT} */ (reason)]
+    : `결과를 확인해 주세요 · ${reason || 'unknown'}`;
+  const uncertain =
+    !res || res.outcome === 'unknown' || res.outcome === 'in_progress';
+  const opened = res?.window === 'restored';
+  const status = opened
+    ? '창을 열었습니다 · '
+    : res?.window === 'opening'
+      ? '창을 여는 중입니다 · '
+      : '';
+  const pending = uncertain
+    ? (res?.outcome === 'in_progress' ? '처리 중입니다' : '결과 미확인') +
+      ' · 다시 보내지 않았습니다 · 같은 버튼으로 확인하세요'
+    : '';
   return {
-    text: `마감 지시를 보내지 못했습니다 · ${reason || 'unknown'}`,
-    variant: 'error'
+    text:
+      status +
+      [pending, uncertain && !reason ? '' : message]
+        .filter(Boolean)
+        .join(' · '),
+    variant: known || uncertain ? 'warning' : 'error'
   };
 }
 
 /**
- * Confirm once, send `worker-session-finish` with the card's Bead and
- * repository, and toast the reply. The Bead and repository come from the
- * enclosing tile's `data-bead-id` and `data-root-dir`, so the button itself
- * carries no Bead identity. A tile without `data-root-dir` (the one-repo Worker
- * tab) sends `deps.root_dir`, the tab's own repository. A cancelled confirm
- * sends nothing, and so does a disabled button: a click on its elapsed-time
- * span can still reach the delegated handler in some browsers (UI-wjrm).
+ * Keep uncertain IDs across tab switches and snapshots. Only another click
+ * checks the same request. A settled reply releases its ID.
  *
- * @param {HTMLElement} button - Sits in a `.rtile` tile.
- * @param {{ transport: (type: string, payload?: unknown) => Promise<any>, confirm?: (message: string) => boolean, root_dir?: string }} deps
- * @returns {Promise<boolean>} Whether a request was sent.
+ * @type {Map<string,{identity:string,id:string,busy:boolean,legacy:boolean}>}
+ */
+const requests = new Map();
+
+/**
+ * @param {string} root
+ * @param {string} bead
+ * @param {string} operation
+ * @param {string} provider
+ * @param {string} session_id
+ */
+function requestState(root, bead, operation, provider, session_id) {
+  const key = JSON.stringify([root, bead, operation]);
+  const identity = JSON.stringify([provider, session_id]);
+  const previous = requests.get(key);
+  if (previous && previous.identity !== identity) {
+    requests.delete(key);
+  }
+  return { key, identity, request: requests.get(key) };
+}
+
+/**
+ * @param {string} root
+ * @param {string} bead
+ * @param {string} operation
+ * @param {{provider:string,session_id:string}|null} current
+ */
+export function directBusy(root, bead, operation, current) {
+  return (
+    !!current &&
+    !!requestState(root, bead, operation, current.provider, current.session_id)
+      .request?.busy
+  );
+}
+
+/**
+ * @param {HTMLElement} button
+ * @param {{transport:(type:string,payload?:unknown)=>Promise<any>,confirm?:(message:string)=>boolean,root_dir?:string,refresh?:()=>void}} deps
  */
 export async function runSessionFinishAction(button, deps) {
-  if (button instanceof HTMLButtonElement && button.disabled) {
-    return false;
-  }
   const tile = /** @type {HTMLElement|null} */ (button.closest('.rtile'));
-  const bead_id = tile?.dataset.beadId || '';
-  if (!bead_id) {
+  const bead_id = tile?.dataset.beadId;
+  const provider = tile?.dataset.currentProvider;
+  const session_id = tile?.dataset.currentSession;
+  if (!bead_id || !provider || !session_id || button.matches(':disabled')) {
     return false;
   }
-  const confirm_fn = deps.confirm || defaultExternalWaitConfirm;
+  const root_dir = tile?.dataset.rootDir || deps.root_dir || '';
+  const finish = button.dataset.resolveOp !== SESSION_CONTINUE_DIRECT;
+  const op = finish ? SESSION_FINISH_OP : SESSION_CONTINUE_DIRECT;
+  const { key, identity, request } = requestState(
+    root_dir,
+    bead_id,
+    op,
+    provider,
+    session_id
+  );
+  if (request?.busy) {
+    return false;
+  }
+  const confirmFn = deps.confirm || defaultExternalWaitConfirm;
+  const legacy = finish && button.hasAttribute('data-legacy-finish');
+  if (request && legacy && !request.legacy) {
+    showToast(
+      '이전 요청은 구판 허브에서 확인할 수 없습니다 · 세션 기록을 확인하세요',
+      'warning',
+      4000
+    );
+    return false;
+  }
   if (
-    !confirm_fn(
+    request &&
+    request.legacy &&
+    !confirmFn(
+      `${bead_id} 마무리 결과를 확인하지 못했습니다. 구판 허브에서는 마감 지시가 중복될 수 있습니다. 세션 기록을 확인한 뒤 다시 요청할까요?`
+    )
+  ) {
+    return false;
+  }
+  if (
+    finish &&
+    !request &&
+    !confirmFn(
       `${bead_id} 마무리 — 세션에 마감 지시를 보냅니다. 세션이 이 Bead의 남은 마감 절차를 끝냅니다(직접 닫는 작업은 닫힘, PR로 전달하는 작업은 PR 전달까지).`
     )
   ) {
     return false;
   }
+  // `crypto.randomUUID` is missing on a plain-HTTP tailnet page.
+  const active = request || {
+    identity,
+    legacy,
+    id: Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-'),
+    busy: false
+  };
+  active.busy = true;
+  requests.set(key, active);
+  deps.refresh?.();
   try {
-    const res = await deps.transport(SESSION_FINISH_OP, {
+    const res = await deps.transport(op, {
       bead_id,
-      root_dir: tile?.dataset.rootDir || deps.root_dir || ''
+      root_dir,
+      request_id: active.id,
+      session: { provider, session_id }
     });
+    if (
+      requests.get(key) === active &&
+      (res?.outcome === 'completed' ||
+        res?.outcome === 'refused' ||
+        (!res?.outcome && (res?.sent === true || res?.selected === true)))
+    ) {
+      requests.delete(key);
+    }
     const toast = sessionFinishToast(res);
-    showToast(toast.text, toast.variant, 4000);
+    showToast(
+      legacy && requests.get(key) === active
+        ? '마감 지시 전달 여부를 확인하지 못했습니다 · 다시 보내지 않았습니다 · 세션 기록을 확인하세요'
+        : toast.text,
+      toast.variant,
+      4000
+    );
   } catch {
-    showToast('마감 지시 요청에 실패했습니다', 'error', 4000);
+    showToast(
+      legacy
+        ? '연결이 끊겨 결과를 확인하지 못했습니다 · 구판 허브에서는 세션 기록을 확인하세요'
+        : '연결이 끊겨 결과를 확인하지 못했습니다 · 같은 버튼으로 이전 요청을 확인하세요',
+      'error',
+      4000
+    );
+  } finally {
+    active.busy = false;
+    deps.refresh?.();
   }
   return true;
 }

@@ -291,7 +291,7 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
       cardsByBead(monitor).get(bead_id)
     );
     expect(partsOf(monitor_card)).toEqual(partsOf(worker_card));
-    expect(worker_card.textContent).toContain('세션에서 이어가기');
+    expect(worker_card.textContent).toContain('세션에서 해결');
   });
 
   test('shows the spec authoring action on a non-blocking follow-up candidate in both tabs', async () => {
@@ -748,7 +748,7 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     }
   });
 
-  test('stands [세션에서 이어가기] in the foot of a paused tile on both tabs (UI-6kj0 §3.2)', async () => {
+  test('stands [이어하기] in the foot of a paused tile on both tabs (UI-6kj0 §3.2)', async () => {
     fixture.extra_rows = [row('P-1', { status: 'in_progress' })];
     const { worker, monitor } = await drawBothTabs(undefined, {
       attempts: {

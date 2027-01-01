@@ -10355,7 +10355,7 @@ describe('manual deploy failure conversation (UI-jbl1 §3.1)', () => {
     expect(messages[0].split('\n')[0]).toBe(
       '🤖 🙋 확인 필요 · 수동 배포 실패 — manual'
     );
-    expect(messages[0]).toContain('대화를 열지 못함 — [세션에서 이어가기]');
+    expect(messages[0]).toContain('대화를 열지 못함 — [세션에서 해결]');
   });
 
   test('launches and notifies for a terminal reached through a consumed retry', async () => {

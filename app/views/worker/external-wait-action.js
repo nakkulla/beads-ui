@@ -55,7 +55,7 @@ export function sessionWindowText(res) {
 }
 
 /**
- * The success sentence of a `[세션에서 이어가기]` launch, shared by the Worker
+ * The success sentence of a `[이어하기]` launch, shared by the Worker
  * and Monitor tabs: the window sentence, then the fresh-session caveat when the
  * recorded session was not reopened. The caveat stays on purpose — a fresh
  * session and a fork look the same from outside. The runner is the RESULT's,
@@ -69,6 +69,9 @@ export function resolveLaunchText(res) {
   // A fork, a same-session conversation (`resume`, UI-nuwy §3.2) or an
   // 외부 작업 완료 session resume (`session`) reopened exactly the session
   // the card names, so it needs no caveat.
+  if (res.row === 'restore') {
+    return '같은 대화를 복원했습니다 · ' + opened;
+  }
   if (res.mode === 'fork' || res.mode === 'resume' || res.mode === 'session') {
     return opened;
   }
@@ -78,7 +81,7 @@ export function resolveLaunchText(res) {
 
 /**
  * Toast text for a `mode: 'session'` resume response — the detail panel's
- * external op and an 외부 작업 완료 row's `[세션에서 이어가기]` reply alike
+ * external op and an 외부 작업 완료 row's `[이어하기]` reply alike
  * (UI-18a5 §3.2). Owner refusals never copy commands automatically.
  *
  * @param {Record<string, any>} res

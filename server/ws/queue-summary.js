@@ -36,6 +36,7 @@ const ATTEMPT_FIELDS = [
   'observed_effort',
   'speed',
   'session_id',
+  'session_return',
   'bead_session_ref',
   'exec',
   'exec_values',

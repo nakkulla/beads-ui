@@ -120,6 +120,7 @@ import {
   pushWorkerResources,
   workerQueueSubscribedWorkspaces
 } from './ws/worker-handlers.js';
+import { DIRECT_CAPABILITIES } from './ws/worker-handlers.session-finish.js';
 
 if (process.argv.includes('--debug') || process.argv.includes('-d')) {
   enableAllDebug();
@@ -256,6 +257,10 @@ startAgyModelList(agyModelList(), () => {
 // only by the server process — a test that decorates a queue never reaches
 // jev or the key.
 installPlacementService();
+
+// What the session hub can do for direct sessions. Asked only by the server
+// process, before the first screen, for the same reason.
+void DIRECT_CAPABILITIES.start();
 
 const watch_root = startup_workspace_root || config.root_dir;
 const db_watcher = watchDb(watch_root, () => {

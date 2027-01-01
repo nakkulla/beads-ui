@@ -27,8 +27,19 @@ describe('실패 hand-off 댓글 형식 (record-timeline-retention §9)', () => 
     });
 
     expect(text).toContain('## 🤖 세션 파킹 기록');
-    expect(text).toContain('- 다음: 파킹 타일의 [세션에서 이어가기] · [폐기]');
   });
+
+  test.each([
+    [true, '- 다음: 파킹 타일의 [세션에서 이어가기] · [폐기]'],
+    [false, '- 다음: 실패 타일의 [이어하기] · [폐기]']
+  ])(
+    'ends with the line dotfiles matches byte for byte (parked: %s)',
+    (parked, line) => {
+      const text = attemptFailureComment({ parked, cause: 'exit' });
+
+      expect(text.split('\n').at(-1)).toBe(line);
+    }
+  );
 
   test('omits the summary row when the failure produced no line', () => {
     const text = attemptFailureComment({ cause: 'session_failed' });

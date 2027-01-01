@@ -3214,7 +3214,11 @@ describe('views/worker', () => {
       .querySelector('.rtile[data-attempt-id="parked"] .rtile__resolve')
       ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     await flush();
-    const payload = { bead_id: 'PARKED', expected_revision: 1 };
+    const payload = {
+      bead_id: 'PARKED',
+      attempt_id: 'parked',
+      expected_revision: 1
+    };
     expect(
       transport.mock.calls.filter(([op]) => op === 'worker-resolve-in-session')
     ).toEqual([
@@ -3297,7 +3301,7 @@ describe('views/worker', () => {
             actions: [
               {
                 op: 'worker-attempt-resume',
-                label: '[워커로 이어가기]',
+                label: '[Worker에 작업 재개 요청]',
                 payload: { attempt_id: 'recovery' }
               }
             ]
@@ -3353,7 +3357,7 @@ describe('views/worker', () => {
             actions: [
               {
                 op: 'worker-conversation-handoff',
-                label: '[워커로 이어가기]',
+                label: '[Worker에 작업 재개 요청]',
                 payload: {
                   bead_id: 'PARKED',
                   root_dir: '/repo',
@@ -3433,7 +3437,7 @@ describe('views/worker', () => {
             actions: [
               {
                 op: 'worker-conversation-handoff',
-                label: '[워커로 이어가기]',
+                label: '[Worker에 작업 재개 요청]',
                 payload: {
                   bead_id: 'PAUSED',
                   root_dir: '/repo',
@@ -3571,7 +3575,11 @@ describe('views/worker', () => {
       mount.querySelector('.rtile__resolve')
     ).click();
     await flush();
-    const payload = { bead_id: 'WAIT', expected_revision: 7 };
+    const payload = {
+      bead_id: 'WAIT',
+      attempt_id: 'recovery',
+      expected_revision: 7
+    };
     expect(
       transport.mock.calls.filter(([op]) => op === 'worker-resolve-in-session')
     ).toEqual([
@@ -4261,7 +4269,7 @@ describe('views/worker', () => {
       );
       const retry = row?.querySelector('.worker-mini__discard');
 
-      expect(retry?.textContent?.trim()).toBe('워커로 이어가기');
+      expect(retry?.textContent?.trim()).toBe('폐기 재시도');
       expect(row?.textContent).toContain('worktree_remove_failed:locked');
       expect(row?.textContent).toContain('/state/op1');
       retry?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -5531,7 +5539,7 @@ describe('views/worker', () => {
     const retry = /** @type {HTMLButtonElement} */ (
       mount.querySelector('.rtile[data-attempt-id="f1"] .rtile__discard')
     );
-    expect(retry.textContent?.trim()).toBe('워커로 이어가기');
+    expect(retry.textContent?.trim()).toBe('폐기 재시도');
     expect(retry.dataset.operationId).toBe('op-failed');
 
     retry.click();
@@ -6670,7 +6678,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     expect(cleanup.disabled).toBe(true);
     expect(cleanup.title).toContain('폐기 실패: revert_pr_failed');
     expect(discard.disabled).toBe(false);
-    expect(discard.textContent?.trim()).toBe('워커로 이어가기');
+    expect(discard.textContent?.trim()).toBe('폐기 재시도');
   });
 
   test('offers discard on a cleanup_failed tile even without observations', () => {
@@ -6965,7 +6973,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
       row.querySelector('.worker-mini__discard')
     );
     expect(row.getAttribute('draggable')).toBe('false');
-    expect(retry.textContent?.trim()).toBe('워커로 이어가기');
+    expect(retry.textContent?.trim()).toBe('폐기 재시도');
     expect(row.textContent).toContain('/state/op-queue');
 
     retry.click();
@@ -7344,7 +7352,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
       button.textContent?.trim()
     );
 
-    expect(labels).toContain('세션에서 이어가기');
+    expect(labels).toContain('세션에서 해결');
   });
 
   // UI-jw27 §4: terminal 실패 행 3종이 같은 출구를 얻는다. 자리는 슬롯 6 액션
@@ -7357,7 +7365,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
 
     const button = mount.querySelector('.worker-mini__resolve');
 
-    expect(button?.textContent?.trim()).toBe('세션에서 이어가기');
+    expect(button?.textContent?.trim()).toBe('세션에서 해결');
   });
 
   test('offers 세션에서 해결 on a needs_human completion row', () => {
@@ -7449,7 +7457,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
 
     const button = mount.querySelector('.worker-mini__resolve');
 
-    expect(button?.textContent?.trim()).toBe('세션에서 이어가기');
+    expect(button?.textContent?.trim()).toBe('세션에서 해결');
   });
 
   test('leaves the verify gate merge action clickable while holding (UI-6i6ws)', () => {
@@ -19585,7 +19593,7 @@ describe('external wait confirm and session resume (UI-r6xq §4.4)', () => {
     const { mount, view } = mountExternalWait(
       {
         op: 'external_wait_resume',
-        label: '[세션에서 이어가기]',
+        label: '[이어하기]',
         payload: {
           root_dir: '/repo',
           wait_id: 'w-0123456789ab',
@@ -19628,7 +19636,7 @@ describe('external wait confirm and session resume (UI-r6xq §4.4)', () => {
       const { mount, view } = mountExternalWait(
         {
           op: 'external_wait_resume',
-          label: '[세션에서 이어가기]',
+          label: '[이어하기]',
           payload: {
             root_dir: '/repo',
             wait_id: 'w-0123456789ab',
@@ -19669,7 +19677,7 @@ describe('external wait confirm and session resume (UI-r6xq §4.4)', () => {
     const { mount, view } = mountExternalWait(
       {
         op: 'external_wait_resume',
-        label: '[세션에서 이어가기]',
+        label: '[이어하기]',
         payload: {
           root_dir: '/repo',
           wait_id: 'w-0123456789ab',
@@ -19707,7 +19715,7 @@ describe('external wait confirm and session resume (UI-r6xq §4.4)', () => {
     const { mount, view } = mountExternalWait(
       {
         op: 'external_wait_resume',
-        label: '[세션에서 이어가기]',
+        label: '[이어하기]',
         payload: {
           root_dir: '/repo',
           wait_id: 'w-0123456789ab',
@@ -19809,7 +19817,7 @@ describe('resolve action while an interactive session lives (UI-ri8n)', () => {
     return { mount, queueStore };
   }
 
-  test('hides the running-tile button while the inquiry lives and restores it after', () => {
+  test('keeps the running-tile button while the inquiry lives and restores it after', () => {
     const base = {
       attempts: WAITING_ATTEMPT,
       wait_reasons: [recoveryReason('W1')]
@@ -19823,13 +19831,13 @@ describe('resolve action while an interactive session lives (UI-ri8n)', () => {
 
     queueStore.set(queueOf({ ...base, revision: 2, interactive_sessions: {} }));
 
-    expect(hidden).toBeNull();
+    expect(hidden).not.toBeNull();
     expect(
       mount.querySelector('.rtile[data-attempt-id="aw"] .rtile__resolve')
     ).not.toBeNull();
   });
 
-  test('hides the waiting-row button while the inquiry lives and restores it after', () => {
+  test('keeps the waiting-row button while the inquiry lives and restores it after', () => {
     const base = {
       queue: [{ bead_id: 'Q1', added_at: 1 }],
       wait_reasons: [recoveryReason('Q1')]
@@ -19841,7 +19849,7 @@ describe('resolve action while an interactive session lives (UI-ri8n)', () => {
 
     queueStore.set(queueOf({ ...base, revision: 2, interactive_sessions: {} }));
 
-    expect(hidden).toBeNull();
+    expect(hidden).not.toBeNull();
     expect(mount.querySelector('.worker-mini__resolve')).not.toBeNull();
   });
 
@@ -19876,24 +19884,24 @@ describe('resolve action while an interactive session lives (UI-ri8n)', () => {
     });
   }
 
-  test('hides the PR-wait button while a resolve session lives', () => {
+  test('keeps the PR-wait button while a resolve session lives', () => {
     const { mount } = mountQueue(prWaitQueue(liveSession('resolve', 'RD-1')));
 
     const button = mount.querySelector('.worker-mini__resolve');
 
-    expect(button).toBeNull();
+    expect(button?.textContent?.trim()).toBe('이어하기');
   });
 
   // UI-18a5 §3.2: 살아 있는 대화형 세션은 종류와 상관없이 세션 버튼을 거둔다
   // — external_resume도 그 Bead의 대화다.
-  test('hides the PR-wait button beside an external_resume session', () => {
+  test('keeps the PR-wait button beside an external_resume session', () => {
     const { mount } = mountQueue(
       prWaitQueue(liveSession('external_resume', 'RD-1'))
     );
 
     const button = mount.querySelector('.worker-mini__resolve');
 
-    expect(button).toBeNull();
+    expect(button?.textContent?.trim()).toBe('이어하기');
   });
 
   test('stands the PR-wait session button right before its worker continuation', () => {
@@ -19903,7 +19911,7 @@ describe('resolve action while an interactive session lives (UI-ri8n)', () => {
       mount.querySelectorAll('.worker-mini__foot .worker-mini__actions button')
     ).map((button) => button.textContent?.trim());
 
-    expect(labels.slice(0, 2)).toEqual(['세션에서 이어가기', '정리 재시도']);
+    expect(labels.slice(0, 2)).toEqual(['세션에서 해결', '정리 재시도']);
   });
 
   test('tones the already_running reply as info', () => {
@@ -19914,7 +19922,7 @@ describe('resolve action while an interactive session lives (UI-ri8n)', () => {
     expect(tone).toBe('info');
   });
 
-  test('hides the waiting-row button beside an external_resume session', () => {
+  test('keeps the waiting-row button beside an external_resume session', () => {
     const { mount } = mountQueue(
       queueOf({
         queue: [{ bead_id: 'Q1', added_at: 1 }],
@@ -19925,7 +19933,7 @@ describe('resolve action while an interactive session lives (UI-ri8n)', () => {
 
     const button = mount.querySelector('.worker-mini__resolve');
 
-    expect(button).toBeNull();
+    expect(button?.textContent?.trim()).toBe('이어하기');
   });
 
   test('names a refused handoff in the PR-wait session button tooltip', () => {

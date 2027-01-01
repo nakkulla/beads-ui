@@ -4255,6 +4255,33 @@ summary.repo-ops-log-viewer__attempt-head {
   margin-top: var(--sp-6);
 }
 
+.worker-actions {
+  display: contents;
+}
+.worker-actions [role='menu']:not([hidden]) {
+  display: grid;
+  flex: 1 0 100%;
+  min-width: 0;
+  max-width: 100%;
+  gap: var(--sp-6);
+}
+.worker-actions [role='none'] {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: var(--fs-caption);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.worker-actions .op-btn[role='menuitem'] {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+  min-height: var(--h-control);
+}
 .rtile__resume-alternate {
   flex: 0 0 auto;
   border: 1px solid var(--border-chip);

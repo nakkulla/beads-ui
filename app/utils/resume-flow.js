@@ -79,7 +79,7 @@ export async function runResumeFlow(options) {
         ? '정리 재시도'
         : kind === 'restart'
           ? '처음부터 시작'
-          : '이어하기';
+          : '작업 재개';
     showToast(
       resumeRefusalSentence(res.reason, label, res.route_change),
       'error',

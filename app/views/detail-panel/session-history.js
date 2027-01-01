@@ -1052,7 +1052,7 @@ const SESSION_OPEN_BLOCKED = {
  * because it answers the same question — which run produced this issue's work —
  * and a second shell would say they are different kinds of fact.
  *
- * The `⧉ 재개` sibling is NOT `↻ 이어하기`: that one asks the server to resume a
+ * The `⧉ 재개` sibling is NOT `↻ 작업 재개`: that one asks the server to resume a
  * Worker attempt, this one copies a command for a human terminal.
  *
  * @param {SessionRefView} view
@@ -1110,7 +1110,7 @@ function sessionRefRow(view, handlers) {
  * Session-history section (spec §5.6): lists a bead's past/live Worker attempts;
  * clicking a row opens the transcript drawer against the persisted (or live)
  * log. A failed/orphaned attempt with a captured session id carries a separate
- * "↻ 이어하기" button (spec §1) — the row-click=open convention stays intact
+ * "↻ 작업 재개" button (spec §1) — the row-click=open convention stays intact
  * because the button is a sibling, not a nested control. The button is ACTIVE
  * only on the newest eligible leaf of a resume lineage; an ancestor already
  * resumed (a child carries its `resumed_from`) or a pre-session-id attempt is
@@ -1183,9 +1183,9 @@ export function sessionHistoryTemplate(
     // made the UI stricter than the API it drives (UI-qult §4).
     const eligible = has_sid && !already;
     const title = !has_sid
-      ? 'session_id 없는 구 attempt — 이어하기 불가'
+      ? 'session_id 없는 구 attempt — 작업 재개 불가'
       : already
-        ? '이미 이어받은 attempt (child attempt 존재) — 이어하기 불가'
+        ? '이미 이어받은 attempt (child attempt 존재) — 작업 재개 불가'
         : '이 세션을 같은 워크트리에서 이어서 진행';
     return html`<button
       type="button"
@@ -1200,7 +1200,7 @@ export function sessionHistoryTemplate(
         }
       }}
     >
-      ↻ 이어하기
+      ↻ 작업 재개
     </button>`;
   };
 

@@ -136,6 +136,7 @@ import {
 } from './lanes.js';
 import { createLaunchRequests } from './launch-feedback.js';
 import { setMergeLiveViewActive } from './merge-live-progress.js';
+import { confirmHandoff, renderWithMenu } from './other-actions.js';
 import {
   createPlacementPreview,
   placeMenuLanes,
@@ -181,6 +182,7 @@ import {
   sessionLaneRef
 } from './running-grid.js';
 import {
+  SESSION_CONTINUE_DIRECT,
   runSessionFinishAction,
   sendClosedHandoff
 } from './session-finish-action.js';
@@ -478,7 +480,7 @@ export function activityBadge(gate_badge, activity) {
 }
 
 /**
- * The one sentence a `[세션에서 이어가기]` reply becomes on screen: where the
+ * The one sentence a `[이어하기]` reply becomes on screen: where the
  * window is (UI-a119 §3.3), then any fallback caveat.
  *
  * The fallback reason is carried into the toast on purpose: a fresh session and
@@ -535,7 +537,7 @@ export function resolveSessionTone(res) {
 }
 
 /**
- * Show the toast of one `[세션에서 이어가기]` reply. An 외부 작업 완료 reply
+ * Show the toast of one `[이어하기]` reply. An 외부 작업 완료 reply
  * (`row: 'external'`, UI-18a5 §3.2) reads like the session resume it is — its
  * owner-alive refusals copy the resume command; every other reply keeps the
  * window-and-fallback sentence.
@@ -829,7 +831,7 @@ export function createWorkerView(mount_element, options = {}) {
   /** @type {Set<string>} Beads with one `[완료로 내리기]` click in flight. */
   const settle_pending = new Set();
   /**
-   * Beads whose `[세션에서 이어가기]` click is in flight (UI-jw27 §4). The pane
+   * Beads whose `[이어하기]` click is in flight (UI-jw27 §4). The pane
    * marker on the server is the AUTHORITY for "one live resolution session per
    * bead"; this only keeps the row from inviting a second click the server
    * would answer with `already_running`.
@@ -838,7 +840,7 @@ export function createWorkerView(mount_element, options = {}) {
    */
   const resolve_pending = new Set();
   /**
-   * Beads whose `[워커로 이어가기]` click is in flight (UI-nuwy §3.6), so a
+   * Beads whose `[Worker에 작업 재개 요청]` click is in flight (UI-nuwy §3.6), so a
    * second click cannot race the first reservation.
    *
    * @type {Set<string>}
@@ -1385,7 +1387,7 @@ export function createWorkerView(mount_element, options = {}) {
   }
 
   /**
-   * `[세션에서 이어가기]` (UI-jw27 §4, UI-18a5 §3.2): open the Worker session
+   * `[이어하기]` (UI-jw27 §4, UI-18a5 §3.2): open the Worker session
    * conversation of one 확인 필요, 실패 or 외부 작업 완료 row — the server
    * picks the launcher. The click is the ONLY trigger — nothing else in this
    * view calls it — and the reply is reported verbatim rather than folded
@@ -1434,6 +1436,12 @@ export function createWorkerView(mount_element, options = {}) {
       }
       adopt(res, root_dir);
       await showResolveToast(res);
+    } catch {
+      showToast(
+        '세션 요청 결과를 확인하지 못했습니다 · 원래 창을 확인하세요',
+        'error',
+        4000
+      );
     } finally {
       resolve_pending.delete(bead_id);
       pr_wait_memo = null;
@@ -1442,7 +1450,7 @@ export function createWorkerView(mount_element, options = {}) {
   }
 
   /**
-   * `[워커로 이어가기]` (UI-nuwy §3.6): hand a conversation stop back to the
+   * `[Worker에 작업 재개 요청]` (UI-nuwy §3.6): hand a conversation stop back to the
    * Worker. The server decides — a reservation while the window closes, a
    * direct resume after it vanished, or a refusal with its reason. An empty
    * `attempt_id` is a conversation record without one (UI-3713 §3.3).
@@ -1459,6 +1467,9 @@ export function createWorkerView(mount_element, options = {}) {
     worker_override = false
   ) {
     if (!transport || !bead_id || handoff_pending.has(bead_id)) {
+      return;
+    }
+    if (!confirmHandoff(op || '', worker_override)) {
       return;
     }
     handoff_pending.add(bead_id);
@@ -1499,7 +1510,7 @@ export function createWorkerView(mount_element, options = {}) {
         );
       } else if (res && !res.resumed) {
         showToast(
-          `워커로 이어가기 거부: ${res.reason || 'unknown'}`,
+          `Worker에 작업 재개 요청 거부: ${res.reason || 'unknown'}`,
           'error',
           2800
         );
@@ -3352,7 +3363,7 @@ export function createWorkerView(mount_element, options = {}) {
       html`${topTemplate(m)}${resources.workspaceHeader(last_workspaces)}`,
       top_el
     );
-    render(lanesTemplate(m), lanes_el);
+    renderWithMenu(lanes_el, () => render(lanesTemplate(m), lanes_el));
     resources.apply();
     refreshResourceTime(console_el, Date.now(), !!queueStore?.retained?.());
     syncExternalChecks();
@@ -4063,7 +4074,7 @@ export function createWorkerView(mount_element, options = {}) {
       void dismissRepoOperation(repoOpDismiss.dataset.operationId || '');
       return;
     }
-    // A failed manual deploy's `[세션에서 이어가기]` (UI-jbl1 §3.3): the same
+    // A failed manual deploy's `[이어하기]` (UI-jbl1 §3.3): the same
     // mutation as a card's, keyed by the operation instead of a Bead.
     const repoOpResolve = /** @type {HTMLElement|null} */ (
       target?.closest?.('.worker-repo-op__resolve')
@@ -4078,7 +4089,7 @@ export function createWorkerView(mount_element, options = {}) {
       }
       return;
     }
-    // A session-inquiry row's `[세션에서 이어가기]` (UI-gske §3.3): the same
+    // A session-inquiry row's `[이어하기]` (UI-gske §3.3): the same
     // mutation as a card's, keyed by the row id instead of a Bead.
     const inquiryResolve = /** @type {HTMLElement|null} */ (
       target?.closest?.('.worker-session-inquiry__resolve')
@@ -4103,7 +4114,7 @@ export function createWorkerView(mount_element, options = {}) {
       }
       return;
     }
-    // 타임라인의 [세션에서 이어가기]도 PR 대기 카드의 것과 같은 mutation이다
+    // 타임라인의 [이어하기]도 PR 대기 카드의 것과 같은 mutation이다
     // (UI-jw27 §4): 같은 실패 행의 두 번째 출구이므로 두 표면이 같은 클릭을
     // 같은 액션으로 보낸다.
     const cleanupResolve = /** @type {HTMLElement|null} */ (
@@ -4366,25 +4377,24 @@ export function createWorkerView(mount_element, options = {}) {
       return;
     }
     const resolveBtn = /** @type {HTMLElement|null} */ (
-      target?.closest?.('.worker-mini__resolve')
+      target.closest('.worker-mini__resolve, .rtile__resolve')
     );
-    if (resolveBtn) {
-      void resolveInSession(resolveBtn.dataset.beadId || '');
+    if (
+      resolveBtn &&
+      resolveBtn.dataset.resolveOp !== SESSION_CONTINUE_DIRECT
+    ) {
+      const bead_id =
+        resolveBtn.dataset.beadId ||
+        resolveBtn.closest('.rtile')?.getAttribute('data-bead-id') ||
+        '';
+      const attempt_id = resolveBtn.dataset.resolveAttempt;
+      void resolveInSession(bead_id, {
+        bead_id,
+        ...(attempt_id ? { attempt_id } : {})
+      });
       return;
     }
-    // 실행 중 타일의 같은 출구 (UI-jw27 §4). 타일은 bead id를 행이 아니라 바깥
-    // `.rtile`의 `data-bead-id`에 싣는다.
-    const tileResolveBtn = /** @type {HTMLElement|null} */ (
-      target?.closest?.('.rtile__resolve')
-    );
-    if (tileResolveBtn) {
-      const tile = /** @type {HTMLElement|null} */ (
-        tileResolveBtn.closest('.rtile')
-      );
-      void resolveInSession(tile?.dataset.beadId || '');
-      return;
-    }
-    // [워커로 이어가기] (UI-nuwy §3.6): the row carries its bead on the button,
+    // [Worker에 작업 재개 요청] (UI-nuwy §3.6): the row carries its bead on the button,
     // the tile on the outer `.rtile`; both carry the stopped attempt.
     const handoffBtn = /** @type {HTMLElement|null} */ (
       target?.closest?.('.worker-mini__handoff, .rtile__handoff')
@@ -4532,11 +4542,14 @@ export function createWorkerView(mount_element, options = {}) {
       return;
     }
     const finish_button = /** @type {HTMLElement|null} */ (
-      target?.closest?.('.rtile__finish')
+      target?.closest?.(
+        '.rtile__finish, [data-resolve-op="worker-session-continue"]'
+      )
     );
     if (finish_button) {
       if (transport) {
         void runSessionFinishAction(finish_button, {
+          refresh: doRender,
           transport,
           root_dir: rootDir()
         });

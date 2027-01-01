@@ -21,7 +21,7 @@ supersedes: ['UI-qihr-2']
 
 `server/worker/resolve-session.js`와 `queue-store.js`가 개설과 복구를, `result-record.js`와 `queue-place.js`가 결과와 수정 이슈 배치의 대조를 맡는다. 관련 이슈에는 확인한 Discord 스레드의 이력을 남긴다. 재실행과 정리에는 각 작업의 자격과 대상 포함 근거가 필요하다.
 
-UI-qihr-2가 승계한 검증·배포 실패의 행별 기동, 원본 선택과 정산 단위만 바꾼다. [직접 반영 뒤 배포 대기와 나머지 승계 조항](UI-45ce-2-quickfix-deploy-wait.md), [닫힌 세션 인계](UI-qihr-closed-session-worker-handoff.md), PR별 충돌 해소와 무인 검증 수리는 유지한다.
+UI-qihr-2가 승계한 검증·배포 실패의 행별 기동, 원본 선택과 정산 단위만 바꾼다. [직접 반영 뒤 배포 대기와 나머지 승계 조항](UI-45ce-2-quickfix-deploy-wait.md), [닫힌 세션 인계](UI-kbv2-same-conversation-return.md), PR별 충돌 해소와 무인 검증 수리는 유지한다.
 
 ## Consequences
 

@@ -3366,7 +3366,7 @@ describe('discard failure conversation (UI-jbl1 §3.1)', () => {
     expect(messages[0].split('\n')[0]).toBe(
       '🤖 🙋 확인 필요 · 폐기 실패 — UI-1'
     );
-    expect(messages[0]).toContain('대화를 열지 못함 — [세션에서 이어가기]');
+    expect(messages[0]).toContain('대화를 열지 못함 — [세션에서 해결]');
   });
 });
 
@@ -3432,7 +3432,7 @@ describe('archive-stage discard failure notification (UI-e98l)', () => {
         bead_id: 'UI-1',
         failure_class: '폐기 실패',
         reason: 'ps_failed',
-        next_action: '[세션에서 이어가기]·[워커로 이어가기]·[폐기 포기]',
+        next_action: '[세션에서 해결]·[폐기 재시도]·[폐기 포기]',
         repo: '/repo'
       })
     ]);

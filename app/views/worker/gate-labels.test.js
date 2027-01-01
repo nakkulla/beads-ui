@@ -212,7 +212,7 @@ describe('auto-resume refusal badge (stall-reconcile D5)', () => {
       '⛔ 조치 필요 · 자동 재개 안 함 · 진척 없는 반복',
       'action_required',
       '자동 재개를 다시 시도하지 않음',
-      '↻ 이어하기로 직접 재개하거나 ✕로 내린다'
+      '⋯ 다른 작업에서 [Worker에 작업 재개 요청]을 선택하거나 ✕로 내린다'
     ]);
   });
 

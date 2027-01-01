@@ -1787,7 +1787,7 @@ export function createRepoOperationCoordinator(deps) {
             bead_id,
             failure_class: '배포 조기 진단',
             reason: '시작 확인 못함',
-            next_action: '[세션에서 이어가기]',
+            next_action: '[세션에서 해결]',
             conversation,
             repo: deps.repo
           });

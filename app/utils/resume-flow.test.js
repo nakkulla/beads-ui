@@ -208,7 +208,7 @@ describe('runResumeFlow', () => {
     ]);
   });
 
-  test('raises the 이어하기 refusal toast for a session resume', async () => {
+  test('raises the 작업 재개 refusal toast for a session resume', async () => {
     const transport = vi
       .fn()
       .mockResolvedValue({ resumed: false, reason: 'no_session_id' });
@@ -221,7 +221,7 @@ describe('runResumeFlow', () => {
     await flow;
 
     expect(document.querySelector('.toast')?.textContent).toBe(
-      '이어하기 거부: no_session_id — 다시 시도하거나 세션에서 이어가 주세요'
+      '작업 재개 거부: no_session_id — 다시 시도하거나 세션에서 이어가 주세요'
     );
   });
 

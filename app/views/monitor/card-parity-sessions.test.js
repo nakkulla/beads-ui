@@ -302,7 +302,7 @@ describe('session-inquiry row parity between the Worker and Monitor tabs (UI-gsk
     );
     expect(
       rows[0]?.querySelector('.worker-session-inquiry__resolve')?.textContent
-    ).toContain('세션에서 이어가기');
+    ).toContain('이어하기');
   });
 
   test('counts the open row in the same unresolved number on both tabs', async () => {
@@ -434,6 +434,7 @@ describe('session-lane card parity between the Worker and Monitor tabs (UI-lbm5 
         'att-l4': makeAttempt({
           attempt_id: 'att-l4',
           bead_id: 'L-4',
+          repo: WS,
           status: 'running',
           started_at: NOW - 20 * 60 * 1000,
           session_id: '22222222-3333-4444-8555-666666666666',
@@ -604,6 +605,13 @@ describe('session-lane card parity between the Worker and Monitor tabs (UI-lbm5 
 
     expect(labels[0]).toEqual(['▤ 세션']);
     expect(labels[1]).toEqual(labels[0]);
+    for (const mount of [worker, monitor]) {
+      const tile = cardsByBead(mount).get('L-4');
+      expect(
+        tile?.querySelectorAll('.rtile__foot .rtile__resolve')
+      ).toHaveLength(1);
+      expect(tile?.querySelector('.worker-actions')).toBeNull();
+    }
   });
 
   test.each(['claude', 'codex'])(
@@ -848,7 +856,7 @@ describe('takeover handback card parity between the Worker and Monitor tabs (UI-
   );
 
   test.each(CASES)(
-    'stands [워커로 이어가기] on a %s takeover only when handback_allowed is %s',
+    'stands [Worker에 작업 재개 요청] on a %s takeover only when handback_allowed is %s',
     async (window_state, handback_allowed) => {
       const { worker, monitor } = await drawBothTabs(
         undefined,
@@ -970,7 +978,7 @@ describe('takeover handback on failure and external cards (UI-3713 §3.3)', () =
     ['E-1', 'external_resume', true],
     ['E-1', 'external_resume', false]
   ])(
-    'stands [워커로 이어가기] on the %s card with a live %s takeover only when handback_allowed is %s',
+    'stands [Worker에 작업 재개 요청] on the %s card with a live %s takeover only when handback_allowed is %s',
     async (bead_id, kind, handback_allowed) => {
       const { worker, monitor } = await drawBothTabs(
         undefined,
@@ -1342,8 +1350,8 @@ describe('stopped Worker parity (UI-npf7)', () => {
     );
 
     expect(exits).toEqual([
-      [['▶ 재개'], ['워커로 이어가기']],
-      [['▶ 재개'], ['워커로 이어가기']]
+      [['▶ 재개'], ['Worker에 작업 재개 요청']],
+      [['▶ 재개'], ['Worker에 작업 재개 요청']]
     ]);
   });
 
@@ -1372,8 +1380,8 @@ describe('stopped Worker parity (UI-npf7)', () => {
       );
 
       expect(exits.map((exit) => exit?.textContent?.trim())).toEqual([
-        '워커로 이어가기',
-        '워커로 이어가기'
+        'Worker에 작업 재개 요청',
+        'Worker에 작업 재개 요청'
       ]);
     }
   );
@@ -1466,4 +1474,99 @@ describe('stopped Worker parity (UI-npf7)', () => {
       expect(payload).not.toHaveProperty('grant');
     }
   });
+});
+
+test.each(['claude', 'codex', 'agy'])(
+  'returns to the current direct %s conversation from either tab',
+  async (provider) => {
+    const { worker, monitor, queueStore, pipelineStore } = await drawBothTabs();
+    const session_id = '33333333-4444-4555-8666-777777777777';
+    const bead_id = 'FN-direct';
+    const patch = {
+      direct_session: { continue: [provider], finish: [provider] },
+      session_active: [
+        {
+          bead_id,
+          status: 'in_progress',
+          session_refs: [
+            {
+              provider,
+              current: true,
+              session_id,
+              locality: 'missing',
+              host: 'host',
+              index: 0
+            }
+          ]
+        }
+      ]
+    };
+
+    queueStore.setSnapshot({
+      root_dir: WS,
+      queue: { ...queueStore.get(), ...patch }
+    });
+    pipelineStore.set(
+      [{ ...pipelineStore.get()?.[0], ...patch }],
+      pipelineStore.getWorkspacesState()
+    );
+
+    for (const [root, send] of /** @type {const} */ ([
+      [worker, workerTransport],
+      [monitor, monitorTransport]
+    ])) {
+      const tile = cardsByBead(root).get(bead_id);
+      const buttons = Array.from(
+        tile?.querySelectorAll('.rtile__foot button:enabled') || []
+      );
+      expect(buttons.map((btn) => btn.textContent?.trim())).toEqual([
+        '이어하기',
+        '마무리'
+      ]);
+      /** @type {HTMLButtonElement} */ (buttons[0]).click();
+      expect(send).toHaveBeenCalledWith('worker-session-continue', {
+        bead_id,
+        root_dir: WS,
+        request_id: expect.any(String),
+        session: { provider, session_id }
+      });
+      expect(send).not.toHaveBeenCalledWith(
+        'worker-attempt-resume',
+        expect.anything()
+      );
+      await Promise.resolve();
+    }
+  }
+);
+
+test('keeps one running-window return and its attempt on both tabs', async () => {
+  const { worker, monitor, queueStore, pipelineStore } = await drawBothTabs();
+  const attempts = /** @type {Record<string,any>} */ ({
+    ...queueStore.get()?.attempts
+  });
+  attempts['att-r1'] = { ...attempts['att-r1'], session_return: 'focus' };
+
+  queueStore.setSnapshot({
+    root_dir: WS,
+    queue: { ...queueStore.get(), attempts }
+  });
+  pipelineStore.set(
+    [{ ...pipelineStore.get()?.[0], attempts }],
+    pipelineStore.getWorkspacesState()
+  );
+
+  for (const [root, send] of /** @type {const} */ ([
+    [worker, workerTransport],
+    [monitor, monitorTransport]
+  ])) {
+    const tile = /** @type {HTMLElement} */ (cardsByBead(root).get('R-1'));
+    const buttons = tile.querySelectorAll('.rtile__foot .rtile__resolve');
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0].textContent?.trim()).toBe('이어하기');
+    /** @type {HTMLButtonElement} */ (buttons[0]).click();
+    expect(send).toHaveBeenCalledWith(
+      'worker-resolve-in-session',
+      expect.objectContaining({ bead_id: 'R-1', attempt_id: 'att-r1' })
+    );
+  }
 });

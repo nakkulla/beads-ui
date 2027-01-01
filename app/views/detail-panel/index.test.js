@@ -271,9 +271,7 @@ test('renders the live conversation resolution in the detail body', () => {
 
   const text = mount.querySelector('.detail-external-wait')?.textContent;
 
-  expect(text).toContain(
-    '[세션에서 이어가기]로 맥의 대화 세션 창을 앞으로 불러'
-  );
+  expect(text).toContain('[이어하기]로 맥의 대화 세션 창을 앞으로 불러');
   expect(text).not.toContain('사유 자체의 해결 문장');
 });
 
@@ -435,7 +433,7 @@ describe('external wait detail ops (UI-l48z §4.2)', () => {
       actions: [
         {
           op: 'external_wait_resume',
-          label: '[세션에서 이어가기]',
+          label: '[이어하기]',
           placement: 'card',
           payload: {
             root_dir: '/repo',
@@ -463,7 +461,7 @@ describe('external wait detail ops (UI-l48z §4.2)', () => {
     ]);
 
     expect(buttons).toEqual([
-      ['세션에서 이어가기', null],
+      ['이어하기', null],
       ['대기 해제', '이어가지 않고 대기 키를 지웁니다. 계속할까요?']
     ]);
     panel.destroy();
@@ -2499,7 +2497,7 @@ describe('views/detail-panel', () => {
     panel.destroy();
   });
 
-  test('session-history: only the newest eligible leaf gets an active ↻ 이어하기; ancestor/pre-session-id disabled; ↻ badge on resume attempts (§1)', async () => {
+  test('session-history: only the newest eligible leaf gets an active ↻ 작업 재개; ancestor/pre-session-id disabled; ↻ badge on resume attempts (§1)', async () => {
     const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
     const queueStore = createWorkerQueueStore();
     queueStore.set(
@@ -2667,7 +2665,7 @@ describe('views/detail-panel', () => {
 
     expect(
       document.querySelector('.resume-instructions-dialog h2')?.textContent
-    ).toBe('세션 이어하기');
+    ).toBe('작업 재개');
     expect(
       document.querySelector('.resume-instructions-dialog__target')?.textContent
     ).toBe('UI-1 · codex · sol');
@@ -2778,7 +2776,7 @@ describe('views/detail-panel', () => {
     panel.destroy();
   });
 
-  test('session-history keeps ↻ 이어하기 active on a dismissed attempt (UI-qult §4)', () => {
+  test('session-history keeps ↻ 작업 재개 active on a dismissed attempt (UI-qult §4)', () => {
     const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
     const queueStore = createWorkerQueueStore();
     queueStore.set(

@@ -1232,3 +1232,62 @@ describe('배포를 지목하지 않은 [정리 재시도]', () => {
     expect(deploymentEvidence).not.toHaveBeenCalled();
   });
 });
+
+describe('[Worker에 작업 재개 요청] beside a reopened conversation', () => {
+  test('leaves the session to the open window instead of forcing a second run', async () => {
+    const forceResume = vi.fn(async () => ({ ok: true }));
+    const store = workspace(
+      {
+        attempts: {
+          'a-1': attempt({
+            attempt_id: 'a-1',
+            status: 'failed',
+            session_id: 'source',
+            finished_at: 200
+          })
+        }
+      },
+      {
+        scheduler: {
+          resume: async () => ({ ok: false, reason: 'conversation_live' }),
+          forceResume
+        }
+      }
+    );
+    store.recordInteractiveSession(WS, {
+      bead_id: 'UI-1',
+      kind: 'inquiry',
+      provider: 'claude',
+      session_id: 'source',
+      mode: 'resume',
+      source: 'attempt',
+      attempt_id: 'a-1',
+      opening_id: '11111111-2222-4333-8444-555555555555',
+      pane_id: '%7',
+      tmux_session: 'worker',
+      tmux_window: 'UI-1',
+      cwd: `${WS}/.worktrees/UI-1`,
+      launched_at: 300,
+      state: 'live',
+      conversation: null
+    });
+
+    const reply = await press(
+      'worker-attempt-resume',
+      handlers.handleWorkerAttemptResume,
+      {
+        attempt_id: 'a-1',
+        expected_revision: store.snapshot(WS).revision
+      }
+    );
+
+    expect(reply).toMatchObject({
+      resumed: false,
+      reason: 'conversation_live'
+    });
+    expect(forceResume).not.toHaveBeenCalled();
+    expect(
+      store.snapshot(WS).interactive_sessions['UI-1:inquiry'].settled_at
+    ).toBeNull();
+  });
+});

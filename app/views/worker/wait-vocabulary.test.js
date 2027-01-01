@@ -87,7 +87,7 @@ describe('wait vocabulary table', () => {
     const row = WAIT_KINDS.find((entry) => entry.id === 'external_job');
 
     expect(row?.action).toBe(
-      '[지금 확인] · [관찰 중단] · [세션에서 이어가기] · [워커로 이어가기] · 재개 실패 시 [새 세션으로] · 상세의 [대기 해제]'
+      '[지금 확인] · [관찰 중단] · [이어하기] · [Worker에 작업 재개 요청] · 재개 실패 시 [새 세션으로] · 상세의 [대기 해제]'
     );
   });
 
@@ -95,7 +95,7 @@ describe('wait vocabulary table', () => {
     const row = WAIT_KINDS.find((entry) => entry.id === 'external_job');
 
     expect(row?.release).toBe(
-      '완료되면 같은 세션을 이어간다 · 사용자 세션은 [세션에서 이어가기] 또는 [워커로 이어가기]'
+      '완료되면 같은 세션을 이어간다 · 사용자 세션은 [이어하기] 또는 [Worker에 작업 재개 요청]'
     );
   });
 

@@ -27,12 +27,12 @@ export function requestResumeInstructions(context, doc = document) {
         confirm: '정리 재시도'
       }
     : {
-        title: '세션 이어하기',
-        immediate: '▶ 바로 이어하기',
+        title: '작업 재개',
+        immediate: '▶ 바로 작업 재개',
         instruct: context?.grant
-          ? '✎ 허락 적고 이어하기'
-          : '✎ 지시 입력 후 이어하기',
-        confirm: '이어하기'
+          ? '✎ 허락 적고 작업 재개'
+          : '✎ 지시 입력 후 작업 재개',
+        confirm: '작업 재개'
       };
   const dialog = doc.createElement('dialog');
   dialog.className = 'op-dialog resume-instructions-dialog';

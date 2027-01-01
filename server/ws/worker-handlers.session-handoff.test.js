@@ -5,7 +5,10 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createLockManager } from '../worker/locks.js';
 import { createQueueStore } from '../worker/queue-store.js';
-import { createSessionFinish } from './worker-handlers.session-finish.js';
+import {
+  createSessionContinue,
+  createSessionFinish
+} from './worker-handlers.session-finish.js';
 import {
   createSessionHandoff,
   pendingSessionRows
@@ -215,6 +218,28 @@ test('excludes a handoff during a finish request (UI-qihr)', async () => {
   ]);
 
   expect(reply.reason).toBe('in_flight');
+  expect(env.writes).toEqual([]);
+});
+
+test('blocks handoff and finish during the first Bead read of a return click', async () => {
+  const env = setup();
+  const resume = createSessionContinue({
+    ...env.shared,
+    snapshot: env.snapshot
+  });
+
+  const pending = resume({
+    ...REQUEST,
+    request_id: 'click',
+    session: { provider: 'claude', session_id: SID }
+  });
+  const [handoff, finish] = await Promise.all([
+    env.handoff(REQUEST),
+    env.finish(REQUEST)
+  ]);
+  await pending;
+
+  expect([handoff.reason, finish.reason]).toEqual(['in_flight', 'in_flight']);
   expect(env.writes).toEqual([]);
 });
 

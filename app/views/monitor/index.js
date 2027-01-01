@@ -121,6 +121,7 @@ import {
 } from '../worker/lanes.js';
 import { createLaunchRequests } from '../worker/launch-feedback.js';
 import { setMergeLiveViewActive } from '../worker/merge-live-progress.js';
+import { confirmHandoff, renderWithMenu } from '../worker/other-actions.js';
 import {
   interleavePreview,
   planTargetsLane,
@@ -166,6 +167,7 @@ import {
   sessionLaneRef
 } from '../worker/running-grid.js';
 import {
+  SESSION_CONTINUE_DIRECT,
   runSessionFinishAction,
   sendClosedHandoff
 } from '../worker/session-finish-action.js';
@@ -1268,7 +1270,7 @@ export function createMonitorView(mount_element, options) {
   }
 
   /**
-   * `[세션에서 이어가기]` of one 확인 필요, 실패 or 외부 작업 완료 card, PR
+   * `[이어하기]` of one 확인 필요, 실패 or 외부 작업 완료 card, PR
    * 대기 rows included (UI-f2sy §4, UI-18a5 §3.2) — the server picks the
    * launcher. A repo-operation row (UI-jbl1 §3.3) passes its row key and the
    * `{ operation_id }` payload instead of a Bead.
@@ -1323,6 +1325,12 @@ export function createMonitorView(mount_element, options) {
       } else {
         showToast(resolveLaunchText(res), 'success');
       }
+    } catch {
+      showToast(
+        '세션 요청 결과를 확인하지 못했습니다 · 원래 창을 확인하세요',
+        'error',
+        4000
+      );
     } finally {
       resolve_pending.delete(key);
       doRender();
@@ -1509,7 +1517,7 @@ export function createMonitorView(mount_element, options) {
       void dismissRepoOperation(dismiss.dataset.operationId || '', root_dir);
       return;
     }
-    // A failed manual deploy's `[세션에서 이어가기]` (UI-jbl1 §3.3): the same
+    // A failed manual deploy's `[이어하기]` (UI-jbl1 §3.3): the same
     // click as a card's, keyed by the operation instead of a Bead.
     const repo_op_resolve = /** @type {HTMLElement|null} */ (
       target.closest('.worker-repo-op__resolve')
@@ -1524,7 +1532,7 @@ export function createMonitorView(mount_element, options) {
       );
       return;
     }
-    // A session-inquiry row's `[세션에서 이어가기]` (UI-gske §3.3), keyed by
+    // A session-inquiry row's `[이어하기]` (UI-gske §3.3), keyed by
     // the row id instead of a Bead.
     const inquiry_resolve = /** @type {HTMLElement|null} */ (
       target.closest('.worker-session-inquiry__resolve')
@@ -1564,7 +1572,7 @@ export function createMonitorView(mount_element, options) {
   }
 
   /**
-   * `[워커로 이어가기]` (UI-nuwy §3.6), the Monitor twin of the Worker tab's
+   * `[Worker에 작업 재개 요청]` (UI-nuwy §3.6), the Monitor twin of the Worker tab's
    * click: the server reserves the handoff or continues directly. An empty
    * `attempt_id` is a conversation record without one (UI-3713 §3.3).
    *
@@ -1584,6 +1592,9 @@ export function createMonitorView(mount_element, options) {
     worker_override = false
   ) {
     if (!bead_id || handoff_pending.has(bead_id)) {
+      return;
+    }
+    if (!confirmHandoff(op || '', worker_override, confirmFn)) {
       return;
     }
     handoff_pending.add(bead_id);
@@ -1616,7 +1627,10 @@ export function createMonitorView(mount_element, options) {
         false
       );
       if (res && !res.conflict && !res.resumed) {
-        showToast(`워커로 이어가기 거부: ${res.reason || 'unknown'}`, 'error');
+        showToast(
+          `Worker에 작업 재개 요청 거부: ${res.reason || 'unknown'}`,
+          'error'
+        );
       }
     } finally {
       handoff_pending.delete(bead_id);
@@ -3110,7 +3124,7 @@ export function createMonitorView(mount_element, options) {
         }
       }
     }
-    render(monitorTemplate(now), console_el);
+    renderWithMenu(console_el, () => render(monitorTemplate(now), console_el));
     resources.apply();
     refreshResourceTime(console_el, now, !!pipelineStore?.retained?.());
     syncExternalChecks();
@@ -3516,7 +3530,7 @@ export function createMonitorView(mount_element, options) {
   }
 
   /**
-   * Resume one attempt — 타일의 `↻ 이어하기` (UI-6g3t §5.1). 흐름 자체 — 지시
+   * Resume one attempt — 다른 작업의 `Worker에 작업 재개 요청` (UI-6g3t §5.1). 흐름 자체 — 지시
    * 다이얼로그, 충돌 1회 재시도, continuation 경계, 거부 토스트 — 는
    * `runResumeFlow`가 소유하고, 이 탭이 넘기는 것은 대상 문맥과 재시도 없는
    * 전송 하나뿐이다. `sendCas`의 재시도를
@@ -3595,8 +3609,9 @@ export function createMonitorView(mount_element, options) {
    */
   function runRowAction(button, bead_id) {
     const root =
-      button.closest('.rtile, .worker-mini')?.getAttribute('data-root-dir') ||
-      '';
+      button
+        .closest('.rtile, .worker-mini, .worker-card')
+        ?.getAttribute('data-root-dir') || '';
     const { item, root_dir, revision } = casOf(bead_id, root);
     if (root && !item) {
       return;
@@ -3827,9 +3842,13 @@ export function createMonitorView(mount_element, options) {
       void send('worker-attempt-pause', { attempt_id }, root_dir);
       return;
     }
-    if (cls.contains('rtile__finish')) {
+    if (
+      cls.contains('rtile__finish') ||
+      button.dataset.resolveOp === SESSION_CONTINUE_DIRECT
+    ) {
       if (transport) {
         void runSessionFinishAction(button, {
+          refresh: doRender,
           transport,
           confirm: confirmFn
         });
@@ -3886,7 +3905,7 @@ export function createMonitorView(mount_element, options) {
       );
       return;
     }
-    // 대기·PR 대기 줄의 `[세션에서 이어가기]`도 타일과 같은 op다 (UI-f2sy §4).
+    // 대기·PR 대기 줄의 `[이어하기]`도 타일과 같은 op다 (UI-f2sy §4).
     if (
       cls.contains('rtile__resolve') ||
       cls.contains('worker-mini__resolve')
@@ -3894,7 +3913,13 @@ export function createMonitorView(mount_element, options) {
       void resolveInSession(
         bead_id,
         root_dir,
-        exec_adopted.get(root_dir)?.revision ?? revision
+        exec_adopted.get(root_dir)?.revision ?? revision,
+        {
+          bead_id,
+          ...(button.dataset.resolveAttempt
+            ? { attempt_id: button.dataset.resolveAttempt }
+            : {})
+        }
       );
       return;
     }

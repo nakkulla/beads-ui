@@ -1594,7 +1594,7 @@ describe('worker/notify conversation stages (UI-nuwy §3.7)', () => {
     });
 
     expect(messageOf(spawn.last())).toContain(
-      '\n대화를 열지 못함 · tmux_unavailable — Worker 탭 [세션에서 이어가기]'
+      '\n대화를 열지 못함 · tmux_unavailable — Worker 탭 [이어하기]'
     );
   });
 
@@ -1800,7 +1800,7 @@ describe('worker/notify awaiting_user transition (UI-7uid §3.5)', () => {
         '🤖 ⏸️ 파킹 — UI-7uid 방향 질의 트리거',
         '파킹: spec_review_stale:revise',
         '문의 세션: stale · not_launched · stale_kind_missing',
-        '처분: Worker 탭 [세션에서 이어가기] · [폐기]',
+        '처분: Worker 탭 [이어하기] · [폐기]',
         '브리지: 활성',
         '리포: beads-ui'
       ].join('\n')
@@ -1873,7 +1873,7 @@ describe('worker/notify needs_human transition', () => {
       failure_class: '머지 전 검증 실패',
       reason: 'script_failed',
       reason_detail: 'build failed',
-      next_action: '수정 커밋 push(자동 재검증) 또는 [세션에서 이어가기]',
+      next_action: '수정 커밋 push(자동 재검증) 또는 [세션에서 해결]',
       pr_url: 'https://github.com/o/r/pull/7',
       repo: '/repos/beads-ui'
     });
@@ -1883,7 +1883,7 @@ describe('worker/notify needs_human transition', () => {
         '🤖 ⏸️ 머지 보류 — UI-1 검증 보류',
         '클래스: 머지 전 검증 실패',
         '사유: 스크립트가 0이 아닌 코드로 끝났습니다. (script_failed) — build failed',
-        '다음: 수정 커밋 push(자동 재검증) 또는 [세션에서 이어가기]',
+        '다음: 수정 커밋 push(자동 재검증) 또는 [세션에서 해결]',
         'https://github.com/o/r/pull/7',
         '리포: beads-ui'
       ].join('\n')
@@ -1899,7 +1899,7 @@ describe('worker/notify needs_human transition', () => {
       failure_class: '배포 실패',
       reason: 'cleanup_failed:script_failed',
       reason_detail: 'deploy exited 2',
-      next_action: '[세션에서 이어가기] 또는 [정리 재시도]',
+      next_action: '[세션에서 해결] 또는 [정리 재시도]',
       pr_url: 'https://github.com/o/r/pull/7',
       repo: '/Users/me/GitHub/beads-ui'
     });
@@ -1909,8 +1909,8 @@ describe('worker/notify needs_human transition', () => {
         '🤖 🙋 확인 필요 · 배포 실패 — UI-1 워커 알림',
         '클래스: 배포 실패',
         '사유: 스크립트가 0이 아닌 코드로 끝났습니다. (cleanup_failed:script_failed) — deploy exited 2',
-        '다음: [세션에서 이어가기] 또는 [정리 재시도]',
-        '대화를 열지 못함 — [세션에서 이어가기]',
+        '다음: [세션에서 해결] 또는 [정리 재시도]',
+        '대화를 열지 못함 — [세션에서 해결]',
         'https://github.com/o/r/pull/7',
         '리포: beads-ui'
       ].join('\n')
@@ -1928,7 +1928,7 @@ describe('worker/notify needs_human transition', () => {
     });
 
     expect(messageOf(spawn.last())).toBe(
-      '🤖 🙋 확인 필요 · 폐기 실패 — UI-2\n클래스: 폐기 실패\n사유: attempt_settling\n대화를 열지 못함 — [세션에서 이어가기]'
+      '🤖 🙋 확인 필요 · 폐기 실패 — UI-2\n클래스: 폐기 실패\n사유: attempt_settling\n대화를 열지 못함 — [세션에서 해결]'
     );
   });
 
@@ -2015,7 +2015,7 @@ describe('worker/notify needs_human transition', () => {
       bead_id: 'UI-7',
       failure_class: '머지 게이트 보류',
       reason: 'receipt_forged',
-      next_action: '[머지] 재클릭 또는 [세션에서 이어가기]',
+      next_action: '[머지] 재클릭 또는 [세션에서 해결]',
       conversation: {
         session: 'launched',
         tmux_session: 'bdui-inquiry',
@@ -2029,7 +2029,7 @@ describe('worker/notify needs_human transition', () => {
         '🤖 🙋 확인 필요 · 머지 게이트 보류 — UI-7',
         '클래스: 머지 게이트 보류',
         '사유: receipt_forged',
-        '다음: [머지] 재클릭 또는 [세션에서 이어가기]',
+        '다음: [머지] 재클릭 또는 [세션에서 해결]',
         '대화: Discord 스레드 · bdui-inquiry:resolve-UI-7',
         '리포: beads-ui'
       ].join('\n')
@@ -2070,7 +2070,7 @@ describe('worker/notify needs_human transition', () => {
     });
 
     expect(messageOf(spawn.last()).split('\n')).toContain(
-      '대화를 열지 못함 — [세션에서 이어가기]'
+      '대화를 열지 못함 — [세션에서 해결]'
     );
   });
 

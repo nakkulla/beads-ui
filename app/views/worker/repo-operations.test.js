@@ -564,7 +564,7 @@ describe('저장소 작업 타임라인 (UI-q0uy §4.2)', () => {
     });
   });
 
-  test('sends a manual deploy failure 세션에서 이어가기 by its operation (UI-jbl1 §3.3)', () => {
+  test('sends a manual deploy failure 세션에서 해결 by its operation (UI-jbl1 §3.3)', () => {
     const transport = vi.fn(async () => ({ ok: true, queue: queueOf() }));
     const { mount } = mountWorker(
       {
@@ -2195,7 +2195,7 @@ describe('workspace verify/deploy opt-out (UI-lsti §4)', () => {
       /** @type {HTMLInputElement} */ (reopened.querySelector(selector)).checked
     ).toBe(true);
     expect(reopened.textContent).toContain('버튼으로만');
-    expect(reopened.textContent).toContain('세션에서 이어가기');
+    expect(reopened.textContent).toContain('세션에서 해결');
   });
 
   test('runs both declared lanes by default', () => {

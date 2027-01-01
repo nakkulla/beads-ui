@@ -67,7 +67,7 @@ describe('requestResumeInstructions 상태 A', () => {
       '.resume-instructions-dialog .op-btn--primary'
     );
 
-    expect(primary?.textContent).toBe('▶ 바로 이어하기');
+    expect(primary?.textContent).toBe('▶ 바로 작업 재개');
   });
 });
 
@@ -169,10 +169,10 @@ describe('requestResumeInstructions 라벨', () => {
 
     const dialog = document.querySelector('.resume-instructions-dialog');
 
-    expect(dialog?.querySelector('h2')?.textContent).toBe('세션 이어하기');
+    expect(dialog?.querySelector('h2')?.textContent).toBe('작업 재개');
     expect(buttons().map((b) => b.textContent)).toEqual([
-      '▶ 바로 이어하기',
-      '✎ 지시 입력 후 이어하기',
+      '▶ 바로 작업 재개',
+      '✎ 지시 입력 후 작업 재개',
       '취소'
     ]);
   });
@@ -182,7 +182,7 @@ describe('requestResumeInstructions 라벨', () => {
 
     openInput();
 
-    expect(buttons().map((b) => b.textContent)).toEqual(['이어하기', '취소']);
+    expect(buttons().map((b) => b.textContent)).toEqual(['작업 재개', '취소']);
   });
 
   test('labels a settlement resume', () => {
@@ -246,7 +246,7 @@ describe('requestResumeInstructions 대상 줄', () => {
 
     const dialog = document.querySelector('.resume-instructions-dialog');
 
-    expect(dialog?.querySelector('h2')?.textContent).toBe('세션 이어하기');
+    expect(dialog?.querySelector('h2')?.textContent).toBe('작업 재개');
     expect(
       dialog?.querySelector('.resume-instructions-dialog__target')
     ).toBeNull();

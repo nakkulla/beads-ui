@@ -1624,12 +1624,12 @@ export const NEEDS_HUMAN_NOTIFY_CLASSES = Object.freeze({
  */
 export function needsHumanNextAction(token) {
   if (token === 'merge_gate') {
-    return '[머지] 재클릭 또는 [세션에서 이어가기]';
+    return '[머지] 재클릭 또는 [세션에서 해결]';
   }
   if (token === 'foreign_handoff') {
     return FOREIGN_HANDOFF_NEXT_ACTION;
   }
-  return '[세션에서 이어가기] 또는 [정리 재시도]';
+  return '[세션에서 해결] 또는 [정리 재시도]';
 }
 
 /**
@@ -1990,7 +1990,7 @@ export function completionHoldComment(intent, queue, hold) {
     `- 대상: ${hold.head_sha || intent.subject.head_sha} (base ${hold.base_sha || intent.subject.base_sha})`,
     ...(hold.log_path ? [logRow(hold.log_path)] : []),
     ...(hold.verify_repair ? [hold.verify_repair] : []),
-    '- 다음: 수정 커밋을 같은 브랜치에 push → 자동 재검증·머지 · 또는 [세션에서 이어가기]'
+    '- 다음: 수정 커밋을 같은 브랜치에 push → 자동 재검증·머지 · 또는 [세션에서 해결]'
   ].join('\n');
 }
 
@@ -3836,7 +3836,7 @@ export function createCompletionActionDriver(deps) {
           failure_class: PRE_MERGE_HOLD_NOTIFY_LABEL,
           reason: hold.reason,
           reason_detail: hold.summary,
-          next_action: '수정 커밋 push(자동 재검증) 또는 [세션에서 이어가기]',
+          next_action: '수정 커밋 push(자동 재검증) 또는 [세션에서 해결]',
           pr_url: intent.subject.pr_url,
           repo: deps.repo ?? null
         })
