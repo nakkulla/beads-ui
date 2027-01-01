@@ -2017,11 +2017,9 @@ describe('worker running tile route chip (UI-yrzu §7.2)', () => {
       '워커 생성'
     );
     expect(
-      mount
-        .querySelector('.worker-created-source')
-        ?.getAttribute('data-root-dir')
+      mount.querySelector('[data-bead-origin]')?.getAttribute('data-root-dir')
     ).toBe('/repo/source');
-    expect(mount.querySelector('.rtile__hd .worker-created-source')).toBeNull();
+    expect(mount.querySelector('.rtile__hd [data-bead-origin]')).not.toBeNull();
   });
 
   test('marks an estimated native child amount on the card row', () => {

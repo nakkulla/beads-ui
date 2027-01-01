@@ -1420,9 +1420,8 @@ export function recommendBoxTemplate(placement, state) {
  *
  * With the candidate's own row (`item`, UI-05qw) the card also carries the
  * candidate card's `P n` and attribute chips in slot 1, its route chip in
- * slot 5a and — unless it is a reference card — its route ground. The chips
- * are display-only: the group is `inert`, so an overlay never toggles a lane
- * or opens a popover. A missing row draws none of them (fail-quiet).
+ * slot 5a and — unless it is a reference card — its route ground. Only the
+ * source can open. The other attributes stay inert.
  *
  * @param {PlannedPlacement} placement
  * @param {string} title
@@ -1441,7 +1440,7 @@ export function previewCardTemplate(
   item = null
 ) {
   const tone = routeCardTone(item ? item.workflow : undefined, !reference);
-  const attrs = item ? attributeChipsTemplate(item) : '';
+  const attrs = item ? attributeChipsTemplate(item, null, true) : '';
   const route_el = item ? routeChipTemplate(item.workflow) : '';
   return html`<div
     class="worker-card worker-card--static worker-card--preview${reference
@@ -1468,9 +1467,7 @@ export function previewCardTemplate(
           >`}
       <span class="worker-card__preview-id">${placement.id}</span>${item
         ? priorityBadgeTemplate(item.priority)
-        : ''}${attrs
-        ? html`<span class="worker-card__preview-attrs" inert>${attrs}</span>`
-        : ''}
+        : ''}${attrs}
     </div>
     ${title ? html`<div class="worker-card__title">${title}</div>` : ''}
     ${placement.fallback

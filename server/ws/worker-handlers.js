@@ -369,6 +369,10 @@ import {
   runBdJsonProjectedInWorkspace
 } from './context.js';
 import { difficultyProjection } from './difficulty-handlers.js';
+import {
+  onOriginDisplayChanged,
+  showBeadOrigin
+} from './display-policy-handlers.js';
 import { overlayExternalPrWait } from './external-pr-overlay.js';
 import {
   laneBeadIds,
@@ -5289,6 +5293,9 @@ export function decorateQueue(
   const completion_status = completionStatusFor(workspace_key, overlaid);
   /** @type {Record<string, any>} */
   const public_queue = { ...overlaid };
+  if (!showBeadOrigin(workspace_key)) {
+    public_queue.show_bead_origin = false;
+  }
   delete public_queue.repo_resolutions;
   const launch_feedback = workerLaunchFeedback(workspace_key, raw_queue);
   if (launch_feedback) {
@@ -5998,6 +6005,14 @@ export function decorateQueue(
     }
   };
 }
+
+onOriginDisplayChanged((workspace) => {
+  try {
+    pushQueue(workspace, queueStore().snapshot(workspace));
+  } catch (err) {
+    log('origin display refresh failed for %s: %o', workspace, err);
+  }
+});
 
 /**
  * Observers notified whenever a workspace's snapshot is re-pushed. The monitor

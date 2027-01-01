@@ -63,7 +63,12 @@ import {
   humanWaitProgress,
   humanWaitReviveButton
 } from './human-wait.js';
-import { queueGraceMs, routeChipValue } from './lane-model.js';
+import {
+  cardOrigin,
+  queueGraceMs,
+  routeChipValue,
+  validSourceId
+} from './lane-model.js';
 import { launchLabel, launchProgress } from './launch-feedback.js';
 import { logPathTemplate } from './log-path.js';
 import {
@@ -1307,69 +1312,16 @@ export function quickFixReviewChipTemplate(workflow, open = false) {
 }
 
 /**
- * The 출처 칩 하나 — `discovered-from` 간선의 원본 bead. Board 카드가 이미 같은
- * 문장(`↩ from <id>`)을 쓰므로 두 탭에서 같은 사실이 같은 모양으로 읽힌다.
- * {@link routeChipTemplate}과 같은 이유로 카드마다 복제하지 않고 여기 하나를
- * 부른다. 클릭은 위임 처리다: 워커 콘솔의 다른 칩들과 같이 `data-from-id`만
- * 싣고, 이동은 뷰의 click 핸들러가 소유한다. 재료가 없으면 빈 문자열이다
- * (fail-quiet).
- *
- * @param {MiniItem['from_id']} from_id
- * @returns {import('lit-html').TemplateResult|''}
- */
-export function fromChipTemplate(from_id) {
-  if (!from_id) {
-    return '';
-  }
-  return html`<button
-    type="button"
-    class="ui-chip ctl-chip ctl-chip--from"
-    data-from-id=${from_id}
-    title=${`출처 ${from_id} 열기`}
-  >
-    ↩ from ${from_id}
-  </button>`;
-}
-
-/**
- * Render immutable Worker creation provenance and the distinct relation origin.
- *
- * @param {{ worker_created_from?: string, worker_created_from_root_dir?: string, from_id?: string }} item
- * @returns {import('lit-html').TemplateResult|''}
+ * @param {{id?:string,bead_id?:string,worker_created_from?:string}} item
  */
 export function creationSourceChipsTemplate(item) {
-  const source_id =
-    typeof item.worker_created_from === 'string'
-      ? item.worker_created_from
-      : '';
-  const source_root =
-    typeof item.worker_created_from_root_dir === 'string'
-      ? item.worker_created_from_root_dir
-      : '';
-  const relation =
-    item.from_id !== source_id ? fromChipTemplate(item.from_id) : '';
-  if (source_id.length === 0) {
-    return relation;
-  }
-  return html`<span
-      class="ui-chip ctl-chip ctl-chip--worker-created"
-      title=${`Worker가 ${source_id}에서 새로 만든 이슈입니다`}
-      >워커 생성</span
-    >${source_root.length > 0
-      ? html`<button
-          type="button"
-          class="ui-chip ctl-chip ctl-chip--from worker-created-source"
-          data-source-id=${source_id}
-          data-root-dir=${source_root}
-          title=${`생성 원본 ${source_id} 열기`}
-        >
-          ↩ 생성 원본 ${source_id}
-        </button>`
-      : html`<span
-          class="ui-chip ctl-chip ctl-chip--from ctl-chip--disabled"
-          title="원본 저장소를 확인할 수 없음"
-          >↩ 생성 원본 ${source_id}</span
-        >`}${relation}`;
+  return validSourceId(item.worker_created_from, item.id ?? item.bead_id ?? '')
+    ? html`<span
+        class="ui-chip ctl-chip ctl-chip--worker-created"
+        title="Worker가 새로 만든 이슈입니다"
+        >워커 생성</span
+      >`
+    : '';
 }
 
 /**
@@ -1566,23 +1518,59 @@ export function attributePopoverOpen(item) {
 const BEAD_ORIGIN_LABELS = { prerequisite: '선행', followup: '후속' };
 
 /**
- * The `↩ 선행`/`↩ 후속` 칩 (UI-ntsg §5). It opens nothing: the 출처 칩 of slot 5a
- * already leads to the source.
- *
- * @param {MiniItem['bead_origin']} origin - The server's verdict, drawn as given.
- * @returns {import('lit-html').TemplateResult|''}
+ * @param {MiniItem['bead_origin']} origin
  */
 function beadOriginChipTemplate(origin) {
-  const label = origin ? BEAD_ORIGIN_LABELS[origin.kind] : undefined;
-  if (!origin || !label) {
+  if (!origin || !Object.hasOwn(BEAD_ORIGIN_LABELS, origin.kind)) {
     return '';
   }
-  return html`<span
-    class="ui-chip ctl-chip ctl-chip--label"
-    data-bead-origin=${origin.kind}
-    title=${`${origin.source_id} 작업 중에 생긴 ${label}입니다`}
-    >↩ ${label}</span
-  >`;
+  const { kind, source_id, source_root_dir } = origin;
+  const label = BEAD_ORIGIN_LABELS[kind];
+  const text = `↩ ${label} ${source_id}`;
+  return source_root_dir
+    ? html`<button
+        type="button"
+        class="ui-chip ctl-chip ctl-chip--from"
+        data-bead-origin=${kind}
+        data-source-id=${source_id}
+        data-root-dir=${source_root_dir}
+        title=${`출처 ${source_id} 열기`}
+      >
+        ${text}
+      </button>`
+    : html`<span
+        class="ui-chip ctl-chip ctl-chip--from ctl-chip--disabled"
+        data-bead-origin=${kind}
+        data-source-id=${source_id}
+        title=${`${source_id} 작업 중에 생긴 ${label}입니다`}
+        >${text}</span
+      >`;
+}
+
+/**
+ * @param {Element} chip
+ * @param {((id:string)=>void)|undefined} gotoIssue
+ * @param {string|undefined} current
+ * @param {((root_dir:string)=>Promise<unknown>)|undefined} switchWorkspace
+ */
+export async function openCardOrigin(
+  chip,
+  gotoIssue,
+  current,
+  switchWorkspace
+) {
+  const id = chip.getAttribute('data-source-id');
+  const root = chip.getAttribute('data-root-dir');
+  if (!id || !root || !gotoIssue) {
+    return;
+  }
+  if (
+    current !== root &&
+    (!switchWorkspace || (await switchWorkspace(root)) === false)
+  ) {
+    return;
+  }
+  gotoIssue(id);
 }
 
 /**
@@ -1601,10 +1589,13 @@ function beadOriginChipTemplate(origin) {
  *
  * @param {MiniItem} item
  * @param {import('../../utils/chip-preset-binding.js').ChipPresetContext|null} [ctx]
+ * @param {boolean} [preview]
  * @returns {import('lit-html').TemplateResult|''}
  */
-export function attributeChipsTemplate(item, ctx = null) {
-  const origin_el = beadOriginChipTemplate(item.bead_origin);
+export function attributeChipsTemplate(item, ctx = null, preview = false) {
+  const origin_el = beadOriginChipTemplate(
+    item.bead_origin === undefined ? cardOrigin(item) : item.bead_origin
+  );
   // 계약상 `worker-ineligible`과 상호배타이므로 같은 자리 하나를 나눠 쓴다
   // (UI-49mc §4.1) — 둘 다 실린 행은 ineligible이 이긴다.
   const lane_el =
@@ -1634,18 +1625,17 @@ export function attributeChipsTemplate(item, ctx = null) {
     chipOpen(item, 'qfr')
   );
   const difficulty_el = difficultyChip(item);
-  if (
-    !difficulty_el &&
-    origin_el === '' &&
-    lane_el === '' &&
-    complex_el === '' &&
-    area_el === '' &&
-    qfr_el === ''
-  ) {
+  const has_rest = difficulty_el || lane_el || complex_el || area_el || qfr_el;
+  if (!has_rest && !origin_el) {
     return '';
   }
+  const rest = html`${lane_el}${complex_el}${area_el}${qfr_el}${difficulty_el}`;
   return html`<span class="worker-attrs"
-    >${origin_el}${lane_el}${complex_el}${area_el}${qfr_el}${difficulty_el}</span
+    >${origin_el}${preview && has_rest
+      ? html`<span class="worker-card__preview-attrs worker-attrs" inert
+          >${rest}</span
+        >`
+      : rest}</span
   >`;
 }
 
@@ -1947,7 +1937,7 @@ export function prLinkTemplate(pr_url, pr_number) {
 /**
  * The 우선순위 배지 하나 — Board 카드의 `P<n>`과 같은 문장, 같은 모양이다. 워커
  * 콘솔은 레인이 곧 순서라서 "먼저 볼 것"이 행 안에 적혀 있지 않으면 매번 Board로
- * 건너가 확인해야 했다. {@link routeChipTemplate}·{@link fromChipTemplate}과 같은
+ * 건너가 확인해야 했다. {@link routeChipTemplate}·{@link beadOriginChipTemplate}과 같은
  * 이유로 카드마다 복제하지 않고 여기 하나를 부른다. 숫자가 아니면 빈 문자열이다
  * (fail-quiet).
  *
@@ -2883,9 +2873,7 @@ export function interactiveSessionClosingTemplate(views) {
  * `⏏ 내려옴` 칩과 그 팝업의 재료이고, 아니면 필드도 없다.
  * @property {string} [from_id] - Origin bead of a `discovered-from` edge.
  * @property {{reason:string,cancellable:boolean}} [followup_placement]
- * @property {{ kind: 'prerequisite'|'followup', source_id: string }} [bead_origin] -
- * The server's verdict on a Bead found during other work (UI-ntsg §5), the only
- * material of the slot-1 `↩ 선행`/`↩ 후속` chip.
+ * @property {import('./lane-model.js').BeadOrigin|null} [bead_origin] - Resolved slot-1 source, null when hidden.
  * @property {string[]} [unplaced_prerequisites] - Prerequisites of this Bead a
  * person has to queue (UI-ntsg §4): their `⛓` chips carry `📥`.
  * @property {string[]} [placement_waiters] - The work that waits for a person
@@ -2927,7 +2915,6 @@ function doneThreeLineRow(item, chip_ctx = null) {
   const usage_label = formatUsageTotalWithCost(item.usage);
   const done_at_label = formatRelativeTime(item.done_at);
   const route_el = routeChipTemplate(item.workflow);
-  // 일반 `↩ from`도 완료 행 슬롯 5a에 선다 (UI-refs §3.2).
   const from_el = creationSourceChipsTemplate(item);
   // Bead 속성 칩은 다른 레인과 같은 슬롯 1이다 (UI-refs §3.2); 이 행에는 `P n`이
   // 없으므로 ID 바로 뒤다.

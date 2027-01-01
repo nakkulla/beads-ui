@@ -347,16 +347,16 @@ export const RELATION_CHIPS = Object.freeze(
     {
       id: 'discovered-from',
       glyph: '↩',
-      label: '↩ <ID>',
-      meaning: '어디서 파생됐나',
-      click: '원본 이슈의 상세를 연다'
+      label: '↩ 선행 <ID> 또는 ↩ 후속 <ID>',
+      meaning: '어느 작업에서 생겼나',
+      click: '원래 저장소가 확인되면 그 이슈의 상세를 연다'
     },
     {
       id: 'worker-created',
       glyph: '',
       label: '워커 생성',
-      meaning: 'Worker가 어느 이슈에서 새로 만들었나',
-      click: '사실 칩 · 조작 없음(원본이 확인되면 뒤의 링크가 연다)'
+      meaning: 'Worker가 만들었나',
+      click: '조작 없음'
     },
     {
       id: 'grace',

@@ -123,6 +123,7 @@ import {
   judgementPopoverOf,
   miniRow,
   nowPanel,
+  openCardOrigin,
   paneTemplate,
   providerProbeRefusalText,
   queueRowOps,
@@ -3943,14 +3944,14 @@ export function createWorkerView(mount_element, options = {}) {
       );
       return;
     }
-    const source_chip = /** @type {HTMLElement|null} */ (
-      target?.closest?.('.worker-created-source')
-    );
+    const source_chip = target.closest('[data-bead-origin]');
     if (source_chip) {
-      openBlocker(
-        source_chip.getAttribute('data-source-id') || '',
-        source_chip.getAttribute('data-root-dir') || ''
-      );
+      void openCardOrigin(
+        source_chip,
+        gotoIssue,
+        getWorkspacePath?.(),
+        switchWorkspace
+      ).catch(() => showToast('레포 전환에 실패했습니다', 'error', 2400));
       return;
     }
     // `세션 권장` 칩 클릭 = `exec_lane` 전환 (UI-lbm5 §4.7): 사유 팝업이 아니라
@@ -4714,16 +4715,6 @@ export function createWorkerView(mount_element, options = {}) {
               showToast('복사 실패', 'error', 1600);
             }
           });
-        }
-        return;
-      }
-      const from_chip = /** @type {HTMLElement|null} */ (
-        target?.closest?.('.ctl-chip--from')
-      );
-      if (from_chip) {
-        const from_id = from_chip.dataset.fromId;
-        if (from_id && gotoIssue) {
-          gotoIssue(from_id);
         }
         return;
       }

@@ -111,6 +111,7 @@ import {
   judgementPopoverOf,
   miniRow,
   nowPanel,
+  openCardOrigin,
   paneTemplate,
   providerProbeRefusalText,
   queueRowOps,
@@ -3685,19 +3686,6 @@ export function createMonitorView(mount_element, options) {
       );
       return;
     }
-    if (cls.contains('worker-created-source')) {
-      openRow(
-        button.getAttribute('data-source-id') || '',
-        button.getAttribute('data-root-dir') || ''
-      );
-      return;
-    }
-    if (cls.contains('ctl-chip--from')) {
-      // `↩ from` 칩 (Worker `onClick`과 같은 의미): 출처 bead는 이 행과 같은
-      // 저장소에 있으므로 행의 저장소를 거쳐 연다.
-      openRow(button.getAttribute('data-from-id') || '', root_dir || '');
-      return;
-    }
     if (cls.contains('session-lane-toggle')) {
       // `세션 권장` 칩 클릭 = `exec_lane` 전환 (UI-lbm5 §4.7). 모니터 카드는
       // 연결 저장소가 아닐 수 있으므로 행의 `root_dir`을 싣는다.
@@ -4085,6 +4073,18 @@ export function createMonitorView(mount_element, options) {
     const after_drag = lane_drag.consumeClickSuppression();
     const target = /** @type {HTMLElement|null} */ (ev.target);
     if (!target || typeof target.closest !== 'function') {
+      return;
+    }
+    const source_chip = target.closest('[data-bead-origin]');
+    if (source_chip) {
+      if (!after_drag) {
+        void openCardOrigin(
+          source_chip,
+          gotoIssue,
+          getWorkspacePath?.(),
+          switchWorkspace
+        ).catch((err) => log('source switch failed: %o', err));
+      }
       return;
     }
     if (openDifficultyChip(target, transport, lanes)) {

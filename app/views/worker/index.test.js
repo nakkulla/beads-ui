@@ -16582,6 +16582,32 @@ describe('worker 탭 blocked 칩 열기 (UI-u6zf §5)', () => {
     expect(gotoIssue.mock.calls).toEqual([['UI-x']]);
   });
 
+  test('leaves the card closed when switching to a source returns false', async () => {
+    const gotoIssue = vi.fn();
+    const switchWorkspace = vi.fn(async () => false);
+    const mount = mountWithHandlers(
+      queueOf({
+        queue: [{ bead_id: 'W-1', added_at: 1 }],
+        bead_origins: {
+          'W-1': {
+            kind: 'followup',
+            source_id: 'UI-source',
+            source_root_dir: OTHER_WS
+          }
+        }
+      }),
+      { gotoIssue, switchWorkspace }
+    );
+
+    /** @type {HTMLElement} */ (
+      mount.querySelector('[data-bead-origin]')
+    ).click();
+    await flush();
+
+    expect(switchWorkspace).toHaveBeenCalledWith(OTHER_WS);
+    expect(gotoIssue).not.toHaveBeenCalled();
+  });
+
   test('switches to the confirmed source repo before opening a Worker source', async () => {
     const gotoIssue = vi.fn();
     const switchWorkspace = vi.fn(async () => {});
@@ -16603,9 +16629,7 @@ describe('worker 탭 blocked 칩 열기 (UI-u6zf §5)', () => {
     );
 
     /** @type {HTMLElement|null} */ (
-      mount.querySelector(
-        '.worker-mini[data-bead-id="W-1"] .worker-created-source'
-      )
+      mount.querySelector('.worker-mini[data-bead-id="W-1"] [data-bead-origin]')
     )?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     await flush();
 

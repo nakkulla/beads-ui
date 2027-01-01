@@ -7109,6 +7109,100 @@ describe('lane model bead overlay (UI-4tud §4.1)', () => {
     });
   }
 
+  test('keeps the queue target through a missing middle overlay and refuses a conflicting path', () => {
+    const origin = {
+      kind: 'prerequisite',
+      source_id: 'B-9',
+      source_root_dir: WS_B
+    };
+    const middle = {
+      priority: 1,
+      worker_created_from: 'B-9',
+      worker_created_from_root_dir: WS_B
+    };
+    const base = workspace({
+      queue: ['A-1', 'A-2', 'A-3'].map((bead_id) => ({ bead_id })),
+      bead_origins: { 'A-2': origin }
+    });
+
+    const rows = [
+      undefined,
+      middle,
+      undefined,
+      { ...middle, worker_created_from_root_dir: WS_A }
+    ].map((entry) =>
+      buildLanes(
+        [
+          {
+            ...base,
+            bead_overlay: {
+              'A-1': { priority: 2 },
+              'A-3': { priority: 2 },
+              ...(entry ? { 'A-2': entry } : {})
+            }
+          }
+        ],
+        [state()]
+      ).queue.find((row) => row.id === 'A-2')
+    );
+
+    expect(rows.map((row) => row?.bead_origin)).toEqual([
+      origin,
+      origin,
+      origin,
+      { kind: 'prerequisite', source_id: 'B-9' }
+    ]);
+    expect(rows.map((row) => row?.priority)).toEqual([
+      undefined,
+      1,
+      undefined,
+      1
+    ]);
+  });
+
+  test('uses each workspace setting when the verdict replaces a creation fallback', () => {
+    const source = { worker_created_from: 'B-9', from_id: 'B-8' };
+    const base = workspace({
+      queue: [{ bead_id: 'A-1' }],
+      bead_overlay: { 'A-1': source }
+    });
+    const other = workspace({
+      root_dir: WS_B,
+      queue: [{ bead_id: 'B-1' }],
+      bead_overlay: { 'B-1': source },
+      show_bead_origin: false
+    });
+    const origin = {
+      kind: 'prerequisite',
+      source_id: 'B-8',
+      source_root_dir: WS_B
+    };
+
+    const before = buildLanes([base, other], [state()]);
+    const after = buildLanes(
+      [
+        { ...base, bead_origins: { 'A-1': origin } },
+        { ...other, show_bead_origin: true }
+      ],
+      [state()]
+    );
+
+    expect(before.queue.find((row) => row.id === 'A-1')?.bead_origin).toEqual({
+      kind: 'followup',
+      source_id: 'B-9'
+    });
+    expect(
+      before.queue.find((row) => row.id === 'B-1')?.bead_origin
+    ).toBeNull();
+    expect(after.queue.find((row) => row.id === 'A-1')?.bead_origin).toEqual(
+      origin
+    );
+    expect(after.queue.find((row) => row.id === 'B-1')?.bead_origin).toEqual({
+      kind: 'followup',
+      source_id: 'B-9'
+    });
+  });
+
   test('overlays priority and origin on every lane row', () => {
     const lanes = buildLanes([overlayWorkspace()], [state()]);
 

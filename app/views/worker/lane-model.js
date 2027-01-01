@@ -3380,6 +3380,51 @@ function laneItemBuckets(model) {
   return { buckets, occupant_buckets };
 }
 
+/** @typedef {{kind:'prerequisite'|'followup',source_id:string,source_root_dir?:string}} BeadOrigin */
+
+/**
+ * @param {unknown} value
+ * @param {string} id
+ */
+export function validSourceId(value, id) {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value !== id &&
+    value.trim() === value &&
+    ![...value].some((char) => {
+      const code = char.charCodeAt(0);
+      return code <= 31 || (code >= 127 && code <= 159);
+    })
+  );
+}
+
+/**
+ * A list may precede the queue verdict. Never borrow an owner from another
+ * ID or revive a path the verdict can no longer confirm.
+ *
+ * @param {{id:string, worker_created_from?:string, worker_created_from_root_dir?:string, from_id?:string}} item
+ * @param {BeadOrigin|null} [verdict]
+ * @returns {BeadOrigin|null}
+ */
+export function cardOrigin(item, verdict) {
+  const created = validSourceId(item.worker_created_from, item.id)
+    ? item.worker_created_from
+    : undefined;
+  const source_id = verdict?.source_id ?? created ?? item.from_id;
+  if (!source_id || !validSourceId(source_id, item.id)) {
+    return null;
+  }
+  const root =
+    source_id === created ? item.worker_created_from_root_dir : undefined;
+  const target = verdict ? verdict.source_root_dir : root;
+  return {
+    kind: verdict?.kind ?? 'followup',
+    source_id,
+    ...(target && (!root || target === root) ? { source_root_dir: target } : {})
+  };
+}
+
 /**
  * The keys of the Bead attribute material every lane item carries (UI-refs
  * §3.3) — the slot-1 attribute chips read nothing else. Exported so a
@@ -5951,17 +5996,19 @@ export function buildLanes(workspaces, workspaces_state, options) {
     if (self) {
       item.spec_authoring_state = self.state;
     }
-    const { direct_placement, bead_origins } = /** @type {any} */ (
-      workspace ?? {}
-    );
+    const { direct_placement, bead_origins, show_bead_origin } =
+      /** @type {any} */ (workspace ?? {});
     Object.assign(
       item,
       directPlacementFields(direct_placement?.[item.id] || [], item)
     );
-    // A Bead closed outside the lanes brings its own on its row (UI-ntsg §5).
-    const bead_origin = item.bead_origin ?? bead_origins?.[item.id];
-    if (bead_origin) {
-      item.bead_origin = bead_origin;
+    // Closed rows outside the lanes bring their own verdict.
+    const origin = cardOrigin(
+      item,
+      bead_origins?.[item.id] ?? item.bead_origin
+    );
+    if (origin) {
+      item.bead_origin = show_bead_origin === false ? null : origin;
     }
     const refusal = refusal_by_bead.get(`${item.root_dir}\u0000${item.id}`);
     if (refusal) {

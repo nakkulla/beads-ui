@@ -161,8 +161,10 @@ alpha만 session-2로 교체되고 beta는 session-1인 것을 확인한다. 이
   `writes only the queue value from the first switch`,
   `shows the latest value after a conflict without sending again`,
   `shows what one re-read found after a lost reply`로 확인한다.
-- B01·B04의 `↩ 선행`·`↩ 후속`, 의존성 칩의 `📥`와 기다리는 작업 문장은 두 탭이
-  같다. `app/views/monitor/card-parity-candidates.test.js`의
+- B01·B04는 소유자가 확인된 대표만 열고 닫으면 보드로 돌아온다. E04의
+  `↩ 선행·후속 칩`은 연결된 저장소만 바꾼다. 설정을 닫으면 같은 보드가 보인다.
+- B01·B04의 `↩ 선행 <ID>`·`↩ 후속 <ID>`, 의존성 칩의 `📥`와 기다리는 작업 문장은
+  두 탭이 같다. `app/views/monitor/card-parity-candidates.test.js`의
   `says what each one is to its source in every lane of both tabs`,
   `asks a person to queue a small prerequisite on both cards of both tabs`,
   `shows a kept window what it waits for, the same on both tabs`로 확인한다.

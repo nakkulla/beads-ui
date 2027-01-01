@@ -38,6 +38,19 @@ function displayPolicyStore() {
   return STORE;
 }
 
+/** @param {string} root_dir */
+export function showBeadOrigin(root_dir) {
+  return displayPolicyStore().snapshot(root_dir).chips.from !== false;
+}
+
+/** @type {((root_dir: string) => void) | undefined} */
+let refreshCards;
+
+/** @param {(root_dir: string) => void} refresh */
+export function onOriginDisplayChanged(refresh) {
+  refreshCards = refresh;
+}
+
 /**
  * Per-workspace subscriber registry. Keyed by workspace root_dir; each value is
  * the set of `{ ws, client_id }` pairs currently subscribed to that workspace's
@@ -227,5 +240,8 @@ export function handleDisplayPolicySet(ws, req) {
   );
   if (result.ok) {
     fanout(key, result.policy);
+    if (typeof p.policy.chips?.from === 'boolean') {
+      refreshCards?.(key);
+    }
   }
 }

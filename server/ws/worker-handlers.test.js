@@ -20,7 +20,8 @@ import { createExecPresetCoordinator } from '../worker/exec-preset-coordinator.j
 import {
   __resetForeignBlockerCachesForTest,
   cachedIssuePrefixFor,
-  prewarmIssuePrefix
+  prewarmIssuePrefix,
+  visibleWorkspaceRoots
 } from '../worker/foreign-blocker-status.js';
 import { createResolveSession } from '../worker/resolve-session.js';
 import { runtimeCatalog } from '../worker/runner/index.js';
@@ -1945,7 +1946,14 @@ describe('decorateQueue bead_origins (UI-ntsg §5)', () => {
       found.map(({ id }) => ({ issue_id: id, type: 'discovered-from' }))
     );
     local.blocks_out.set('UI-src', prerequisites);
-    seedSnapshots({ [WS]: local });
+    seedSnapshots(
+      Object.fromEntries(
+        visibleWorkspaceRoots().map((root) => [
+          root,
+          root === WS ? local : snapshotOf([])
+        ])
+      )
+    );
   }
 
   test('answers for every lane, a candidate and a deferred Bead', () => {
@@ -1969,9 +1977,17 @@ describe('decorateQueue bead_origins (UI-ntsg §5)', () => {
       })
     );
 
-    const followup = { kind: 'followup', source_id: 'UI-src' };
+    const followup = {
+      kind: 'followup',
+      source_id: 'UI-src',
+      source_root_dir: WS
+    };
     expect(out.bead_origins).toEqual({
-      'UI-1': { kind: 'prerequisite', source_id: 'UI-src' },
+      'UI-1': {
+        kind: 'prerequisite',
+        source_id: 'UI-src',
+        source_root_dir: WS
+      },
       'UI-2': followup,
       'UI-3': followup,
       'UI-4': followup,
@@ -2005,7 +2021,14 @@ describe('decorateQueue bead_origins (UI-ntsg §5)', () => {
     );
 
     expect(workspace.session_done).toMatchObject([
-      { id: 'UI-old', bead_origin: { kind: 'followup', source_id: 'UI-src' } }
+      {
+        id: 'UI-old',
+        bead_origin: {
+          kind: 'followup',
+          source_id: 'UI-src',
+          source_root_dir: WS
+        }
+      }
     ]);
   });
 });

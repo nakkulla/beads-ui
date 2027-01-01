@@ -20,7 +20,7 @@ export const CHIP_TOGGLES = [
   ['route', 'route 칩'],
   ['fast_track', '⚡ fast_track 칩'],
   ['pr', 'PR 칩'],
-  ['from', '↩ from 칩'],
+  ['from', '↩ 선행·후속 칩'],
   ['blocked', 'blocked·사용자 리뷰 필요 칩'],
   ['stepper', 'stepper']
 ];

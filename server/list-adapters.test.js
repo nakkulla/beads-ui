@@ -26,7 +26,8 @@ import {
 } from './workspace-snapshot-runtime.js';
 
 vi.mock('./bd.js', () => ({ runBdJsonProjected: vi.fn() }));
-vi.mock('./workflow-enrich.js', () => ({
+vi.mock('./workflow-enrich.js', async (importOriginal) => ({
+  ...(await importOriginal()),
   enrichIssuesWorkflow: vi.fn((items) => items),
   warmWorkflowProbes: vi.fn(async () => null)
 }));
@@ -2213,6 +2214,95 @@ describe('선행·후속 판정 bead_origin (UI-ntsg §5)', () => {
     );
   }
 
+  test.each([
+    ['UI-z', [], [], 'followup', 'UI-z'],
+    ['UI-z', [], ['UI-z'], 'prerequisite', 'UI-z'],
+    ['UI-z', ['UI-z'], [], 'followup', 'UI-z'],
+    ['UI-z', ['UI-a'], [], 'followup', 'UI-z'],
+    ['UI-z', ['UI-a'], ['UI-a'], 'prerequisite', 'UI-a'],
+    ['UI-z', ['UI-a'], ['UI-a', 'UI-z'], 'prerequisite', 'UI-z'],
+    ['UI-z-1797473081250-1', ['UI-z'], ['UI-z'], 'prerequisite', 'UI-z'],
+    ['UI-z-1797473081250-1', [], [], 'followup', 'UI-z-1797473081250-1'],
+    ['UI-new', ['UI-z', 'UI-a'], ['UI-a', 'UI-z'], 'prerequisite', 'UI-a'],
+    [' UI-z', ['UI-a', 'UI-z'], ['UI-a', 'UI-z'], 'prerequisite', 'UI-a'],
+    ['', ['UI-z', 'UI-a'], [], 'followup', 'UI-a']
+  ])(
+    'selects one source for creation %s, discovery %j and waiters %j',
+    async (created, from, waiters, kind, source_id) => {
+      const item = await read(
+        [
+          row('UI-new', {
+            metadata: { worker_created_from: created },
+            from,
+            blocks: ['UI-z']
+          }),
+          ...['UI-z', 'UI-a', 'UI-z-1797473081250-1'].map((id) =>
+            row(id, {
+              status: 'closed',
+              blocks: waiters.includes(id) ? ['UI-new'] : []
+            })
+          )
+        ],
+        []
+      );
+
+      expect(item.bead_origin).toEqual({
+        kind,
+        source_id,
+        source_root_dir: HOME
+      });
+    }
+  );
+
+  test('keeps ambiguous creation visible without treating either owner as a waiter', async () => {
+    const source = row('UI-old', { blocks: ['UI-new'] });
+
+    const item = await read(
+      [row('UI-new', { metadata: { worker_created_from: 'UI-old' } }), source],
+      [source]
+    );
+
+    expect(item.bead_origin).toEqual({ kind: 'followup', source_id: 'UI-old' });
+  });
+
+  test('changes the row revision on owner moves and disappearance', async () => {
+    const issue = row('UI-new', {
+      metadata: { worker_created_from: 'UI-old' }
+    });
+    const source = row('UI-old');
+
+    const local = await read([issue, source], []);
+    __resetWorkspaceSnapshotRuntimeForTest();
+    const foreign = await read([issue], [source]);
+    __resetWorkspaceSnapshotRuntimeForTest();
+    const missing = await read([issue], []);
+
+    expect(
+      new Set([local, foreign, missing].map((item) => item.decoration_rev)).size
+    ).toBe(3);
+    expect(missing.bead_origin).toEqual({
+      kind: 'followup',
+      source_id: 'UI-old'
+    });
+  });
+
+  test.each([
+    { shared_spec: '{}' },
+    { plan_path: PLAN, plan_task_anchor: 'Phase 2' }
+  ])(
+    'ignores invalid and self sources regardless of membership %j',
+    async (metadata) => {
+      const item = await read([
+        row('UI-new', {
+          from: ['UI-new', ' bad', ''],
+          metadata: { ...metadata, worker_created_from: 'UI-new' }
+        })
+      ]);
+
+      expect(item).not.toHaveProperty('bead_origin');
+    }
+  );
+
   test('calls an issue its source waits for a prerequisite', async () => {
     const item = await read([
       row('UI-new', { from: ['UI-old'] }),
@@ -2256,17 +2346,18 @@ describe('선행·후속 판정 bead_origin (UI-ntsg §5)', () => {
 
     expect(item.bead_origin).toEqual({
       kind: 'prerequisite',
-      source_id: 'dotfiles-1'
+      source_id: 'dotfiles-1',
+      source_root_dir: PEER
     });
   });
 
-  test('says nothing while a source of another repository is unread', async () => {
+  test('keeps a follow-up while a source of another repository is unread', async () => {
     const item = await read([
       row('UI-new', { from: ['UI-old', 'dotfiles-1'] }),
       row('UI-old')
     ]);
 
-    expect(item).not.toHaveProperty('bead_origin');
+    expect(item.bead_origin).toEqual({ kind: 'followup', source_id: 'UI-old' });
   });
 
   test('tells a confirmed prerequisite beside an unread source', async () => {
@@ -2278,7 +2369,36 @@ describe('선행·후속 판정 bead_origin (UI-ntsg §5)', () => {
     expect(item.bead_origin.kind).toBe('prerequisite');
   });
 
-  test('says nothing between members of one plan', async () => {
+  test.each([
+    { shared_spec: '{}' },
+    { plan_path: PLAN, plan_task_anchor: 'Phase 2' }
+  ])(
+    'prefers a waiting group member to an outside creation source with %j',
+    async (metadata) => {
+      const item = await read(
+        [
+          row('UI-new', {
+            metadata: { ...metadata, worker_created_from: 'UI-out' },
+            from: ['UI-out', 'UI-old']
+          }),
+          row('UI-old', {
+            metadata: { ...metadata, plan_task_anchor: 'Phase 1' },
+            blocks: ['UI-new']
+          }),
+          row('UI-out')
+        ],
+        []
+      );
+
+      expect(item.bead_origin).toEqual({
+        kind: 'prerequisite',
+        source_id: 'UI-old',
+        source_root_dir: HOME
+      });
+    }
+  );
+
+  test('shows a prerequisite between members of one plan', async () => {
     const item = await read([
       row('UI-new', {
         from: ['UI-old'],
@@ -2291,10 +2411,13 @@ describe('선행·후속 판정 bead_origin (UI-ntsg §5)', () => {
     ]);
 
     expect(item.plan_group.total).toBe(2);
-    expect(item).not.toHaveProperty('bead_origin');
+    expect(item.bead_origin).toEqual({
+      kind: 'prerequisite',
+      source_id: 'UI-old'
+    });
   });
 
-  test('says nothing between members of one shared spec', () => {
+  test('shows a prerequisite between members of one shared spec', () => {
     const group = {
       shared_spec_version: 1,
       members: [{ id: 'UI-new' }, { id: 'dotfiles-1' }]
@@ -2325,10 +2448,13 @@ describe('선행·후속 판정 bead_origin (UI-ntsg §5)', () => {
 
     const origin = beadOriginFor('UI-new', context);
 
-    expect(origin).toBeNull();
+    expect(origin).toMatchObject({
+      kind: 'prerequisite',
+      source_id: 'dotfiles-1'
+    });
   });
 
-  test('says nothing for a shared spec member whose group is unread', () => {
+  test('keeps a follow-up for a shared spec member whose group is unread', () => {
     const member = { id: 'UI-new', metadata: { shared_spec: '{}' } };
     const source = { id: 'UI-old' };
     const context = /** @type {any} */ ({
@@ -2347,7 +2473,7 @@ describe('선행·후속 판정 bead_origin (UI-ntsg §5)', () => {
 
     const origin = beadOriginFor('UI-new', context);
 
-    expect(origin).toBeNull();
+    expect(origin).toEqual({ kind: 'followup', source_id: 'UI-old' });
   });
 
   test('changes decoration_rev when a source starts to wait for the issue', async () => {

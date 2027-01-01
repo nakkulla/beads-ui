@@ -2727,29 +2727,31 @@ describe('waiting row (UI-04vo 직렬 레인)', () => {
 });
 
 describe('discovered-from chip', () => {
-  test('renders confirmed Worker provenance before a distinct relation', () => {
+  test('keeps only the representative ID on the card and its tooltips', () => {
     const row = renderRow({
       lane: 'queue',
       worker_created_from: 'UI-source',
       worker_created_from_root_dir: '/repo/source',
-      from_id: 'UI-related'
+      from_id: 'UI-related',
+      bead_origin: {
+        kind: 'prerequisite',
+        source_id: 'UI-related',
+        source_root_dir: '/repo/related'
+      }
     });
-    const chips = Array.from(
-      /** @type {HTMLElement} */ (row.querySelector('.worker-chips')).children
-    );
 
-    expect(chips.map((chip) => chip.textContent?.trim())).toEqual(
-      expect.arrayContaining([
-        '워커 생성',
-        '↩ 생성 원본 UI-source',
-        '↩ from UI-related'
-      ])
-    );
     expect(
-      row.querySelector('.worker-created-source')?.getAttribute('data-root-dir')
-    ).toBe('/repo/source');
+      row.querySelector('.worker-attrs > :first-child')?.textContent?.trim()
+    ).toBe('↩ 선행 UI-related');
+    expect(
+      row.querySelector('[data-bead-origin]')?.getAttribute('data-root-dir')
+    ).toBe('/repo/related');
+    expect(row.innerHTML).not.toContain('UI-source');
+    expect(row.querySelectorAll('[data-bead-origin]')).toHaveLength(1);
+    expect(row.querySelector('.worker-chips')?.textContent).toContain(
+      '워커 생성'
+    );
   });
-
   test('deduplicates the relation and disables an unresolved source', () => {
     const row = renderRow({
       lane: 'done',
@@ -2758,9 +2760,9 @@ describe('discovered-from chip', () => {
     });
 
     expect(row.textContent).toContain('워커 생성');
-    expect(row.textContent).toContain('↩ 생성 원본 UI-source');
+    expect(row.textContent).toContain('↩ 후속 UI-source');
     expect(row.textContent).not.toContain('↩ from');
-    expect(row.querySelector('.worker-created-source')).toBeNull();
+    expect(row.querySelector('button[data-bead-origin]')).toBeNull();
     expect(row.querySelector('.ctl-chip--disabled')).not.toBeNull();
   });
 
@@ -2775,16 +2777,15 @@ describe('discovered-from chip', () => {
       row.querySelector('.worker-mini__row1 .ctl-chip--worker-created')
     ).toBeNull();
     expect(
-      row.querySelector('.worker-mini__row1 .worker-created-source')
-    ).toBeNull();
+      row.querySelector('.worker-mini__row1 [data-bead-origin]')
+    ).not.toBeNull();
     expect(
       row.querySelector('.worker-mini__row3 .ctl-chip--worker-created')
         ?.textContent
     ).toContain('워커 생성');
     expect(
-      row.querySelector('.worker-mini__row3 .worker-created-source')
-        ?.textContent
-    ).toContain('UI-source');
+      row.querySelector('.worker-mini__row3 [data-bead-origin]')
+    ).toBeNull();
   });
 
   test('renders a from chip on a waiting row', () => {
@@ -2797,8 +2798,8 @@ describe('discovered-from chip', () => {
     const chip = row.querySelector('.ctl-chip--from');
 
     expect(chip).not.toBeNull();
-    expect(chip?.textContent?.trim()).toContain('↩ from UI-parent');
-    expect(chip?.getAttribute('data-from-id')).toBe('UI-parent');
+    expect(chip?.textContent?.trim()).toContain('↩ 후속 UI-parent');
+    expect(chip?.getAttribute('data-source-id')).toBe('UI-parent');
   });
 
   test('renders the from chip on a done row (UI-refs §3.2)', () => {
@@ -2809,9 +2810,9 @@ describe('discovered-from chip', () => {
       from_id: 'UI-origin'
     });
 
-    const chip = row.querySelector('.worker-mini__row3 .ctl-chip--from');
+    const chip = row.querySelector('.worker-attrs [data-bead-origin]');
 
-    expect(chip?.getAttribute('data-from-id')).toBe('UI-origin');
+    expect(chip?.getAttribute('data-source-id')).toBe('UI-origin');
     expect(row.querySelector('.worker-mini__title')).not.toBeNull();
   });
 
@@ -2824,9 +2825,9 @@ describe('discovered-from chip', () => {
       from_id: 'UI-origin'
     });
 
-    const chip = row.querySelector('.worker-mini__row3 .ctl-chip--from');
+    const chip = row.querySelector('.worker-attrs [data-bead-origin]');
 
-    expect(chip?.getAttribute('data-from-id')).toBe('UI-origin');
+    expect(chip?.getAttribute('data-source-id')).toBe('UI-origin');
   });
 
   test('omits the from chip when from_id is absent', () => {
@@ -3054,8 +3055,8 @@ describe('candidate card', () => {
     const chip = card.querySelector('.ctl-chip--from');
 
     expect(chip).not.toBeNull();
-    expect(chip?.textContent?.trim()).toContain('↩ from UI-0');
-    expect(chip?.getAttribute('data-from-id')).toBe('UI-0');
+    expect(chip?.textContent?.trim()).toContain('↩ 후속 UI-0');
+    expect(chip?.getAttribute('data-source-id')).toBe('UI-0');
   });
 
   test('omits the from chip when from_id is absent', () => {
@@ -3064,20 +3065,14 @@ describe('candidate card', () => {
     expect(card.querySelector('.ctl-chip--from')).toBeNull();
   });
 
-  // 출처 칩은 좌표다 (UI-251y §5.1 슬롯 5): 정체성 줄이 아니라 좌표 칩 줄에
-  // 서고, 그 줄 안에서는 route 칩 바로 다음이다.
-  test('places the from chip after the route chip in the coordinate row', () => {
-    const card = renderCandidate({ from_id: 'UI-0' });
-    const chips = /** @type {HTMLElement} */ (
-      card.querySelector('.worker-chips')
-    );
+  test('places the source before other attributes and outside coordinates', () => {
+    const card = renderCandidate({ from_id: 'UI-0', worker_ineligible: true });
 
-    const kids = Array.from(chips.children).map((el) => el.className);
-
-    expect(card.querySelector('.worker-card__head .ctl-chip--from')).toBeNull();
-    expect(kids.findIndex((c) => c.includes('ctl-chip--from'))).toBe(
-      kids.findIndex((c) => c.includes('ctl-chip--route')) + 1
-    );
+    expect(
+      card.querySelector('.worker-card__head .worker-attrs > :first-child')
+        ?.textContent
+    ).toBe('↩ 후속 UI-0');
+    expect(card.querySelector('.worker-chips [data-bead-origin]')).toBeNull();
   });
 });
 
@@ -4414,7 +4409,7 @@ describe('카드 배치 문법 (UI-251y §2)', () => {
       line.querySelector('.worker-mini__repo')?.nextElementSibling?.className
     ).toBe('worker-mini__id');
     expect(line.querySelector('.ctl-chip--route')).toBeNull();
-    expect(line.querySelector('.ctl-chip--from')).toBeNull();
+    expect(line.querySelector('.ctl-chip--from')).not.toBeNull();
     expect(line.querySelector('.worker-usage')).toBeNull();
   });
 
@@ -4433,7 +4428,7 @@ describe('카드 배치 문법 (UI-251y §2)', () => {
       head.querySelector('.worker-mini__repo')?.nextElementSibling?.className
     ).toBe('worker-mini__id');
     expect(head.querySelector('.ctl-chip--route')).toBeNull();
-    expect(head.querySelector('.ctl-chip--from')).toBeNull();
+    expect(head.querySelector('.ctl-chip--from')).not.toBeNull();
     expect(head.querySelector('.worker-usage')).toBeNull();
   });
 
@@ -4448,10 +4443,7 @@ describe('카드 배치 문법 (UI-251y §2)', () => {
       row.querySelector('.worker-chips')
     );
 
-    expect(markersOf(chips)).toEqual([
-      'ui-chip ctl-chip ctl-chip--route',
-      'ui-chip ctl-chip ctl-chip--from'
-    ]);
+    expect(markersOf(chips)).toEqual(['ui-chip ctl-chip ctl-chip--route']);
     expect(
       markersOf(
         /** @type {HTMLElement} */ (row.querySelector('.worker-chips--run'))
@@ -4577,7 +4569,7 @@ describe('카드 배치 문법 (UI-251y §2)', () => {
       head.querySelector('.worker-card__repo')?.nextElementSibling?.className
     ).toBe('worker-card__id');
     expect(head.querySelector('.ctl-chip--route')).toBeNull();
-    expect(head.querySelector('.ctl-chip--from')).toBeNull();
+    expect(head.querySelector('.ctl-chip--from')).not.toBeNull();
   });
 
   test('splits candidate coordinates from execution', () => {
@@ -4594,10 +4586,7 @@ describe('카드 배치 문법 (UI-251y §2)', () => {
       card.querySelector('.worker-chips')
     );
 
-    expect(markersOf(chips)).toEqual([
-      'ui-chip ctl-chip ctl-chip--route',
-      'ui-chip ctl-chip ctl-chip--from'
-    ]);
+    expect(markersOf(chips)).toEqual(['ui-chip ctl-chip ctl-chip--route']);
     expect(
       markersOf(
         /** @type {HTMLElement} */ (card.querySelector('.worker-chips--run'))

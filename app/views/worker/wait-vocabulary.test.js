@@ -297,9 +297,23 @@ describe('relation and summary chips', () => {
       released: '왜 이제 갈 수 있나',
       'scope-overlap': '같이 출발하면 부딪히는 이슈',
       'scope-missing': '겹침 판정 불가',
-      'discovered-from': '어디서 파생됐나',
-      'worker-created': 'Worker가 어느 이슈에서 새로 만들었나'
+      'discovered-from': '어느 작업에서 생겼나',
+      'worker-created': 'Worker가 만들었나'
     });
+  });
+
+  test('explains the single conditional source link and the creation marker', () => {
+    const sources = RELATION_CHIPS.filter((row) =>
+      ['discovered-from', 'worker-created'].includes(row.id)
+    );
+
+    expect(sources.map((row) => [row.label, row.click])).toEqual([
+      [
+        '↩ 선행 <ID> 또는 ↩ 후속 <ID>',
+        '원래 저장소가 확인되면 그 이슈의 상세를 연다'
+      ],
+      ['워커 생성', '조작 없음']
+    ]);
   });
 
   test('carries the grace and external-count chips', () => {

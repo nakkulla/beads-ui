@@ -4586,14 +4586,14 @@ describe('monitor 의존성 편집 이관 (UI-lx45 §5)', () => {
     });
 
     view.load();
-    click(mount, '#monitor-runnable .worker-created-source');
+    click(mount, '#monitor-runnable [data-bead-origin]');
     await flushMicrotasks();
 
     expect(switchWorkspace).toHaveBeenCalledWith(WS_B);
     expect(gotoIssue).toHaveBeenCalledWith('B-source');
   });
 
-  test('opens the discovered-from source of a waiting row through its own repo', async () => {
+  test('prevents an unconfirmed source click from opening the row', async () => {
     const { mount, view, gotoIssue, switchWorkspace } = setup({
       workspaces: [
         workspace({
@@ -4608,7 +4608,7 @@ describe('monitor 의존성 편집 이관 (UI-lx45 §5)', () => {
     click(mount, '#monitor-queue .ctl-chip--from');
     await flushMicrotasks();
 
-    expect(gotoIssue).toHaveBeenCalledWith('A-0');
+    expect(gotoIssue).not.toHaveBeenCalled();
     expect(switchWorkspace).not.toHaveBeenCalled();
   });
 

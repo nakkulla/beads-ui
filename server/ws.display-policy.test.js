@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../test/remove-temp-dir.js';
+import * as registry from './registry-watcher.js';
+import { getWorkerRuntime } from './worker/runtime.js';
 import {
   __resetDisplayPolicyForTest,
   __resetRegistriesForTest,
@@ -11,6 +13,8 @@ import {
   handleMessage
 } from './ws.js';
 import { setConnWorkspace } from './ws/context.js';
+import { __resetMonitorPipelineForTest } from './ws/monitor-handlers.js';
+import { decorateQueue } from './ws/worker-handlers.js';
 
 // The display-policy channel never touches bd; mock it so the module graph
 // resolves without a real bd CLI.
@@ -25,7 +29,13 @@ vi.mock('./bd-effect-gate.js', async (importOriginal) => {
   };
 });
 
-vi.mock('./bd.js', () => ({ runBd: vi.fn(), runBdJson: vi.fn() }));
+vi.mock('./bd.js', async (importOriginal) => ({
+  ...(await importOriginal()),
+  runBd: vi.fn(),
+  runBdJson: vi.fn(),
+  kvGetJson: vi.fn(),
+  runBdJsonProjected: vi.fn(async () => ({ ok: false }))
+}));
 
 /** @type {string} */
 let tmp_state;
@@ -273,6 +283,78 @@ describe('ws display-policy channel', () => {
     const reply = replyFor(sock, 'm1');
     expect(reply.ok).toBe(false);
     expect(reply.error.code).toBe('internal_error');
+  });
+
+  test('refreshes the saved workspace origin policy for Worker and monitor observers', async () => {
+    const socket = fakeSocket();
+    const other = path.join(tmp_state, 'other');
+    setConnWorkspace(/** @type {any} */ (socket), {
+      root_dir: tmp_state,
+      db_path: path.join(tmp_state, 'db')
+    });
+    const monitor = fakeSocket();
+    setConnWorkspace(/** @type {any} */ (monitor), {
+      root_dir: other,
+      db_path: path.join(other, 'db')
+    });
+    const roots = vi.spyOn(registry, 'getAvailableWorkspaces').mockReturnValue(
+      [tmp_state, other].map((root) => ({
+        path: root,
+        database: path.join(root, '.beads'),
+        pid: process.pid,
+        version: 'test'
+      }))
+    );
+    const queue = vi
+      .spyOn(getWorkerRuntime().queueStore, 'snapshot')
+      .mockReturnValue(
+        /** @type {any} */ ({
+          revision: 4,
+          attempts: {},
+          queue: [{ bead_id: 'UI-1', added_at: Date.now() }]
+        })
+      );
+    const key = `ws/${tmp_state}/show_bead_origin`;
+    vi.useFakeTimers();
+    try {
+      await send(monitor, 'mon', 'subscribe-monitor-pipeline', {
+        id: 'mon',
+        passive: true,
+        format: 'summary'
+      });
+      for (const [expected_revision, from] of [false, true].entries()) {
+        monitor.sent = [];
+        await send(socket, 'save', 'display-policy-set', {
+          expected_revision,
+          policy: { chips: { from } }
+        });
+        await vi.advanceTimersByTimeAsync(1100);
+        const patches = monitor.sent
+          .map((raw) => JSON.parse(raw))
+          .filter((m) => m.type === 'monitor-pipeline-patch');
+        expect(
+          patches.some(({ payload }) =>
+            from ? payload.unset.includes(key) : payload.set[key] === false
+          )
+        ).toBe(true);
+        expect(decorateQueue(tmp_state, {}).show_bead_origin ?? true).toBe(
+          from
+        );
+        expect(decorateQueue(other, {}).show_bead_origin ?? true).toBe(true);
+      }
+      await send(socket, 'stale', 'display-policy-set', {
+        expected_revision: 0,
+        policy: { chips: { from: false } }
+      });
+
+      expect(replyFor(socket, 'stale').payload.conflict).toBe(true);
+      expect(decorateQueue(tmp_state, {}).show_bead_origin ?? true).toBe(true);
+    } finally {
+      __resetMonitorPipelineForTest();
+      vi.useRealTimers();
+      queue.mockRestore();
+      roots.mockRestore();
+    }
   });
 
   test('policies are isolated per workspace', async () => {

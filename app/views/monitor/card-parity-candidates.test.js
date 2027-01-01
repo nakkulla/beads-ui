@@ -864,15 +864,22 @@ describe('prerequisites and follow-ups found during other work (UI-ntsg)', () =>
     });
 
     const expected = {
-      'N-open': '↩ 후속',
-      'N-queue': '↩ 선행',
-      'N-run': '↩ 후속',
-      'N-pr': '↩ 선행',
-      'N-done': '↩ 후속',
-      'N-closed': '↩ 선행',
-      'N-later': '↩ 후속'
+      'N-open': '↩ 후속 N-src',
+      'N-queue': '↩ 선행 N-src',
+      'N-run': '↩ 후속 N-src',
+      'N-pr': '↩ 선행 N-src',
+      'N-done': '↩ 후속 N-src',
+      'N-closed': '↩ 선행 N-src',
+      'N-later': '↩ 후속 N-src'
     };
     for (const mount of [worker, monitor]) {
+      for (const id of Object.keys(expected)) {
+        const card = cardOf(mount, id);
+        expect(card.querySelectorAll('[data-bead-origin]')).toHaveLength(1);
+        expect(
+          card.querySelector('.worker-chips')?.textContent || ''
+        ).not.toMatch(/↩|N-src/);
+      }
       expect(
         Object.fromEntries(
           Object.keys(expected).map((id) => [

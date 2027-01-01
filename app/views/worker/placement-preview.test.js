@@ -2266,15 +2266,33 @@ describe('dotted card chips (UI-05qw)', () => {
     ).toBe(false);
   });
 
-  test('draws the attribute chips inert', () => {
+  test('leaves only the source outside the inert preview attributes', () => {
     const ready = [
       { ...readyIssue('RD-1', 1), labels: ['frontend'] },
       readyIssue('RD-3', 2)
     ];
-    const { mount } = mountView(vi.fn(), queueOf(), undefined, ready);
+    const { mount } = mountView(
+      vi.fn(),
+      queueOf({
+        bead_origins: {
+          'RD-1': {
+            kind: 'followup',
+            source_id: 'RD-9',
+            source_root_dir: '/repo'
+          }
+        }
+      }),
+      undefined,
+      ready
+    );
 
     click(mount.querySelector('.worker-plan__open'));
 
+    const chip = mount.querySelector(
+      '[data-preview-id="RD-1"] button[data-bead-origin]'
+    );
+    expect(chip?.textContent?.trim()).toBe('↩ 후속 RD-9');
+    expect(chip?.closest('[inert]')).toBeNull();
     expect(
       mount
         .querySelector('[data-preview-id="RD-1"] .worker-card__preview-attrs')

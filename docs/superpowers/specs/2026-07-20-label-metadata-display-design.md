@@ -43,7 +43,7 @@
 
 ### 4. 카드/상세 렌더 (클라이언트)
 
-- `card.js`: 칩 행 = route · ⚡fast_track · `PR #n` · 라벨 칩(정책 필터 적용: hidden exact/prefix 제외 후 전부 표시) · `↩ from <id>`(클릭 시 해당 Bead 상세로 이동) · blocked 사유 칩(⏸/⛓). 파생 아이콘 없음 — 준비도는 stepper 소유. 각 파생 칩과 stepper는 정책 `chips.*` 토글로 온오프.
+- `card.js`: 칩 행 = route · ⚡fast_track · `PR #n` · 라벨 칩(정책 필터 적용: hidden exact/prefix 제외 후 전부 표시) · 대표 출처(공용 카드 문법 §5.1) · blocked 사유 칩(⏸/⛓). 파생 아이콘 없음 — 준비도는 stepper 소유. 각 파생 칩과 stepper는 정책 `chips.*` 토글로 온오프.
 - `app/utils/label-badge.js`의 화이트리스트(`CARD_PREFIXES`)·color_policy는 정책 모듈(숨김 목록 기반)로 대체. 라벨 색상 커스텀은 비목표 — 고정 팔레트.
 - 상세 패널: 라벨은 전체 표시 유지(편집 표면이므로 정책 미적용). deps 목록에 엣지 타입 아이콘(⛓ blocks / ↩ discovered-from) 추가.
 
@@ -67,7 +67,7 @@
 ## 인수 기준
 
 1. 카드에 라벨 칩이 기본 표시되고, `hidden_labels`/`hidden_prefixes`(기본 seed 포함)에 걸린 라벨은 숨겨지며, `visible_labels`에 있는 라벨은 prefix 숨김보다 우선해 표시된다.
-2. discovered-from 엣지를 가진 bead 카드에 `↩ from <id>` 칩이 라벨 없이 표시되고, 클릭 시 원 Bead 상세로 이동한다.
+2. UI-3j1c의 `↩ 선행·후속 칩`은 연결한 저장소의 `chips.from`을 편집한다. 기본은 켜짐이고 끄면 해당 저장소의 대표 출처만 숨긴다.
 3. `status=blocked`(+`blocked_reason`)와 의존 파생 blocked가 ⏸/⛓로 구분 렌더되고, 동시면 둘 다 표시된다.
 4. PR 칩은 번호만 표시한다(CI 문자열 제거). 상세 stepper PR 셀은 유지.
 5. 필터바 라벨 드롭다운(multi-select, OR)이 동작하고, 숨긴 라벨로도 필터할 수 있다.

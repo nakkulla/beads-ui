@@ -284,8 +284,8 @@ describe('slot-1 attribute chips across lanes (UI-refs §4.1)', () => {
   });
 
   test.each([
-    ['prerequisite', '↩ 선행', 'UI-src 작업 중에 생긴 선행입니다'],
-    ['followup', '↩ 후속', 'UI-src 작업 중에 생긴 후속입니다']
+    ['prerequisite', '↩ 선행 UI-src', 'UI-src 작업 중에 생긴 선행입니다'],
+    ['followup', '↩ 후속 UI-src', 'UI-src 작업 중에 생긴 후속입니다']
   ])(
     'leads the group with what a %s is to its source, as plain text',
     (kind, text, hint) => {

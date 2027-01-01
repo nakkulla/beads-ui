@@ -930,18 +930,16 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   older server omits it too. Both the worker-queue and monitor-pipeline channels
   carry it, because both assemble their snapshot through `decorateQueue`.
 
-- `bead_origins: Record<bead_id, { kind: 'prerequisite'|'followup', source_id }>`
-  (UI-ntsg §5) says whether a Bead found during other work is that work's
-  prerequisite or its follow-up. `kind` is `prerequisite` when any
-  `discovered-from` source has a `blocks` edge to the Bead, whatever the status
-  of either, and `source_id` is that source. For a follow-up it is the first
-  source. The map covers every Bead that is not closed and the closed ones in a
-  lane. A Bead closed outside the lanes carries the same value as `bead_origin`
-  on its own row: `session_done[]` on the monitor channel and the list
-  subscription items. There is no entry when the Bead has no source, when a
-  source of another repository cannot be read and none is confirmed as waiting,
-  or between members of one shared spec or plan group. `server/list-adapters.js`
-  `beadOriginFor` is the only judge; clients draw the value as given.
+- `bead_origins: Record<bead_id, { kind: 'prerequisite'|'followup', source_id, source_root_dir? }>`
+  carries one full ID per sourced Bead, including grouped members. Closed rows
+  outside the lanes carry `bead_origin` in lists and monitor `session_done[]`.
+  `beadOriginFor` prefers sources with a retained blocks edge to this Bead, then
+  creation over discovery, then ascending ID. Only a unique owner can establish
+  a prerequisite or supply a target directory. Otherwise show a follow-up, even
+  before the verdict arrives. Open only a confirmed matching target after any
+  workspace switch succeeds.
+- `show_bead_origin` on each workspace queue mirrors its saved `chips.from`
+  (default true). A successful save refreshes worker and monitor subscribers.
 
 - `direct_placement: Record<bead_id, { bead_id, root_dir, originals: [{ bead_id, root_dir }] }[]>`
   (UI-ntsg §4) lists the small prerequisites a person was told to queue. One

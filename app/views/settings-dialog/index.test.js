@@ -3026,6 +3026,18 @@ describe('createSettingsDialog execution tab orchestration', () => {
 });
 
 describe('createSettingsDialog display tab', () => {
+  test('labels the existing enabled from toggle for both origin kinds', async () => {
+    const { root, dialog } = mount();
+
+    dialog.open('display');
+    await settle();
+
+    const input = /** @type {HTMLInputElement} */ (
+      root.querySelector('[data-chip="from"]')
+    );
+    expect(input.checked).toBe(true);
+    expect(input.closest('label')?.textContent).toContain('↩ 선행·후속 칩');
+  });
   test('ports the label pills into the 표시 tab', async () => {
     const { root, dialog } = mount();
     dialog.open();
