@@ -722,8 +722,9 @@ export function createWindowRequests({ root_dir, store, hub }) {
     });
     const state = response?.ok ? response.window_request : null;
     const request = state?.request;
+    // The hub may finish its own release while answering this lookup.
     if (
-      state?.stage !== 'finishing' ||
+      !['finishing', 'finished'].includes(state?.stage) ||
       !request ||
       !valid(request, false) ||
       request.attempt_id !== id ||

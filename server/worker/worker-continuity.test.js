@@ -304,6 +304,18 @@ async function windowFixture() {
             state.stage = 'finished';
           } else if (state.down) {
             throw new Error('unavailable');
+          } else if (state.resends && state.stage === 'finishing') {
+            // The hub holds its executor lock, so a nested read changes nothing.
+            state.resends = false;
+            const reply = await service.windows.handle('finish', {
+              ...state.request,
+              root_dir: ROOT,
+              result: state.result,
+              reservation: state.reservation
+            });
+            sent.push(['finish', null, reply.state]);
+            state.stage = reply.state;
+            read.stage = reply.state;
           } else if (state.stage === 'checking' && state.live) {
             const reply = await service.windows.handle('status', {
               ...state.request,
@@ -752,6 +764,24 @@ test('releases a request only the hub still holds and repeats the refused operat
   expect(refused).toEqual([]);
   expect(w.operations).toEqual(['enter']);
   expect(w.sent.map(([, , state]) => state)).toEqual(['finished']);
+});
+
+test('repeats the refused operation when the hub finishes its own release during the lookup', async () => {
+  const w = await windowFixture();
+  await w.approve();
+  Object.assign(w.state, {
+    orphan: true,
+    resends: true,
+    stage: 'finishing',
+    result: { status: 'refused' }
+  });
+
+  await w.worker.observe(ID, { enter: 'parked' });
+  await w.worker.observe(ID);
+  await w.worker.observe(ID);
+
+  expect(w.operations).toEqual(['enter']);
+  expect(w.sent[0]).toEqual(['finish', null, 'finished']);
 });
 
 test('reserves every window of one issue when a person closes their shared tab', async () => {
