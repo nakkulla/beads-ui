@@ -14,7 +14,8 @@
   ],
   "tests": {
     "server/placement/question.cross-runtime.test.js": [
-      "server/placement/question.js"
+      "server/placement/question.js",
+      "server/placement/wire.js"
     ],
     "server/worker/codex-model-list.cross-runtime.test.js": [
       "server/worker/codex-model-list.js",
@@ -39,7 +40,8 @@
     ],
     "server/worker/spec-authoring.cross-runtime.test.js": [
       "server/worker/direction-inquiry.js",
-      "server/worker/spec-authoring.js"
+      "server/worker/spec-authoring.js",
+      "server/worker/verify-authoring-placement.py"
     ]
   }
 }

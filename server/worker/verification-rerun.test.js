@@ -280,26 +280,50 @@ test('keeps only the new failure in the final repair evidence', async () => {
   ]);
 });
 
-test('declares existing cross-runtime tests and their direct repository imports', () => {
+test('declares existing cross-runtime tests and their direct inputs', () => {
   const manifest = JSON.parse(fs.readFileSync(INPUTS, 'utf8'));
   const tests = Object.keys(manifest.tests);
+  /**
+   * @param {string} file
+   * @param {RegExp} pattern
+   */
+  const named = (file, pattern) =>
+    [...fs.readFileSync(file, 'utf8').matchAll(pattern)].map(
+      ([, name]) => name
+    );
 
   expect(tests).toHaveLength(6);
   for (const file of tests) {
-    const source = fs.readFileSync(file, 'utf8');
+    const directory = path.dirname(file);
+    const imports = named(
+      file,
+      /(?:from\s+|import\s*\(?\s*)['"](\.[^'"]+)['"]/g
+    ).map((name) => path.join(directory, name));
+    const dependencies = [
+      ...imports,
+      // A value under test can be defined behind a re-export.
+      ...imports.flatMap((module) =>
+        named(module, /^export \{[^}]*\} from '(\.[^']+)'/gm).map((name) =>
+          path.join(path.dirname(module), name)
+        )
+      ),
+      // A file the test opens by its name.
+      ...named(file, /'(\w[\w./-]*\.\w+)'/g).flatMap((name) =>
+        [name, path.join(directory, '__fixtures__', name)].filter((target) =>
+          fs.existsSync(target)
+        )
+      )
+    ];
     /** @type {string[]} */
     const inputs = [...manifest.common, ...manifest.tests[file]];
-    for (const [, relative] of source.matchAll(
-      /(?:from\s+|import\s*\(?\s*)['"](\.[^'"]+)['"]/g
-    )) {
-      const dependency = path.join(path.dirname(file), relative);
+    for (const dependency of dependencies) {
       expect(
         inputs.some((input) =>
           input.endsWith('/')
             ? dependency.startsWith(input)
             : dependency === input
         ),
-        dependency
+        file + ': ' + dependency
       ).toBe(true);
     }
   }
