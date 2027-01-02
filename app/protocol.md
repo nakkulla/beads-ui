@@ -1724,15 +1724,26 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `session_unconfirmed` flag. Finished attempts never raise the alert.
 - A live pane with the attempt marker can survive the execution that created it.
   Once both the original bootstrap and its process group are gone, the Worker
-  records the exit and leaves the restored pane alone. A bootstrap started
+  records the exit independently of the restored pane. A bootstrap started
   before this boot cannot own a reused group number. All automatic
   implementation runners and lanes check the same delivery evidence on exit. An
   unreadable issue or delivery is checked again before settlement.
 - A settled attempt can have `hub_phase: 'closed'` and a `restored_window` check
-  pending. The old window holds no slot. On retry or resume, an unreadable
-  listing (`unconfirmed`) keeps the reservation. A live marker (`blocked`) also
-  prompts the person once to close the window. A successful listing without the
-  marker releases the check and the original reservation proceeds.
+  pending. The old window holds no slot. The Worker checks both current and
+  archived attempts. Only the local `worker-restored` extension can close a
+  rebooted window for a completed attempt, a due retry, a reserved failure
+  resume, or a prerequisite return at the head of its lane. Human resume
+  requests only check whether the window is gone. An unreadable observation or
+  an outstanding close (`unconfirmed`) keeps the original reservation. The
+  Worker checks a recorded request by its original ID after a restart. Reopening
+  requires both a fresh listing without the attempt or conversation and
+  confirmation that the restored process has exited. The existing checks still
+  apply to a same-boot loss.
+- When action is needed, `restored_window: 'blocked'` can carry a public
+  `restored_window_reason` code. Worker and Monitor use the same description and
+  next action as the notification. Lookup failures get a five-minute grace
+  period. The private request, comparison target and diagnostic data stay
+  outside queue snapshots. Clearing the hold removes both fields.
 - A window that was waiting or paused when it went away is settled once its
   bootstrap and group are gone and the pane is gone or restored. A receipt of
   the runner's own end settles it before that, unless a child is left in the

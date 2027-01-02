@@ -57,6 +57,30 @@ const ROOT = '/workspace/repo';
 const ID = 'UI-1-attempt';
 const SID = '019f0327-4d2d-7f20-9c49-bda55c63e03c';
 const BEAD = 'UI-1';
+test.each(['claude', 'codex', 'agy'])(
+  'W4/W5 negotiates local restored closes for %s independently of Worker continuity',
+  async (agent) => {
+    const extension = {
+      version: 1,
+      agents: [agent],
+      operations: ['inspect', 'close', 'status']
+    };
+    const capabilities = {
+      ok: true,
+      protocol: 1,
+      operations: ['worker-restored'],
+      worker_restored: extension
+    };
+    const hub = async () => capabilities;
+
+    const supported = await deliveries.supportsRestoredWindow(hub, agent);
+    extension.operations.pop();
+    const partial = await deliveries.supportsRestoredWindow(hub, agent);
+
+    expect([supported, partial]).toEqual([true, false]);
+  }
+);
+
 beforeEach(() => {
   const state = fs.mkdtempSync(path.join(os.tmpdir(), 'worker-sessions-'));
   vi.stubEnv('XDG_STATE_HOME', state);

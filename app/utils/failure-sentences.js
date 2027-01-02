@@ -28,6 +28,107 @@ export const RUNNER_MISMATCH_SENTENCE =
 const CHECK_WINDOW = '이전 창을 직접 확인하고 닫아 주세요.';
 export const RESTORED_WINDOW_SENTENCE =
   '같은 대화가 열려 있어 기다리고 있습니다. 복원된 창을 닫아 주세요.';
+const CHECK_CONVERSATION = '복원된 창에서 작업을 확인해 주세요.';
+const CHECK_EXIT =
+  '이전 창의 종료를 확인 중입니다. 같은 대화를 새로 열지 마세요.';
+const RESTORED_REASONS = new Map([
+  [
+    'user_typing',
+    '작성 중인 글이 있어 창을 남겼습니다. 글을 보관한 뒤 창을 확인해 주세요.'
+  ],
+  [
+    'input_unreadable',
+    '입력칸을 읽지 못했습니다. 작성 중인 글이 있는지 확인해 주세요.'
+  ],
+  [
+    'input_detected',
+    '복원된 창에 새 입력이 있습니다. 대화에서 다음 작업을 확인해 주세요.'
+  ],
+  [
+    'input_history_gap',
+    '복원 뒤 입력 기록이 끊겼습니다. 창에 남은 작업을 확인해 주세요.'
+  ],
+  [
+    'question_pending',
+    '아직 답이 필요한 질문이 있습니다. 원래 대화에서 현재 질문을 확인하고 답해 주세요.'
+  ],
+  [
+    'answer_pending',
+    '답이 전달됐는지 확인 중입니다. 원래 대화에서 답을 확인해 주세요.'
+  ],
+  [
+    'dialog_pending',
+    '승인을 기다리는 창이 있습니다. 원래 대화에서 확인해 주세요.'
+  ],
+  [
+    'work_active',
+    '실행 중인 작업이 있습니다. 작업이 끝난 뒤 창을 확인해 주세요.'
+  ],
+  [
+    'unknown_child',
+    '창 안의 실행이 끝났는지 알 수 없습니다. ' + CHECK_CONVERSATION
+  ],
+  ['worker_busy', 'Worker가 아직 창을 사용 중입니다. ' + CHECK_CONVERSATION],
+  [
+    'window_busy',
+    '다른 조작이 끝나지 않았습니다. 원래 창에서 결과를 확인해 주세요.'
+  ],
+  [
+    'worktree_changed',
+    '작업 폴더가 달라졌습니다. 원래 작업 폴더와 창을 확인해 주세요.'
+  ],
+  [
+    'worktree_missing',
+    '작업 폴더를 찾지 못했습니다. 원래 작업 위치를 확인해 주세요.'
+  ],
+  ['history_changed', '복원 뒤 대화가 바뀌었습니다. ' + CHECK_CONVERSATION],
+  [
+    'session_changed',
+    '원래 대화와의 연결이 바뀌었습니다. ' + CHECK_CONVERSATION
+  ],
+  [
+    'multiple_windows',
+    '같은 대화에 연결된 창이 여러 개입니다. 사용할 창을 확인해 주세요.'
+  ],
+  [
+    'state_changed',
+    '확인 중에 창의 상태가 바뀌었습니다. ' + CHECK_CONVERSATION
+  ],
+  [
+    'original_process',
+    '원래 실행의 종료를 확인하지 못했습니다. ' + CHECK_CONVERSATION
+  ],
+  [
+    'reboot_unconfirmed',
+    '재부팅 시점을 확인하지 못했습니다. ' + CHECK_CONVERSATION
+  ],
+  [
+    'unsupported',
+    '세션 허브에서 복원된 창을 자동으로 닫을 수 없습니다. ' + CHECK_CONVERSATION
+  ],
+  [
+    'unreadable',
+    '창의 상태를 확인하지 못했습니다. 세션 허브 연결과 창을 확인해 주세요.'
+  ],
+  ['refused', '복원된 창을 자동으로 닫지 못했습니다. ' + CHECK_CONVERSATION],
+  ['process_remains', CHECK_EXIT],
+  ['reconcile_request', CHECK_EXIT],
+  ['awaiting_exit', CHECK_EXIT]
+]);
+
+/** @param {unknown} reason */
+export function restoredWindowReason(reason) {
+  return typeof reason === 'string' && RESTORED_REASONS.has(reason)
+    ? reason
+    : 'unreadable';
+}
+
+/** @param {string} [reason] */
+export function restoredWindowSentence(reason) {
+  return reason
+    ? (RESTORED_REASONS.get(restoredWindowReason(reason)) ?? CHECK_CONVERSATION)
+    : RESTORED_WINDOW_SENTENCE;
+}
 const FINISH_WINDOW_WORK = '작업 중이면 마친 뒤 이전 창을 닫아 주세요.';
 const PRIOR_WINDOW_HOLDS = new Map([
   [
