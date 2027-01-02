@@ -466,6 +466,135 @@ test.each([0, 1, 128])(
   }
 );
 
+test.each([
+  { source: 'record', code: 0, reason: null },
+  { source: 'absent', code: 0, reason: null },
+  { source: 'malformed', code: 0, reason: 'push_unknown' },
+  { source: 'previous', code: 0, reason: 'previous_result' },
+  { source: 'old-base', code: 0, reason: 'previous_result' },
+  { source: 'receipt', code: 0, reason: 'receipt_mismatch' },
+  { source: 'history', code: 0, reason: 'history_mismatch' },
+  { source: 'duplicate', code: 0, reason: 'history_mismatch' },
+  { source: 'branch', code: 0, reason: 'push_mismatch' },
+  { source: 'owner', code: 0, reason: 'session_mismatch' },
+  { source: 'absent', code: 1, reason: 'not_contained' },
+  { source: 'record', code: 128, reason: 'remote_unknown' }
+])(
+  'late delivery verifies $source against the advertised descendant (exit $code)',
+  async ({ source, code, reason }) => {
+    const base = 'c'.repeat(40);
+    const { landing, gitRun } = makeLanding({
+      worktreeHead: base,
+      containmentCode: code,
+      ...(source === 'record'
+        ? {}
+        : {
+            pushLog:
+              source === 'branch'
+                ? {
+                    ok: true,
+                    entries: [
+                      { remote_ref: 'refs/heads/other', local_oid: HEAD_SHA }
+                    ]
+                  }
+                : {
+                    ok: false,
+                    reason: source === 'malformed' ? 'invalid' : 'absent'
+                  }
+          })
+    });
+    const git = gitRun.getMockImplementation();
+    if (!git) {
+      throw new Error('missing isolated git');
+    }
+    gitRun.mockImplementation(async (args, opts) =>
+      args[0] === 'merge-base' && args.at(-1) === base
+        ? { code: source === 'old-base' ? 0 : 1, stdout: '', stderr: '' }
+        : git(args, opts)
+    );
+    const attempt = makeAttempt({
+      bead_id: BEAD,
+      attempt_id: ATTEMPT,
+      repo: REPO,
+      target_base: 'main',
+      base_oid: base,
+      quickfix_lane: true,
+      transport: 'hub',
+      runner: 'claude',
+      session_id: 'thread',
+      hub_initial_delivery: {
+        target: null,
+        receipt_sha: source === 'previous' ? HEAD_SHA : null
+      },
+      receipt_baseline: { exec_receipt: null }
+    });
+    const first = {
+      gate: 'implementation',
+      base,
+      previous: null,
+      anchor: 'd'.repeat(40)
+    };
+    const metadata = {
+      route: 'quick_fix',
+      impl_review: 'reviewer@' + HEAD_SHA,
+      exec_receipt: 'main:owner@' + (source === 'receipt' ? base : HEAD_SHA),
+      session_ref:
+        'claude:' + (source === 'owner' ? 'other' : 'thread') + '@host',
+      review_authorship: {
+        version: 1,
+        implementation: [
+          first,
+          ...(source === 'duplicate'
+            ? [{ ...first, previous: first.anchor }]
+            : []),
+          {
+            ...first,
+            previous: source === 'history' ? base : first.anchor,
+            anchor: HEAD_SHA
+          }
+        ]
+      }
+    };
+
+    const result = await landing.observeLateDelivery(attempt, metadata);
+
+    expect(result).toMatchObject(
+      reason ? { reason } : { sha: HEAD_SHA, target: null }
+    );
+  }
+);
+
+test.each(['branch_cleanup', 'parent_close'])(
+  'late delivery resumes a saved %s without replaying a completed step',
+  async (cursor) => {
+    const { landing, repoOperations, worktree, bd } = makeLanding({
+      config: { ok: true, present: true },
+      worktreeExists: true,
+      landingProgress: /** @type {any} */ ({
+        cursor,
+        head_sha: HEAD_SHA,
+        reason: null
+      })
+    });
+
+    const result = await landing.settle({
+      attempt_id: ATTEMPT,
+      bead_id: BEAD,
+      target_base: 'main',
+      ended_attempt: makeAttempt({ attempt_id: ATTEMPT, bead_id: BEAD }),
+      confirmed_push: { sha: HEAD_SHA, target: null },
+      before_effect: async () => true
+    });
+
+    expect(result.ok).toBe(true);
+    expect(repoOperations.ensureDeploy).not.toHaveBeenCalled();
+    expect(worktree.removeCompleted).toHaveBeenCalledTimes(
+      cursor === 'parent_close' ? 0 : 1
+    );
+    expect(bd.setStatus).toHaveBeenCalledTimes(1);
+  }
+);
+
 test('records each landing step it reaches on the bead timeline', async () => {
   const timeline = timelineRecorder();
   const { landing } = makeLanding({ timeline });
@@ -1546,6 +1675,75 @@ test.each(['branch', 'close', 'done'])(
     expect(repoOperations.ensureDeploy).not.toHaveBeenCalled();
   }
 );
+
+test('late delivery observes a lost deploy reply across restart without submitting twice', async () => {
+  const retry = {
+    cause: 'network',
+    next_at: null,
+    origin_attempt_id: ATTEMPT,
+    attempts: 1,
+    max: 3
+  };
+  const attempt = makeAttempt({
+    attempt_id: ATTEMPT,
+    bead_id: BEAD,
+    repo: REPO,
+    quickfix_lane: true,
+    status: 'retry_wait',
+    retry,
+    late_delivery: {
+      kind: 'push',
+      state: 'adopted',
+      target: HEAD_SHA,
+      reason: null,
+      notified: false,
+      at: 100,
+      origin_attempt_id: ATTEMPT,
+      attempts: 1
+    }
+  });
+  const input = {
+    attempt_id: ATTEMPT,
+    bead_id: BEAD,
+    target_base: 'main',
+    ended_attempt: attempt,
+    confirmed_push: { sha: HEAD_SHA, target: null },
+    before_effect: async () => true
+  };
+  const first = makeLanding({ config: { ok: true, present: true } });
+  first.store.snapshot.mockImplementation(
+    () => /** @type {any} */ ({ attempts: { [ATTEMPT]: attempt } })
+  );
+  first.store.updateAttempt.mockImplementation((_ws, change) => {
+    Object.assign(attempt, change.patch);
+    return { ok: true };
+  });
+  first.repoOperations.ensureDeploy.mockRejectedValueOnce(
+    new Error('response lost')
+  );
+
+  const lost = await first.landing.settle(input);
+  const restored = makeLanding({
+    config: { ok: true, present: true },
+    lookupDeploy: 'replacement-job',
+    evidence: { state: 'succeeded' }
+  });
+  restored.store.snapshot.mockImplementation(
+    () => /** @type {any} */ ({ attempts: { [ATTEMPT]: attempt } })
+  );
+  const result = await restored.landing.settle(input);
+
+  expect(lost).toEqual({ ok: true, pending: true });
+  expect(attempt.quickfix_landing?.deploy_submitting).toBe(true);
+  expect(first.repoOperations.ensureDeploy).toHaveBeenCalledOnce();
+  expect(restored.repoOperations.ensureDeploy).not.toHaveBeenCalled();
+  expect(restored.repoOperations.deploymentEvidence).toHaveBeenCalledWith(
+    'replacement-job',
+    expect.objectContaining({ merged_sha: HEAD_SHA })
+  );
+  expect(result).toEqual({ ok: true });
+  expect(restored.store.moveToDone).toHaveBeenCalledOnce();
+});
 
 test('adopts a deploy already admitted before the attempt wait was saved', async () => {
   const { landing, repoOperations } = makeLanding({

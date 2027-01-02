@@ -2,12 +2,45 @@
  * Per-Bead retry lineages. The reducer never mutates its input or reads a clock.
  * Queue-wide stops are retired; one lineage cannot stop another Bead.
  */
+import { RETRY_DEFERRALS } from '../../app/utils/failure-sentences.js';
 import {
   RETRY_DELAYS_MS,
   RETRY_MAX,
   baseMovedRetryDelayMs,
   envRetryDelaysMs
 } from './failure-class.js';
+
+/** @param {RetryLineage} lineage */
+function withoutDeferral(lineage) {
+  const next = { ...lineage };
+  delete next.deferred_reason;
+  return next;
+}
+
+/**
+ * @param {{lineages?:RetryLineage[]}} queue
+ * @param {any} attempt
+ */
+export function liveRetry(queue, attempt) {
+  const retry = attempt?.retry;
+  if (
+    !retry ||
+    attempt.status !== 'retry_wait' ||
+    retry.next_at == null ||
+    attempt.late_delivery ||
+    attempt.withdrawn
+  ) {
+    return undefined;
+  }
+  return queue.lineages?.find(
+    (row) =>
+      row.bead_id === attempt.bead_id &&
+      row.origin_attempt_id ===
+        (retry.origin_attempt_id ?? attempt.attempt_id) &&
+      row.attempts === retry.attempts &&
+      isFiniteNumber(row.next_at)
+  );
+}
 
 export { RETRY_DELAYS_MS, RETRY_MAX };
 
@@ -19,6 +52,7 @@ export { RETRY_DELAYS_MS, RETRY_MAX };
  * @property {number | null} next_at
  * @property {number} attempts
  * @property {number} [base_moved_count]
+ * @property {string} [deferred_reason]
  */
 
 /**
@@ -30,7 +64,7 @@ export { RETRY_DELAYS_MS, RETRY_MAX };
  * @property {string} cause
  * @property {number} [at]
  * @property {string} [origin_attempt_id]
- * @typedef {{ kind: 'retry_succeeded'|'retry_dispatched'|'retry_deferred'|'retry_now', bead_id: string, at?: number }} RetryUpdateEvent
+ * @typedef {{ kind: 'retry_succeeded'|'retry_dispatched'|'retry_deferred'|'retry_now', bead_id: string, at?: number, reason?: string|null }} RetryUpdateEvent
  * @typedef {RetryScheduledEvent|RetryUpdateEvent} RetryEvent
  * @typedef {Object} RetryEffect
  * @property {'retry_scheduled'|'attempt_failed'} kind
@@ -88,6 +122,11 @@ export function normalizeRetryState(raw) {
         cause: entry.cause,
         next_at: isFiniteNumber(entry.next_at) ? entry.next_at : null,
         attempts: isFiniteNumber(entry.attempts) ? entry.attempts : 1,
+        ...(isFiniteNumber(entry.next_at) &&
+        typeof entry.deferred_reason === 'string' &&
+        Object.hasOwn(RETRY_DEFERRALS, entry.deferred_reason)
+          ? { deferred_reason: entry.deferred_reason }
+          : {}),
         ...(isFiniteNumber(entry.base_moved_count)
           ? { base_moved_count: entry.base_moved_count }
           : {})
@@ -220,7 +259,12 @@ export function reduceRetryState(state, event, now) {
       lineages: current.lineages.map((lineage) =>
         lineage.bead_id === event.bead_id
           ? {
-              ...lineage,
+              ...withoutDeferral(lineage),
+              ...(event.kind === 'retry_deferred' &&
+              event.reason &&
+              Object.hasOwn(RETRY_DEFERRALS, event.reason)
+                ? { deferred_reason: event.reason }
+                : {}),
               next_at:
                 event.kind === 'retry_dispatched'
                   ? null

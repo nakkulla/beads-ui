@@ -120,6 +120,86 @@ export function hasRestoredWindow(workspace, attempt) {
 }
 
 /**
+ * Read-only inspection for a delivery. A pending close has to reach a
+ * terminal result before an absent listing can authorize cleanup.
+ *
+ * @param {string} workspace
+ * @param {Attempt} attempt
+ * @param {import('./worker-session.js').WorkerHub|undefined} hub
+ */
+export async function deliveryWindowState(workspace, attempt, hub) {
+  const { attempt_id, session_id, bead_id } = attempt;
+  if (!hub || !session_id || !TOKEN.test(attempt_id)) {
+    return 'unknown';
+  }
+  const dir = hubAttemptDirectory(workspace, attempt_id);
+  const control = privateRecord(path.join(dir, 'control.json'));
+  const owner = readHubRecord(dir, 'owner.json', attempt_id);
+  const conversation = privateRecord(path.join(dir, 'conversation.json'));
+  if (
+    !owner ||
+    owner.bead_id !== bead_id ||
+    owner.mux !== 'herdr' ||
+    !matchesHubBootstrap(conversation, owner) ||
+    conversation?.session_id !== session_id ||
+    control?.root_dir !== workspace ||
+    control.attempt_id !== attempt_id ||
+    control.bead_id !== bead_id ||
+    control.agent !== attempt.runner ||
+    control.session_id !== session_id ||
+    !control.window_id
+  ) {
+    return 'unknown';
+  }
+  const body = { version: 1, root_dir: workspace, attempt_id };
+  const prior =
+    privateRecord(path.join(dir, REQUEST)) ??
+    privateRecord(path.join(pendingDirectory(workspace), path.basename(dir)));
+  if (prior) {
+    if (
+      prior.session_id !== session_id ||
+      prior.attempt_id !== attempt_id ||
+      prior.window_id !== control.window_id ||
+      !TOKEN.test(prior.request_id)
+    ) {
+      return 'unknown';
+    }
+    const status = await hub('worker-restored status', {
+      ...body,
+      request_id: prior.request_id
+    });
+    if (
+      !status?.ok ||
+      status.version !== 1 ||
+      status.request_id !== prior.request_id ||
+      status.attempt_id !== attempt_id ||
+      status.target !== prior.target ||
+      !['refused', 'completed'].includes(status.outcome)
+    ) {
+      return 'unknown';
+    }
+  }
+  const inspected = await hub('worker-restored inspect', body);
+  if (
+    !inspected?.ok ||
+    inspected.version !== 1 ||
+    inspected.mux !== 'herdr' ||
+    inspected.attempt_id !== attempt_id
+  ) {
+    return 'unknown';
+  }
+  if (inspected.state === 'absent') {
+    return 'absent';
+  }
+  return inspected.state === 'present' &&
+    inspected.window_id === control.window_id &&
+    TARGET.test(inspected.target) &&
+    !inspected.reason
+    ? 'present'
+    : 'unknown';
+}
+
+/**
  * @param {{store:Store,hub?:import('./worker-session.js').WorkerHub,now:()=>number,
  *   list:()=>Promise<PaneRow[]|null>,grace:number,boot:number|null,tolerance:number,
  *   legacyGone:(pane:string,owner:any)=>Promise<boolean>,

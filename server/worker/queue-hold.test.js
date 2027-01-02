@@ -27,6 +27,31 @@ function retryEvent(bead_id, at, cause = 'session_failed:is_error:api') {
   };
 }
 
+test('late delivery keeps a public deferral only for the current rung', () => {
+  const first = reduceRetryState(null, retryEvent('B', 1), 1).state;
+  const event = {
+    kind: /** @type {const} */ ('retry_deferred'),
+    bead_id: 'B',
+    reason: 'provider_gate'
+  };
+
+  const deferred = normalizeRetryState(reduceRetryState(first, event, 5).state);
+  const next = reduceRetryState(deferred, retryEvent('B', 10), 10).state;
+  const unsafe = reduceRetryState(
+    deferred,
+    { ...event, reason: '/private/log' },
+    20
+  ).state;
+
+  expect(deferred.lineages[0]).toMatchObject({
+    deferred_reason: 'provider_gate',
+    next_at: 5 + RETRY_DELAYS_MS[0],
+    attempts: 1
+  });
+  expect(next.lineages[0]).not.toHaveProperty('deferred_reason');
+  expect(unsafe.lineages[0]).not.toHaveProperty('deferred_reason');
+});
+
 describe('per-Bead retry lineages', () => {
   test('schedules the first retry without queue state', () => {
     const { state, effects } = reduceRetryState(

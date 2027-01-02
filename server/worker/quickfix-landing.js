@@ -40,11 +40,13 @@ import {
   failureSummaryWords
 } from '../../app/utils/failure-sentences.js';
 import { debug } from '../logging.js';
+import { parseExecReceipt } from '../workflow-enrich.js';
 import { ADMISSION_RECEIPT_RE } from './admission.js';
 import { closeAfterLanding } from './bd-metadata.js';
 import { hasSkippedDeployment } from './deploy-exclusion.js';
 import {
   fetchForeignBase as fetchSharedForeignBase,
+  judgeForeignPinShape,
   readForeignPins,
   resolveForeignRemote as resolveSharedForeignRemote
 } from './foreign-target.js';
@@ -52,15 +54,110 @@ import {
   foreignPublication,
   remoteContains,
   remoteRef,
+  reviewSha,
   sameDeliveryTarget
 } from './hub-delivery.js';
 import { createPostMergeJobRunner } from './post-merge-job.js';
 import { collectChangedPaths } from './protected-paths.js';
+import { parseUnitReceipts } from './receipt-check.js';
 import { resolveRepoOps } from './repo-ops-resolver.js';
+import { parseSessionRef } from './session-ref.js';
 import { observeQuickFixTurn } from './verification-handoff.js';
 import { branchForBead } from './worktree.js';
 
 const log = debug('worker:quickfix-landing');
+
+/**
+ * A missing hook log can be replaced only by a new, unbroken publication
+ * history rooted at the original checkout and extending the input boundary.
+ *
+ * @param {Attempt} attempt
+ * @param {Record<string,any>} metadata
+ * @param {{anchor:string|null,exec_receipt:string|null}} before
+ */
+export function threadCommit(attempt, metadata, before) {
+  const review = reviewSha(metadata.impl_review);
+  const history = metadata.review_authorship;
+  const revisions = history?.implementation;
+  if (
+    !review ||
+    review === attempt.hub_initial_delivery?.receipt_sha ||
+    attempt.hub_initial_delivery?.target ||
+    review === before.anchor ||
+    !Object.hasOwn(before, 'exec_receipt') ||
+    before.exec_receipt === metadata.exec_receipt ||
+    recordedLandingCommits(metadata.exec_receipt, null)?.at(-1) !== review ||
+    history?.version !== 1 ||
+    !Array.isArray(revisions) ||
+    !attempt.base_oid ||
+    !/^[a-f0-9]{40}$/.test(attempt.base_oid) ||
+    (metadata.route &&
+      (metadata.route === 'quick_fix') !== !!attempt.quickfix_lane)
+  ) {
+    return null;
+  }
+  /** @type {Set<string>} */
+  const seen = new Set();
+  /** @type {string|null} */
+  let previous = null;
+  for (const row of revisions) {
+    if (
+      row?.gate !== 'implementation' ||
+      row.base !== attempt.base_oid ||
+      row.previous !== previous ||
+      typeof row.anchor !== 'string' ||
+      !/^[a-f0-9]{40}$/.test(row.anchor) ||
+      seen.has(row.anchor)
+    ) {
+      return null;
+    }
+    seen.add(row.anchor);
+    previous = row.anchor;
+  }
+  return previous === review &&
+    (before.anchor === null || seen.has(before.anchor))
+    ? review
+    : null;
+}
+
+/**
+ * The commits a Bead records as landed: its `exec_receipt`, which the landing
+ * tool binds to the pushed commit, else the `착지 <sha>` of its close line. Any
+ * other hash in free text may name a base or a rejected candidate. A receipt
+ * that is not wholly well-formed proves nothing, so it answers null.
+ *
+ * @param {unknown} exec_receipt
+ * @param {unknown} close_reason
+ * @returns {string[]|null}
+ */
+export function recordedLandingCommits(exec_receipt, close_reason) {
+  // Squash merges record the target commit separately from unit receipts.
+  const landing =
+    typeof close_reason === 'string'
+      ? /^(?:merged|landed): ([0-9a-f]{40})$/u.exec(close_reason.trim())
+      : null;
+  if (landing) {
+    return [landing[1]];
+  }
+  if (typeof exec_receipt === 'string' && exec_receipt.trim()) {
+    const receipts = parseUnitReceipts(exec_receipt)?.map(
+      (item) => item.receipt
+    ) ?? [exec_receipt];
+    /** @type {string[]} */
+    const commits = [];
+    for (const receipt of receipts) {
+      const sha = parseExecReceipt(receipt)?.sha;
+      if (!sha || !/^[0-9a-f]{40}$/.test(sha)) {
+        return null;
+      }
+      commits.push(sha);
+    }
+    return commits;
+  }
+  return [
+    ...String(close_reason ?? '').matchAll(/착지 ([0-9a-f]{40})(?![0-9a-f])/g)
+  ].map((match) => match[1]);
+}
 
 // Consumed verbatim from dotfiles `workflow-state.yaml no_change_close`
 // (`close_reason.regex`, `lines: single_line_only`); not redefined here.
@@ -276,6 +373,8 @@ function cleanupBackupReceipt(value) {
  *   worktree: {
  *     removeIfDiscardable: (input: { repo: string, bead_id: string, base: string }) => Promise<{ ok: boolean, removed: boolean, reason: string|null }>,
  *     removeCompleted: (input: { repo: string, branch: string, expected_path: string, expected_head: string, delivered_sha: string }) => Promise<{ ok: boolean, removed: boolean, reason: string|null, worktree_removed?: boolean, branch_removed?: boolean, backup?: CleanupBackupReceipt|null }>,
+ *     exists?: (repo: string, bead_id: string) => boolean,
+ *     observeOwnedByBead?: (input: { repo: string, bead_id: string }) => Promise<{ ok: boolean, present: boolean }>,
  *     pathFor: (repo: string, bead_id: string) => string,
  *     withTopologyLock: <T>(repo: string, fn: () => Promise<T>) => Promise<T>
  *   },
@@ -620,7 +719,11 @@ export function createQuickfixLanding(deps) {
         )
       }
     });
-    if (extra?.deploy_wait) {
+    if (
+      extra?.deploy_wait ||
+      /** @type {any} */ (deps.store.snapshot(workspace)).attempts?.[attempt_id]
+        ?.late_delivery
+    ) {
       assertLandingSaved(result);
     }
     recordLandingStep(attempt_id, cursor, null);
@@ -733,6 +836,10 @@ export function createQuickfixLanding(deps) {
           status: 'waiting',
           cause: 'landing_deploy_wait',
           cause_detail: null,
+          ...(attempt?.late_delivery &&
+          (input.job_retry || input.automatic_retry)
+            ? { late_delivery: undefined }
+            : {}),
           finished_at: attempt?.finished_at ?? now(),
           quickfix_landing: landingRecord(
             { cursor, head_sha: wait.merged_sha, reason: null },
@@ -1033,9 +1140,10 @@ export function createQuickfixLanding(deps) {
    * @param {string} bead_id
    * @param {string} base_sha
    * @param {QuickfixLandingInput} input
+   * @param {boolean} [recovering]
    * @returns {Promise<{ ok: true, backup: CleanupBackupReceipt|null, worktree_removed: boolean }|{ ok: false, reason: QuickfixLandingReason, detail?: { manager_reason: string|null, worktree_removed: boolean, branch_removed: boolean, backup?: CleanupBackupReceipt }, backup: CleanupBackupReceipt|null, worktree_removed: boolean }|null>}
    */
-  async function cleanupBranch(bead_id, base_sha, input) {
+  async function cleanupBranch(bead_id, base_sha, input, recovering = false) {
     const branch = branchForBead(bead_id);
     try {
       const head = await deps.gitRun(
@@ -1050,12 +1158,25 @@ export function createQuickfixLanding(deps) {
           worktree_removed: false
         };
       }
+      // Cleanup can succeed before saving parent_close. A missing branch
+      // alone does not prove that its checkout and registration are gone.
+      const observed =
+        recovering && head.code === 1
+          ? await deps.worktree.observeOwnedByBead?.({ repo, bead_id })
+          : null;
       if (
         (input.before_effect && !(await input.before_effect())) ||
         input.observe_current?.() === false ||
         input.keep_worktree?.()
       ) {
         return null;
+      }
+      if (
+        observed?.ok &&
+        !observed.present &&
+        deps.worktree.exists?.(repo, bead_id) === false
+      ) {
+        return { ok: true, backup: null, worktree_removed: false };
       }
       const removed = await deps.worktree.removeCompleted({
         repo,
@@ -1560,12 +1681,21 @@ export function createQuickfixLanding(deps) {
       ].includes(durable_landing.reason ?? '');
     const deploy_retry =
       input.job_retry === true && resumes_deploy_failure && !old_pending;
+    const adopted =
+      attempt?.late_delivery?.state === 'adopted' &&
+      attempt.late_delivery.kind === 'push' &&
+      !!input.confirmed_push;
     const durable_head_sha =
       typeof durable_landing?.head_sha === 'string'
         ? durable_landing.head_sha
-        : null;
+        : adopted
+          ? (input.confirmed_push?.sha ?? null)
+          : null;
+    const observe_admission = adopted && !durable_cursor && !resumes_failure;
     const recorded_deploy =
-      saved_deploy_cursor && !saved_wait && durable_head_sha !== null
+      (saved_deploy_cursor || observe_admission) &&
+      !saved_wait &&
+      durable_head_sha !== null
         ? repo_operations?.findDeployForSubject?.(
             { bead_id, target_base, merged_sha: durable_head_sha },
             true
@@ -1628,7 +1758,11 @@ export function createQuickfixLanding(deps) {
         durable_landing.deploy_submitting === true ||
         !resumes_failure);
     const admitted_id =
-      saved_wait?.operation_id ?? (find_admitted ? recorded_deploy : null);
+      saved_wait?.operation_id ??
+      (find_admitted || observe_admission ? recorded_deploy : null);
+    if (adopted && durable_landing?.deploy_submitting && !admitted_id) {
+      return { ok: false, reason: 'deploy_unknown', step: null };
+    }
     if (
       (!admitted_id &&
         (old_pending ||
@@ -1734,9 +1868,12 @@ export function createQuickfixLanding(deps) {
     const resumed_deploy =
       !!landing_extra.deploy_skip_request_id ||
       landing_extra.deploy_wait?.state === 'succeeded';
-    const cleanup_done = resumed_deploy && durable_cursor === 'parent_close';
+    const reached_jobs =
+      resumed_deploy ||
+      !!(input.ended_attempt && input.confirmed_push && durable_cursor);
+    const cleanup_done = reached_jobs && durable_cursor === 'parent_close';
     const jobs_done =
-      cleanup_done || (resumed_deploy && durable_cursor === 'branch_cleanup');
+      cleanup_done || (reached_jobs && durable_cursor === 'branch_cleanup');
     // One `bd show` supplies status and close_reason from the same moment, so
     // the no-change judgment below cannot straddle a status change.
     /** @type {Record<string, any>} */
@@ -1853,6 +1990,9 @@ export function createQuickfixLanding(deps) {
     /** @type {string|null} */
     let receipt_head_sha = null;
     if (status !== 'resolved') {
+      if (adopted) {
+        return pending;
+      }
       // §5.2–§5.3: the session did not write `resolved`. That is not a verdict
       // about the work — it is a missing self-report, and the attempt's own
       // push record plus the review receipt answer the question the report was
@@ -2063,6 +2203,13 @@ export function createQuickfixLanding(deps) {
 
     // Only the existing receipt and remote containment prove delivery.
     // A recovered turn may still need that observation after a lost reply.
+    if (
+      adopted &&
+      ((input.before_effect && !(await input.before_effect())) ||
+        input.observe_current?.() === false)
+    ) {
+      return pending;
+    }
     if (!foreign) {
       await observeQuickFixTurn(attempt_id, head_sha, target_base).catch(() =>
         log('quick_fix landing turn observation unavailable')
@@ -2092,7 +2239,7 @@ export function createQuickfixLanding(deps) {
           bound
         );
       }
-    } else if (repo_operations && !resumed_deploy) {
+    } else if (repo_operations && !reached_jobs) {
       if (!resumes_deploy_failure) {
         markStep(attempt_id, 'repo_operations', head_sha, landing_extra, bound);
       }
@@ -2123,6 +2270,13 @@ export function createQuickfixLanding(deps) {
         );
       }
       if (config.present) {
+        if (
+          (input.before_effect && !(await input.before_effect())) ||
+          input.observe_current?.() === false
+        ) {
+          return pending;
+        }
+
         if (bound === null || bound.cursor === 'repo_operations') {
           assertLandingSaved(
             deps.store.updateAttempt(workspace, {
@@ -2155,6 +2309,10 @@ export function createQuickfixLanding(deps) {
             ...(deploy_retry ? { retry_authorized: true } : {})
           });
         } catch (err) {
+          if (adopted) {
+            // Keep deploy_submitting intact until the coordinator can be read.
+            return pending;
+          }
           log('quick_fix deploy start failed for %s: %o', bead_id, err);
           return fail(
             input,
@@ -2203,6 +2361,9 @@ export function createQuickfixLanding(deps) {
             deployed.operation_id,
             undefined
           );
+          if (input.observe_current?.() === false) {
+            return pending;
+          }
           if (!observed.wait) {
             return fail(
               input,
@@ -2253,7 +2414,8 @@ export function createQuickfixLanding(deps) {
       // The next deployment can already own the execution slot. No job was
       // admitted on a busy refusal. Leave the same wait for the next pass.
       const observe_job =
-        (skipped || !!input.before_effect) && attempt?.status === 'waiting';
+        adopted ||
+        ((skipped || !!input.before_effect) && attempt?.status === 'waiting');
       // The job step's merge SHA is the receipt-bound landed head — the same
       // SHA the deploy above was asked for. It is never written to the row.
       let jobs;
@@ -2325,7 +2487,12 @@ export function createQuickfixLanding(deps) {
       if (!jobs_done || resumes_failure) {
         markStep(attempt_id, 'branch_cleanup', head_sha, landing_extra, bound);
       }
-      const cleaned = await cleanupBranch(bead_id, fetched.sha, input);
+      const cleaned = await cleanupBranch(
+        bead_id,
+        fetched.sha,
+        input,
+        adopted && durable_cursor === 'branch_cleanup'
+      );
       if (!cleaned) {
         return pending;
       }
@@ -2437,6 +2604,155 @@ export function createQuickfixLanding(deps) {
   }
 
   /**
+   * A strict log read distinguishes a missing file from an unreadable file.
+   * Only the former can use the original session and publication history.
+   *
+   * @param {Attempt} attempt
+   * @param {Record<string,any>} metadata
+   * @returns {Promise<import('./hub-delivery.js').ConfirmedPush|{reason:string}>}
+   */
+  async function observeLateDelivery(attempt, metadata) {
+    const {
+      attempt_id,
+      bead_id,
+      target_base,
+      base_oid,
+      hub_initial_delivery: initial
+    } = attempt;
+    const sha = reviewSha(metadata.impl_review);
+    const pins = judgeForeignPinShape(metadata);
+    if (
+      !target_base ||
+      attempt.repo !== repo ||
+      !attempt.quickfix_lane ||
+      metadata.route !== 'quick_fix' ||
+      metadata.pr_url ||
+      !pins.ok ||
+      !sameDeliveryTarget(initial?.target, pins.foreign)
+    ) {
+      return { reason: 'target_mismatch' };
+    }
+    if (!sha) {
+      return { reason: 'review_missing' };
+    }
+    if (sha === initial?.receipt_sha || sha === base_oid) {
+      return { reason: 'previous_result' };
+    }
+    let read;
+    if (!pins.foreign) {
+      try {
+        read = deps.readPushLog?.({ attempt_id, strict: true });
+      } catch {
+        return { reason: 'push_unknown' };
+      }
+      if (!read || (!read.ok && read.reason !== 'absent')) {
+        return { reason: 'push_unknown' };
+      }
+    }
+    try {
+      if (pins.foreign || read?.ok) {
+        if (read?.ok) {
+          const push = read.entries
+            .filter((entry) => entry.remote_ref === 'refs/heads/' + target_base)
+            .at(-1);
+          if (
+            !push ||
+            push.local_oid !== sha ||
+            push.remote_oid === sha ||
+            push.exempt
+          ) {
+            return { reason: 'push_mismatch' };
+          }
+          if (
+            typeof push.remote_oid !== 'string' ||
+            !/^[a-f0-9]{40}$/i.test(push.remote_oid)
+          ) {
+            return { reason: 'push_unknown' };
+          }
+        }
+        const observed = await observeDelivery({
+          attempt_id,
+          bead_id,
+          target_base,
+          strict: true,
+          initial_delivery: initial,
+          started_at: attempt.started_at,
+          expected_target: pins.foreign
+        });
+        if (observed !== sha) {
+          return { reason: observed ? 'push_mismatch' : 'not_contained' };
+        }
+      } else {
+        const baseline = attempt.receipt_baseline;
+        const owner = parseSessionRef(metadata.session_ref).at(-1);
+        if (
+          !attempt.session_id ||
+          !owner ||
+          owner.session_id !== attempt.session_id ||
+          owner.provider !== attempt.runner ||
+          owner.index !== metadata.session_ref.split('; ').length - 1
+        ) {
+          return { reason: 'session_mismatch' };
+        }
+        if (
+          !initial ||
+          !Object.hasOwn(initial, 'receipt_sha') ||
+          (initial.receipt_sha !== null &&
+            !/^[a-f0-9]{40}$/.test(initial.receipt_sha)) ||
+          initial.target !== null ||
+          !base_oid ||
+          !baseline ||
+          !Object.hasOwn(baseline, 'exec_receipt') ||
+          baseline.exec_receipt === metadata.exec_receipt ||
+          recordedLandingCommits(metadata.exec_receipt, null)?.at(-1) !== sha
+        ) {
+          return { reason: 'receipt_mismatch' };
+        }
+        if (
+          !threadCommit(attempt, metadata, {
+            anchor: null,
+            exec_receipt: baseline.exec_receipt
+          })
+        ) {
+          return { reason: 'history_mismatch' };
+        }
+        const tip = await remoteRef(
+          deps.gitRun,
+          repo,
+          'origin',
+          'refs/heads/' + target_base
+        );
+        if (!tip) {
+          return { reason: 'remote_unknown' };
+        }
+        if (
+          !tip.sha ||
+          !(await remoteContains(
+            deps.gitRun,
+            repo,
+            'origin',
+            sha,
+            tip.sha,
+            true
+          ))
+        ) {
+          return { reason: 'not_contained' };
+        }
+      }
+      if (
+        !pins.foreign &&
+        base_oid &&
+        (await remoteContains(deps.gitRun, repo, 'origin', sha, base_oid, true))
+      ) {
+        return { reason: 'previous_result' };
+      }
+      return { sha, target: pins.foreign };
+    } catch {
+      return { reason: 'remote_unknown' };
+    }
+  }
+
+  /**
    * Check the actual remote without moving a ref or releasing the claim.
    * A pre-push hook alone also records pushes the remote subsequently rejected.
    *
@@ -2512,6 +2828,7 @@ export function createQuickfixLanding(deps) {
     settle,
     observeFailureFacts,
     observeDelivery,
+    observeLateDelivery,
     deploymentEvidence: repo_operations?.deploymentEvidence
   };
 }

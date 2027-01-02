@@ -2139,6 +2139,108 @@ beforeEach(() => {
   process.env.XDG_STATE_HOME = tmp_state;
 });
 
+test.each([true, false])(
+  'late delivery binds the result and retires only the observed rung across restart (current %s)',
+  (current) => {
+    const store = createQueueStore();
+    const request = { attempt_id: 'attempt', bead_id: 'B1' };
+    const retry = {
+      cause: 'network',
+      origin_attempt_id: 'attempt',
+      attempts: 1,
+      max: 3,
+      next_at: 100
+    };
+    store.appendAttempt(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      attempt: { ...request, status: 'retry_wait', retry }
+    });
+    store.restoreRetryLineage(WS, { attempt_id: 'attempt', at: 100 });
+    const expected_revision = store.snapshot(WS).revision;
+    if (!current) {
+      store.applyRetryEvent(WS, {
+        event: { kind: 'retry_deferred', bead_id: 'B1', at: 200 }
+      });
+    }
+    const delivery = {
+      kind: /** @type {const} */ ('push'),
+      state: /** @type {const} */ ('check'),
+      target: 'a'.repeat(40),
+      origin_attempt_id: 'attempt',
+      attempts: 1,
+      at: 120,
+      reason: 'remote_unknown',
+      notified: true
+    };
+
+    const result = store.takeLateDelivery(WS, {
+      ...request,
+      expected_revision,
+      delivery
+    });
+    const restarted = createQueueStore();
+    const after = restarted.snapshot(WS);
+
+    expect(result.ok).toBe(current);
+    expect(after.lineages).toHaveLength(current ? 0 : 1);
+    expect(after.attempts.attempt.retry).toMatchObject({
+      ...retry,
+      next_at: current ? null : 100
+    });
+    expect(after.attempts.attempt.late_delivery).toEqual(
+      current ? delivery : undefined
+    );
+    expect(
+      restarted.restoreRetryLineage(WS, { attempt_id: 'attempt', at: 300 }).ok
+    ).toBe(false);
+  }
+);
+
+test('late delivery rejects a removed and identically restored schedule', () => {
+  const store = createQueueStore();
+  const attempt_id = 'old';
+  const bead_id = 'B1';
+  store.appendAttempt(WS, {
+    expected_revision: store.snapshot(WS).revision,
+    attempt: {
+      attempt_id,
+      bead_id,
+      status: 'retry_wait',
+      retry: {
+        cause: 'network',
+        origin_attempt_id: attempt_id,
+        attempts: 1,
+        max: 3,
+        next_at: 100
+      }
+    }
+  });
+  store.restoreRetryLineage(WS, { attempt_id, at: 100 });
+  const before = store.snapshot(WS);
+  store.applyRetryEvent(WS, { event: { kind: 'retry_succeeded', bead_id } });
+  store.restoreRetryLineage(WS, { attempt_id, at: 100 });
+
+  const result = store.takeLateDelivery(WS, {
+    bead_id,
+    attempt_id,
+    expected_revision: before.revision,
+    delivery: {
+      origin_attempt_id: attempt_id,
+      attempts: 1,
+      kind: 'push',
+      target: 'b'.repeat(40),
+      state: 'adopted',
+      reason: null,
+      at: 100,
+      notified: false
+    }
+  });
+
+  expect(result.ok).toBe(false);
+  expect(store.snapshot(WS).lineages).toEqual(before.lineages);
+  expect(store.snapshot(WS).attempts.old.late_delivery).toBeUndefined();
+});
+
 test('keeps late role evidence with its original agy account after transfer and restart', () => {
   const store = createQueueStore({
     timeline: createBeadTimeline({ workspace_root: WS })

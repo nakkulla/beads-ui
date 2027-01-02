@@ -2394,13 +2394,21 @@ describe('wait judgment holds and manual waits', () => {
     expect(result).toMatchObject({ kind: 'awaiting_user', verdict: 'normal' });
   });
 
-  test('builds retry timing without guessing an abnormal verdict', () => {
+  test('late delivery uses the matching current deadline without changing total wait', () => {
     const result = run({
       queue: queue({
+        lineages: [
+          {
+            bead_id: 'UI-consumer',
+            attempts: 1,
+            origin_attempt_id: 'a',
+            next_at: NOW
+          }
+        ],
         attempts: {
           a: waiting({
             status: 'retry_wait',
-            retry: { cause: 'network', next_at: NOW }
+            retry: { cause: 'network', attempts: 1, next_at: NOW - 60 * MINUTE }
           })
         }
       })
@@ -2408,6 +2416,7 @@ describe('wait judgment holds and manual waits', () => {
 
     expect(result.wait_reasons[0]).toMatchObject({
       kind: 'retry_wait',
+      since: NOW - 60 * MINUTE,
       headline: 'network 재시도 대기',
       release: '12:00에 자동 재시도',
       verdict: 'normal',
@@ -2717,10 +2726,18 @@ describe('auto-advance-off queues (UI-3pu9 §3)', () => {
 
 test('marks a retry overdue exactly after its scheduled grace', () => {
   const material = queue({
+    lineages: [
+      {
+        bead_id: 'UI-consumer',
+        attempts: 1,
+        origin_attempt_id: 'a',
+        next_at: NOW
+      }
+    ],
     attempts: {
       a: waiting({
         status: 'retry_wait',
-        retry: { cause: 'network', next_at: NOW }
+        retry: { cause: 'network', attempts: 1, next_at: NOW }
       })
     }
   });

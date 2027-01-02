@@ -22,6 +22,67 @@ export function isRunnerMismatchFailure(attempt) {
   );
 }
 
+/** @type {Readonly<Record<string,string>>} */
+export const RETRY_DEFERRALS = Object.freeze({
+  provider_gate: '공급자 보류가 풀리면 재시도합니다.',
+  usage_limit: '사용량 한도가 풀리면 재시도합니다.',
+  outage: '공급자 장애가 풀리면 재시도합니다.',
+  prerequisite_unmet: '선행 작업이 끝나기를 기다립니다.',
+  'not_ready:blocked': '선행 조건이 충족되기를 기다립니다.',
+  'not_ready:open': '이슈의 실행 조건을 다시 확인합니다.',
+  'not_ready:in_progress': '진행 중인 작업을 다시 확인합니다.',
+  bd_snapshot_failed: '이슈를 읽지 못해 다시 확인합니다.',
+  session_owned: '다른 대화에서 작업 중입니다.',
+  session_owner_unobservable: '대화의 담당을 확인할 수 없습니다.',
+  bead_running: '진행 중인 실행이 끝나기를 기다립니다.',
+  slots_full: '실행 자리가 나기를 기다립니다.',
+  serial_lane_occupied: '직렬 레인의 실행이 끝나기를 기다립니다.',
+  serial_lane_not_head: '직렬 레인에서 앞선 작업을 기다립니다.',
+  prior_window_active: '원래 창이 작업을 마치기를 기다립니다.',
+  process_unconfirmed: '이전 실행의 종료를 확인하고 있습니다.',
+  awaiting_user: '원래 대화의 답변을 기다립니다.',
+  external_wait: '외부 작업이 끝나기를 기다립니다.',
+  input_pending: '원래 대화의 입력 처리가 끝나기를 기다립니다.',
+  cpu_wait: '기기의 부하가 낮아지기를 기다립니다.'
+});
+
+/** @type {Readonly<Record<string,string>>} */
+export const DELIVERY_REASONS = Object.freeze({
+  not_contained:
+    '기준 브랜치에 리뷰한 커밋이 없습니다. 반영 위치를 확인해 주세요.',
+  remote_unknown:
+    '원격을 읽지 못했습니다. 연결을 확인한 뒤 다시 확인해 주세요.',
+  previous_result:
+    '시작 전에 이미 있던 결과입니다. 이번 작업의 리뷰 기록을 확인해 주세요.',
+  receipt_mismatch:
+    '실행 기록과 리뷰 결과를 대조할 수 없습니다. 최종 커밋을 확인해 주세요.',
+  history_mismatch:
+    '변경 이력이 이어지지 않습니다. 시작 기준과 판본 순서를 확인해 주세요.',
+  session_mismatch: '원래 대화의 결과인지 확인해 주세요.',
+  push_unknown: '푸시 기록을 읽지 못했습니다. 기록 상태를 확인해 주세요.',
+  push_mismatch: '푸시 대상이나 커밋이 다릅니다. 마지막 푸시를 확인해 주세요.',
+  target_mismatch:
+    '반영 대상이 다릅니다. 저장소와 기준 브랜치를 확인해 주세요.',
+  review_missing: '구현 리뷰를 확인할 수 없습니다. 리뷰 기록을 확인해 주세요.',
+  pr_missing: '변경 요청을 찾지 못했습니다. 제출 주소를 확인해 주세요.',
+  pr_closed: '병합 없이 닫힌 변경 요청입니다. 제출 상태를 확인해 주세요.',
+  pr_mismatch:
+    '제출 정보가 다릅니다. 변경 요청의 브랜치와 커밋을 확인해 주세요.',
+  pr_unknown:
+    '변경 요청을 읽지 못했습니다. 연결을 확인한 뒤 다시 확인해 주세요.',
+  window: '반영 확인됨 · 작업 폴더를 쓰는 원래 창을 확인해 주세요.',
+  busy: '원래 대화의 작업이나 질문이 남았습니다. 창과 입력 상태를 확인해 주세요.',
+  deploy_unknown:
+    '배포 접수 결과를 알 수 없습니다. 기존 배포 기록을 확인해 주세요.'
+});
+
+/** @param {unknown} reason */
+export function deliverySentence(reason) {
+  return typeof reason === 'string' && Object.hasOwn(DELIVERY_REASONS, reason)
+    ? DELIVERY_REASONS[reason]
+    : '반영 근거가 부족합니다. 원래 대화와 제출 결과를 확인해 주세요.';
+}
+
 export const RUNNER_MISMATCH_SENTENCE =
   '실행기가 바뀌어 이전 대화를 이어갈 수 없습니다. 작업 파일은 그대로 유지됩니다.';
 

@@ -115,7 +115,6 @@ import {
   timingLadder,
   timingSeconds
 } from '../timing-settings.js';
-import { parseExecReceipt } from '../workflow-enrich.js';
 import {
   WORKSPACE_ACCOUNTS_KV_KEY,
   normalizeWorkspaceAccounts
@@ -319,7 +318,7 @@ import { inspectProcess, processGroupAlive } from './process-controller.js';
 import { NO_PROGRESS_RELEASE_SUFFIX } from './provider-health.js';
 import { isAgyReviewTarget, providerTargetScope } from './provider-holds.js';
 import { providerResumeOf } from './provider-stops.js';
-import { dueRetries, earliestRetryAt } from './queue-hold.js';
+import { dueRetries, earliestRetryAt, liveRetry } from './queue-hold.js';
 import { discoverQueueStates } from './queue-state-discovery.js';
 import {
   DEFAULT_SLOTS,
@@ -344,13 +343,16 @@ import {
   serialLineageId
 } from './queue-store.js';
 import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
-import { noChangeCloseKind } from './quickfix-landing.js';
+import {
+  noChangeCloseKind,
+  recordedLandingCommits,
+  threadCommit
+} from './quickfix-landing.js';
 import {
   RECEIPT_BASELINE_KEYS,
   RECEIPT_METADATA_KEYS,
   blockingReceiptCodes,
   checkReceipts,
-  parseUnitReceipts,
   receiptDefaultsFrom,
   receiptLineageForAttempt,
   receiptProbeError
@@ -388,6 +390,7 @@ import {
 } from './resolve-session.js';
 import {
   checkRestoredWindow,
+  deliveryWindowState,
   hasRestoredWindow,
   restoredCandidates
 } from './restored-window.js';
@@ -551,6 +554,8 @@ import {
 import { publishWorkspaceActivity } from './workspace-activity.js';
 import { branchForBead, readRebaseBranch } from './worktree.js';
 
+export { recordedLandingCommits };
+
 const log = debug('worker:scheduler');
 
 const WAITING_RESCAN_COVER_MS = 2_000;
@@ -678,97 +683,6 @@ const NO_LANDING_CLOSE = /^(refuted:|no-delta:|폐기)/;
 
 /** @typedef {{count:number,digest:string,exec_receipt:string|null,anchor:string|null,issue_tip:string|null,base_tip:string|null}} TextBaseline */
 
-/**
- * A missing hook log can be replaced only by a new, unbroken publication
- * history rooted at the original checkout and extending the input boundary.
- *
- * @param {Attempt} attempt
- * @param {Record<string,any>} metadata
- * @param {TextBaseline} before
- */
-function threadCommit(attempt, metadata, before) {
-  const review = reviewSha(metadata.impl_review);
-  const history = metadata.review_authorship;
-  const revisions = history?.implementation;
-  if (
-    !review ||
-    review === attempt.hub_initial_delivery?.receipt_sha ||
-    attempt.hub_initial_delivery?.target ||
-    review === before.anchor ||
-    !Object.hasOwn(before, 'exec_receipt') ||
-    before.exec_receipt === metadata.exec_receipt ||
-    recordedLandingCommits(metadata.exec_receipt, null)?.at(-1) !== review ||
-    history?.version !== 1 ||
-    !Array.isArray(revisions) ||
-    !attempt.base_oid ||
-    !/^[a-f0-9]{40}$/.test(attempt.base_oid) ||
-    (metadata.route &&
-      (metadata.route === 'quick_fix') !== !!attempt.quickfix_lane)
-  ) {
-    return null;
-  }
-  /** @type {Set<string>} */
-  const seen = new Set();
-  /** @type {string|null} */
-  let previous = null;
-  for (const row of revisions) {
-    if (
-      row?.gate !== 'implementation' ||
-      row.base !== attempt.base_oid ||
-      row.previous !== previous ||
-      typeof row.anchor !== 'string' ||
-      !/^[a-f0-9]{40}$/.test(row.anchor) ||
-      seen.has(row.anchor)
-    ) {
-      return null;
-    }
-    seen.add(row.anchor);
-    previous = row.anchor;
-  }
-  return previous === review &&
-    (before.anchor === null || seen.has(before.anchor))
-    ? review
-    : null;
-}
-
-/**
- * The commits a Bead records as landed: its `exec_receipt`, which the landing
- * tool binds to the pushed commit, else the `착지 <sha>` of its close line. Any
- * other hash in free text may name a base or a rejected candidate. A receipt
- * that is not wholly well-formed proves nothing, so it answers null.
- *
- * @param {unknown} exec_receipt
- * @param {unknown} close_reason
- * @returns {string[]|null}
- */
-export function recordedLandingCommits(exec_receipt, close_reason) {
-  // Squash merges record the target commit separately from unit receipts.
-  const landing =
-    typeof close_reason === 'string'
-      ? /^(?:merged|landed): ([0-9a-f]{40})$/u.exec(close_reason.trim())
-      : null;
-  if (landing) {
-    return [landing[1]];
-  }
-  if (typeof exec_receipt === 'string' && exec_receipt.trim()) {
-    const receipts = parseUnitReceipts(exec_receipt)?.map(
-      (item) => item.receipt
-    ) ?? [exec_receipt];
-    /** @type {string[]} */
-    const commits = [];
-    for (const receipt of receipts) {
-      const sha = parseExecReceipt(receipt)?.sha;
-      if (!sha || !/^[0-9a-f]{40}$/.test(sha)) {
-        return null;
-      }
-      commits.push(sha);
-    }
-    return commits;
-  }
-  return [
-    ...String(close_reason ?? '').matchAll(/착지 ([0-9a-f]{40})(?![0-9a-f])/g)
-  ].map((match) => match[1]);
-}
 const RESUME_HANDOFF_MAX_CHARS = 4_000;
 /**
  * Render a `closed_at` value as ISO 8601: epoch ms or a parsable string
@@ -1472,7 +1386,8 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * @property {{ observePushedPr?: NonNullable<ReturnType<typeof import('./verify.js').createVerifier>['observePushedPr']>, verifyPrSubmitted: (i: Parameters<ReturnType<typeof import('./verify.js').createVerifier>['verifyPrSubmitted']>[0]) => Promise<{ ok: boolean, reason: string, pr_url?: string|null, already_finished?: boolean, bead_status?: string|null, awaiting_user?: string|null }> }} verify
  * Server-observation completion verdict (worker-phase2 §1): an open PR for the
  * attempt's branch, plus the worker's `pr_url`/`resolved` back-fill.
- * @property {{ deploymentEvidence?: ReturnType<typeof import('./quickfix-landing.js').createQuickfixLanding>['deploymentEvidence'], observeDelivery?: ReturnType<typeof import('./quickfix-landing.js').createQuickfixLanding>['observeDelivery'], settle: (input: import('./quickfix-landing.js').QuickfixLandingInput) => Promise<{ ok: boolean, pending?: true, reason?: string, step?: string|null, incident?: string, detail?: any }>, observeFailureFacts?: (input: { attempt_id: string, bead_id: string, target_base: string }) => Promise<Record<string, unknown>> }} [quickfixLanding]
+ * @property {ReturnType<typeof import('./pr-poller.js').createPrPoller>['observeRetryPr']} [observeRetryPr]
+ * @property {{ observeLateDelivery?:ReturnType<typeof import('./quickfix-landing.js').createQuickfixLanding>['observeLateDelivery'], deploymentEvidence?: ReturnType<typeof import('./quickfix-landing.js').createQuickfixLanding>['deploymentEvidence'], observeDelivery?: ReturnType<typeof import('./quickfix-landing.js').createQuickfixLanding>['observeDelivery'], settle: (input: import('./quickfix-landing.js').QuickfixLandingInput) => Promise<{ ok: boolean, pending?: true, reason?: string, step?: string|null, incident?: string, detail?: any }>, observeFailureFacts?: (input: { attempt_id: string, bead_id: string, target_base: string }) => Promise<Record<string, unknown>> }} [quickfixLanding]
  * Worker-dispatched quick_fix landing settlement (design §6). An attachment
  * without this dep fails the landing attempt closed; it never falls back to PR
  * observation.
@@ -2421,6 +2336,7 @@ function unsettledAnswerAt(record) {
  *   reconcile: (workspace: string) => Promise<void>,
  *   pollVerification: (workspace:string) => Promise<void>,
  *   onConditionRecheck: (listener: (workspace: string) => Promise<unknown>) => () => void,
+ *   observeRetryDelivery: (workspace:string,bead_id:string)=>Promise<boolean>,
  *   observeQuickfixDeployWaits: (workspace: string) => void,
  *   coveredQuickfix: (workspace: string, attempt_id: string, manual: string) => Promise<{ok:true,attempt_id:string,already?:true}|{ok:false,reason:string,uncovered?:true,answered?:true}>|null,
  *   reconcileInteractiveSessions: (workspace: string) => Promise<void>,
@@ -16040,6 +15956,18 @@ export function createScheduler(deps) {
           log('swept auto resume failed for %s: %o', workspace, err);
         });
       }
+      const late_candidates = /** @type {Attempt[]} */ (
+        Object.values(deps.store.snapshot(workspace).attempts)
+      );
+      for (const attempt of late_candidates) {
+        if (
+          attempt.status === 'retry_wait' &&
+          attempt.late_delivery?.state === 'adopted' &&
+          !hasRestoredWindow(workspace, attempt)
+        ) {
+          await lateDelivery(workspace, attempt);
+        }
+      }
       let q = deps.store.snapshot(workspace);
       for (const [bead_id, { reservation }] of Object.entries(
         q.attempt_failure_resumes
@@ -16337,6 +16265,16 @@ export function createScheduler(deps) {
       const coverage = adoptedWaitMatches(candidate)
         ? candidate.quickfix_coverage
         : undefined;
+      if (
+        !coverage &&
+        candidate.late_delivery?.state === 'adopted' &&
+        isQuickfixDeployWait(candidate)
+      ) {
+        void lateDelivery(workspace, candidate).catch(() =>
+          log('late deployment observation unavailable')
+        );
+        continue;
+      }
       const observe_current = () => {
         const queue = deps.store.snapshot(workspace);
         const attempt = queue.attempts[attempt_id];
@@ -19939,8 +19877,9 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {import('./queue-store.js').Queue} queue
    * @param {Attempt} attempt
+   * @param {boolean} [late]
    */
-  function coverageBlocked(workspace, queue, attempt) {
+  function coverageBlocked(workspace, queue, attempt, late = false) {
     const { attempt_id, bead_id, continuity } = attempt;
     return (
       launchHeld(attempt) ||
@@ -19956,7 +19895,7 @@ export function createScheduler(deps) {
       discardActive(queue, attempt) ||
       !!attempt.withdrawn ||
       attempt.dismissed_at !== null ||
-      !!attempt.restored_window ||
+      (!late && !!attempt.restored_window) ||
       !!attempt.hub_close_intent ||
       !!attempt.hub_unconfirmed ||
       (!!attempt.control &&
@@ -19974,7 +19913,7 @@ export function createScheduler(deps) {
       latestImplementationAttempt(queue, bead_id)?.attempt_id !== attempt_id ||
       fix_wait_flights.has(`${workspace}:${bead_id}`) ||
       queue.fix_waits?.[bead_id]?.state === 'rerunning' ||
-      deployInFlightFor(queue.repo_operations, bead_id) ||
+      (!late && deployInFlightFor(queue.repo_operations, bead_id)) ||
       Object.values(queue.attempts).some(
         (other) =>
           other.resumed_from === attempt_id ||
@@ -26664,9 +26603,10 @@ export function createScheduler(deps) {
         windows.textCurrent(entry)
       );
     };
-    function unconfirmed() {
+    function unconfirmed(different_result = false) {
       if (
         !entry.notified &&
+        (different_result || !attempt?.late_delivery?.notified) &&
         now() - at >= HUB_UNCONFIRMED_MS &&
         windows?.markText(entry, 'notified')
       ) {
@@ -26753,6 +26693,21 @@ export function createScheduler(deps) {
       }
       if (evidence && ['pr', 'push', 'no_change'].includes(evidence.kind)) {
         if (!isDeepStrictEqual(evidence, await read()) || !current()) {
+          return;
+        }
+        // An input delivered after adoption may observe the same publication.
+        // Release only that input. The saved landing still owns every effect.
+        const adopted = queue().attempts[attempt_id]?.late_delivery;
+        if (adopted?.state === 'adopted') {
+          const identity =
+            adopted.kind === 'pr'
+              ? adopted.target + '@' + adopted.head
+              : adopted.target;
+          if (evidence.identity === identity) {
+            releaseResult();
+          } else {
+            unconfirmed(true);
+          }
           return;
         }
         if (evidence.kind === 'push' || evidence.kind === 'no_change') {
@@ -26919,6 +26874,646 @@ export function createScheduler(deps) {
     }
   }
 
+  /** @type {Map<string,{rung:import('./queue-hold.js').RetryLineage,at:number}>} */
+  const delivery_wakes = new Map();
+
+  /**
+   * An idle restored window may still own its folder. A missing listing
+   * proves neither that the window is idle nor that cleanup is safe.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @returns {Promise<'free'|'keep'|'busy'|'question'>}
+   */
+  async function deliveryWindow(workspace, attempt) {
+    const { attempt_id, session_id } = attempt;
+    const restored = hasRestoredWindow(workspace, attempt);
+    if (!restored && attempt.transport !== 'hub') {
+      return 'free';
+    }
+    if (
+      attempt.hub_phase !== 'closed' ||
+      checking_restored.has(session_id || attempt_id) ||
+      hasRunningHubChild(workspace, attempt)
+    ) {
+      return 'busy';
+    }
+    const listed = await deps.interactiveLauncher?.listPanesExtended(
+      SESSION_LANE_PANE_MARKER,
+      true
+    );
+    if (!listed?.ok) {
+      return 'busy';
+    }
+    const panes = listed.rows.filter(
+      (row) =>
+        row.dead === '0' &&
+        (row.attempt_id === attempt_id ||
+          (session_id && row.session_id === session_id))
+    );
+    const pane = panes[0];
+    if (pane && ['question', 'plan'].includes(pane.agent_attention)) {
+      return 'question';
+    }
+    if (
+      panes.length > 1 ||
+      (pane &&
+        (!session_id ||
+          pane.attempt_id !== attempt_id ||
+          pane.session_id !== session_id ||
+          pane.agent_running !== '' ||
+          pane.running_known === false ||
+          !['', 'done', 'stopped'].includes(pane.agent_attention)))
+    ) {
+      return 'busy';
+    }
+    if (restored) {
+      const state = await deliveryWindowState(
+        workspace,
+        attempt,
+        delivery?.hub
+      );
+      if (state !== (pane ? 'present' : 'absent')) {
+        return 'busy';
+      }
+    }
+    return pane ? 'keep' : 'free';
+  }
+
+  /**
+   * The normal PR pass can discover a submission while the retry timer is
+   * asleep. It must use the same authorization, even after a failed check.
+   *
+   * @param {string} workspace
+   * @param {string} bead_id
+   */
+  async function observeRetryDelivery(workspace, bead_id) {
+    const q = deps.store.snapshot(workspace);
+    const attempt = latestImplementationAttempt(q, bead_id);
+    if (
+      !attempt ||
+      attempt.status !== 'retry_wait' ||
+      attempt.conflict_resolution ||
+      attempt.external_conflict ||
+      (!attempt.late_delivery && !liveRetry(q, attempt))
+    ) {
+      return false;
+    }
+    if (attempt.late_delivery?.state === 'adopted') {
+      return true;
+    }
+    const rung = liveRetry(q, attempt);
+    if (!rung || rung.next_at === null || rung.next_at > now()) {
+      return false;
+    }
+    await lateDelivery(workspace, attempt, { expected: rung });
+    /** @type {import('./queue-store.js').Queue} */
+    const after = deps.store.snapshot(workspace);
+    const source =
+      after.attempts[attempt.attempt_id] ??
+      deps.store.readAttempt(workspace, bead_id, attempt.attempt_id);
+    return (
+      after.pr_wait.some((row) => row.bead_id === bead_id) ||
+      after.done.some((row) => row.bead_id === bead_id) ||
+      source?.late_delivery?.state === 'adopted'
+    );
+  }
+
+  /**
+   * Return true once this observation owns the retry, even if publication
+   * could not be proved. Never fall back to launching after seeing resolved.
+   *
+   * @param {string} workspace
+   * @param {Attempt|null|undefined} attempt
+   * @param {{manual?:boolean,request_id?:string,expected?:import('./queue-hold.js').RetryLineage}} [options]
+   */
+  async function lateDelivery(workspace, attempt, options = {}) {
+    if (
+      !attempt ||
+      !attempt.retry ||
+      !isImplementationSource(attempt) ||
+      attempt.conflict_resolution ||
+      attempt.external_conflict ||
+      attempt.withdrawn ||
+      attempt.dismissed_at !== null ||
+      attempt.cause === 'external_job' ||
+      attempt.cause === 'prerequisite_unmet'
+    ) {
+      return false;
+    }
+    const { attempt_id, bead_id, retry, late_delivery: prior } = attempt;
+    const adopted = prior?.state === 'adopted';
+    const waiting =
+      adopted && isQuickfixDeployWait(attempt) && !adoptedWaitMatches(attempt);
+    if (attempt.status !== 'retry_wait' && !waiting) {
+      return false;
+    }
+    if (prior?.state === 'check' && !options.manual) {
+      return true;
+    }
+    if (
+      prior &&
+      options.request_id &&
+      prior.request_id === options.request_id
+    ) {
+      return true;
+    }
+    /** @returns {import('./queue-store.js').Queue} */
+    const queue = () => deps.store.snapshot(workspace);
+    const initial = queue();
+    let revision = initial.revision;
+    const unchanged = (since = revision) =>
+      deps.store.retryRevisionMatches(workspace, since, bead_id);
+    const started = now();
+    const key = workspace + '\0' + bead_id;
+    const rung = liveRetry(initial, attempt);
+    const postponeObservation = () => {
+      const observed = options.expected ?? rung;
+      if (observed) {
+        delivery_wakes.set(key, {
+          rung: observed,
+          at: now() + WAIT_RESOLVE_RETRY_MS
+        });
+      }
+    };
+    if (!prior && !rung) {
+      // A changed or missing reservation cannot authorize an observation.
+      if (options.expected && retry.next_at !== null) {
+        postponeObservation();
+        return true;
+      }
+      return false;
+    }
+    if (
+      !prior &&
+      !options.manual &&
+      rung?.next_at != null &&
+      rung.next_at > now()
+    ) {
+      return false;
+    }
+    if (
+      (options.expected && !isDeepStrictEqual(rung, options.expected)) ||
+      !isDeepStrictEqual(initial.attempts[attempt_id], attempt) ||
+      latestImplementationAttempt(initial, bead_id)?.attempt_id !== attempt_id
+    ) {
+      return true;
+    }
+    if (
+      !prior &&
+      (observesQuickfixDeploy(attempt) ||
+        attempt.quickfix_landing?.cursor ||
+        activeDirectWait(initial, bead_id) ||
+        staleResidueReplayOf(attempt) !== null)
+    ) {
+      return false;
+    }
+    if (settling.has(attempt_id)) {
+      postponeObservation();
+      return true;
+    }
+    if (!deps.bd.readIssue) {
+      return !!prior;
+    }
+    /** @type {Record<string,any>} */
+    let issue;
+    try {
+      issue = await deps.bd.readIssue(bead_id);
+    } catch {
+      if (!prior && !options.expected) {
+        return false;
+      }
+      if (!prior && options.expected && unchanged()) {
+        settleRefusedRetry(workspace, bead_id, 'bd_snapshot_failed', now());
+      }
+      return true;
+    }
+    const closing =
+      adopted &&
+      attempt.quickfix_landing?.cursor === 'parent_close' &&
+      attempt.quickfix_landing.head_sha === prior.target;
+    if (
+      issue?.status !== 'resolved' &&
+      !(closing && issue?.status === 'closed')
+    ) {
+      delivery_wakes.delete(key);
+      return !!prior;
+    }
+    if (!unchanged() || settling.has(attempt_id)) {
+      postponeObservation();
+      return true;
+    }
+    const md = issue.metadata ?? {};
+    const sha = reviewSha(md.impl_review);
+    const pr_url = typeof md.pr_url === 'string' ? md.pr_url.trim() : '';
+    const direct = attempt.quickfix_lane;
+    const target = direct ? sha : pr_url || null;
+    const kind = direct ? 'push' : 'pr';
+    let record = prior;
+    let keep = false;
+    /** @type {string|null} */
+    let hold = null;
+    const bound = () => {
+      const q = queue();
+      const live = q.attempts[attempt_id];
+      return (
+        !!live &&
+        live.bead_id === bead_id &&
+        live.repo === attempt.repo &&
+        live.target_base === attempt.target_base &&
+        live.session_id === attempt.session_id &&
+        live.runner === attempt.runner &&
+        live.base_oid === attempt.base_oid &&
+        live.quickfix_lane === direct &&
+        live.hub_phase === attempt.hub_phase &&
+        isDeepStrictEqual(
+          live.hub_initial_delivery,
+          attempt.hub_initial_delivery
+        ) &&
+        isDeepStrictEqual(live.receipt_baseline, attempt.receipt_baseline) &&
+        (live.status === 'retry_wait' || isQuickfixDeployWait(live)) &&
+        live.retry?.attempts === retry.attempts &&
+        live.retry.origin_attempt_id === retry.origin_attempt_id &&
+        isDeepStrictEqual(live.late_delivery, record) &&
+        (record
+          ? live.retry.next_at === null &&
+            !q.lineages.some((row) => row.bead_id === bead_id)
+          : isDeepStrictEqual(liveRetry(q, live), rung)) &&
+        !activeDirectWait(q, bead_id) &&
+        !q.pr_wait.some((row) => row.bead_id === bead_id) &&
+        !q.done.some((row) => row.bead_id === bead_id) &&
+        !live.withdrawn &&
+        live.dismissed_at === null &&
+        !discardActive(q, live) &&
+        latestImplementationAttempt(q, bead_id)?.attempt_id === attempt_id
+      );
+    };
+    const current = () => {
+      if (!bound()) {
+        return false;
+      }
+      const q = queue();
+      const live = q.attempts[attempt_id];
+      if (q.session_handoffs[bead_id]) {
+        hold = 'session_owned';
+        return false;
+      }
+      if (!claimed.has(bead_id) && !coverageBlocked(workspace, q, live, true)) {
+        return true;
+      }
+      if (textHeld(live)) {
+        // The instruction's owner already pauses this schedule and tells the
+        // person. An observation leaves the record as it is.
+        hold = null;
+      } else if (window_inputs.has(attempt_id)) {
+        hold = 'input_pending';
+      } else if (
+        live.continuity?.question ||
+        live.interactive?.awaiting_answer ||
+        live.worker_decision?.outcome?.action === 'ask' ||
+        deps.store.humanWaitBlocked?.(workspace, bead_id)
+      ) {
+        hold = 'awaiting_user';
+      } else {
+        hold =
+          windowHeld(live) || window_operations.has(attempt_id)
+            ? 'prior_window_active'
+            : 'bead_running';
+      }
+      return false;
+    };
+    const defer = () => {
+      if (record || !rung || rung.next_at === null || rung.next_at > started) {
+        return;
+      }
+      if (!hold || !unchanged() || !bound()) {
+        postponeObservation();
+        return;
+      }
+      try {
+        const result = deps.store.applyRetryEvent(workspace, {
+          event: { kind: 'retry_deferred', bead_id, reason: hold, at: now() }
+        });
+        if (result.ok) {
+          delivery_wakes.delete(key);
+          notifyChanged(workspace);
+          return;
+        }
+      } catch {
+        log('late delivery deferral unavailable for %s', attempt_id);
+      }
+      postponeObservation();
+    };
+    /** @param {string|null} reason
+     * @param {boolean} accepted
+     */
+    const save = (reason, accepted) => {
+      if (!unchanged() || !current()) {
+        return false;
+      }
+      const notified = !!reason;
+      const announce =
+        notified && (!record?.notified || record.reason !== reason);
+      /** @type {import('./queue-store.js').LateDelivery} */
+      const next = {
+        kind,
+        state: accepted ? 'adopted' : 'check',
+        origin_attempt_id: retry.origin_attempt_id ?? attempt_id,
+        attempts: retry.attempts,
+        target: prior?.state === 'adopted' ? prior.target : target,
+        ...(!direct && sha
+          ? { head: prior?.state === 'adopted' ? prior.head : sha }
+          : {}),
+        reason,
+        notified,
+        at: now(),
+        ...(options.request_id
+          ? { request_id: options.request_id }
+          : record?.request_id
+            ? { request_id: record.request_id }
+            : {})
+      };
+      if (
+        record?.state === next.state &&
+        record.reason === reason &&
+        record.target === target &&
+        record.head === next.head &&
+        record.request_id === next.request_id
+      ) {
+        return true;
+      }
+      const result = deps.store.takeLateDelivery(workspace, {
+        attempt_id,
+        bead_id,
+        expected_revision: revision,
+        delivery: next
+      });
+      if (!result.ok) {
+        return false;
+      }
+      revision = result.queue.revision;
+      record = next;
+      delivery_wakes.delete(key);
+      notifyChanged(workspace);
+      if (announce) {
+        notifyLifecycle('resultUnconfirmed', {
+          bead_id,
+          delivery_reason: reason
+        });
+      }
+      return true;
+    };
+    const ready = async () => {
+      if (!current()) {
+        return false;
+      }
+      hold = await sessionOwnerRefusal(workspace, bead_id, attempt_id);
+      if (hold) {
+        return false;
+      }
+      const window = await deliveryWindow(workspace, attempt).catch(
+        () => 'busy'
+      );
+      if (window === 'busy' || window === 'question') {
+        hold = window === 'question' ? 'awaiting_user' : 'prior_window_active';
+        return false;
+      }
+      keep = window === 'keep';
+      return current();
+    };
+    /** @param {Record<string,any>} metadata */
+    const issueHeld = (metadata) => {
+      if (Object.hasOwn(metadata, 'awaiting_user')) {
+        hold = 'awaiting_user';
+      } else if (Object.hasOwn(metadata, 'external_wait')) {
+        hold = 'external_wait';
+      } else {
+        return false;
+      }
+      return true;
+    };
+    const sameIssue = async () => {
+      const snap = await deps.bd.snapshotBead(bead_id);
+      const fresh = await deps.bd.readIssue?.(bead_id);
+      const landing = queue().attempts[attempt_id]?.quickfix_landing;
+      const closed =
+        fresh?.status === 'closed' &&
+        landing?.cursor === 'parent_close' &&
+        landing.head_sha === sha;
+      return (
+        fresh?.id === bead_id &&
+        (fresh.status === 'resolved' || closed) &&
+        snap.repo === attempt.repo &&
+        snap.target_base === attempt.target_base &&
+        !issueHeld(fresh.metadata ?? {}) &&
+        [
+          'route',
+          'pr_url',
+          'impl_review',
+          'exec_receipt',
+          'review_authorship',
+          'session_ref',
+          'foreign_path',
+          'foreign_repo',
+          'foreign_base'
+        ].every((field) =>
+          isDeepStrictEqual(fresh.metadata?.[field], md[field])
+        )
+      );
+    };
+    settling.add(attempt_id);
+    try {
+      if (issueHeld(md)) {
+        return true;
+      }
+      if (!(await ready())) {
+        if (
+          (hold === 'prior_window_active' || hold === 'awaiting_user') &&
+          unchanged() &&
+          current() &&
+          attempt.status === 'retry_wait' &&
+          !attempt.result_unconfirmed_notified &&
+          !record?.notified &&
+          !attempt.restored_window_reason
+        ) {
+          const held = deps.store.updateAttempt(workspace, {
+            attempt_id,
+            patch: { result_unconfirmed_notified: true }
+          });
+          if (held.ok) {
+            notifyLifecycle('resultUnconfirmed', {
+              bead_id,
+              delivery_reason: 'busy'
+            });
+          }
+        }
+        return true;
+      }
+      const snap = await deps.bd.snapshotBead(bead_id).catch(() => null);
+      if (!current() || !unchanged()) {
+        return true;
+      }
+      if (!snap) {
+        save('remote_unknown', false);
+        return true;
+      }
+      const owner = parseSessionRef(md.session_ref).at(-1);
+      if (
+        owner &&
+        attempt.session_id &&
+        owner.session_id !== attempt.session_id &&
+        md.session_ref !== attempt.bead_session_ref
+      ) {
+        save('session_mismatch', false);
+        return true;
+      }
+      if (
+        (adopted || attempt.quickfix_landing?.head_sha) &&
+        prior &&
+        (prior.kind !== kind ||
+          prior.target !== target ||
+          (!direct && prior.head !== sha))
+      ) {
+        save('target_mismatch', false);
+        return true;
+      }
+      if (
+        issue.id !== bead_id ||
+        !attempt.repo ||
+        !attempt.target_base ||
+        snap.repo !== attempt.repo ||
+        snap.target_base !== attempt.target_base ||
+        (snap.route && snap.route !== md.route) ||
+        (attempt.dispatch_route && attempt.dispatch_route !== md.route) ||
+        (direct
+          ? md.route !== 'quick_fix' || !!md.pr_url
+          : !['spec_backed', 'full_plan'].includes(md.route))
+      ) {
+        save('target_mismatch', false);
+        return true;
+      }
+      if (!direct && !pr_url) {
+        save('pr_missing', false);
+        return true;
+      }
+      if (!sha) {
+        save('review_missing', false);
+        return true;
+      }
+      if (!direct) {
+        const pins = judgeForeignPinShape(md);
+        if (
+          !pins.ok ||
+          pins.foreign ||
+          attempt.hub_initial_delivery?.target ||
+          sha === attempt.hub_initial_delivery?.receipt_sha ||
+          sha === attempt.base_oid ||
+          (md.exec_receipt != null &&
+            recordedLandingCommits(md.exec_receipt, null)?.at(-1) !== sha)
+        ) {
+          save('pr_mismatch', false);
+          return true;
+        }
+        const reason = deps.observeRetryPr
+          ? await deps.observeRetryPr({
+              bead_id,
+              pr_url,
+              head_sha: sha,
+              target_base: attempt.target_base,
+              current: () => current() && unchanged(),
+              adopt: async (merged) => {
+                if (!(await sameIssue()) || !(await ready()) || !unchanged()) {
+                  return false;
+                }
+                return (
+                  save(merged && keep ? 'window' : null, true) &&
+                  !(merged && keep)
+                );
+              }
+            })
+          : 'pr_unknown';
+        if (reason) {
+          save(reason, false);
+        }
+        return true;
+      }
+      const proof = () =>
+        deps.quickfixLanding?.observeLateDelivery?.(attempt, md);
+      const observed = await proof()?.catch(() => ({
+        reason: 'remote_unknown'
+      }));
+      if (!unchanged() || !current()) {
+        return true;
+      }
+      if (!observed || 'reason' in observed || observed.sha !== sha) {
+        if (!waiting) {
+          save(
+            observed && 'reason' in observed ? observed.reason : 'push_unknown',
+            false
+          );
+        }
+        return true;
+      }
+      if (
+        !(await sameIssue()) ||
+        !(await ready()) ||
+        !unchanged() ||
+        !save(
+          keep
+            ? 'window'
+            : prior?.reason === 'deploy_unknown'
+              ? prior.reason
+              : null,
+          true
+        )
+      ) {
+        return true;
+      }
+      const result = await settleQuickfixLanding(
+        workspace,
+        attempt_id,
+        bead_id,
+        attempt.workflow_mode_prior,
+        attempt.target_base,
+        true,
+        {
+          ended_attempt: attempt,
+          keep_worktree: () => keep,
+          confirmed_push: observed,
+          observe_current: current,
+          before_effect: async () => {
+            const start = queue().revision;
+            return (
+              current() &&
+              isDeepStrictEqual(await proof(), observed) &&
+              (await sameIssue()) &&
+              (await ready()) &&
+              unchanged(start) &&
+              !(
+                keep &&
+                queue().attempts[attempt_id]?.quickfix_landing?.cursor ===
+                  'parent_close'
+              )
+            );
+          }
+        }
+      );
+      if (!result.ok && result.step == null && current()) {
+        revision = queue().revision;
+        const unknown = result.reason === 'deploy_unknown';
+        save(unknown ? 'deploy_unknown' : 'remote_unknown', unknown);
+      }
+      return true;
+    } catch {
+      // A lost write or submission response is never authority to relaunch.
+      log('late delivery pending for %s', attempt_id);
+      return true;
+    } finally {
+      settling.delete(attempt_id);
+      defer();
+    }
+  }
+
   /**
    * A finished issue can still have its original retry_wait record. Settle
    * only that record's rung, even if its deadline has not arrived yet.
@@ -27000,7 +27595,13 @@ export function createScheduler(deps) {
       ) {
         continue;
       }
+      if (attempt.late_delivery && attempt.status !== 'retry_wait') {
+        continue;
+      }
       if (attempt.status === 'retry_wait') {
+        if (await lateDelivery(workspace, attempt)) {
+          continue;
+        }
         await settleClosedRestoredRetry(workspace, attempt).catch((err) =>
           log('restored retry settlement failed for %s: %o', attempt_id, err)
         );
@@ -32538,7 +33139,9 @@ export function createScheduler(deps) {
      * @param {BeadSnapshot} state
      */
     const launchable = (state) =>
-      (state.ready && !state.blocked) ||
+      (state.ready &&
+        !state.blocked &&
+        !(options.retry && state.status === 'resolved')) ||
       (forced && state.status !== 'closed' && state.status !== 'deferred');
     if (
       deps.store.humanWaitBlocked?.(workspace, bead_id) ||
@@ -32594,6 +33197,8 @@ export function createScheduler(deps) {
           // A terminal bead records no badge, but a due retry still has to
           // learn that its bead closed (D3).
           noteRetrySkip(bead_id, notReadyReason(snap));
+        } else if (options.retry && snap.status === 'resolved') {
+          noteRetrySkip(bead_id, 'not_ready:resolved');
         } else {
           await recordNotReady(workspace, bead_id, snap);
         }
@@ -33504,7 +34109,9 @@ export function createScheduler(deps) {
       }
       if (!launchable(final_snap)) {
         await abortPreparedLaunch(null);
-        if (!dequeueIfClosed(workspace, bead_id, final_snap)) {
+        if (options.retry && final_snap.status === 'resolved') {
+          noteRetrySkip(bead_id, 'not_ready:resolved');
+        } else if (!dequeueIfClosed(workspace, bead_id, final_snap)) {
           await recordNotReady(workspace, bead_id, final_snap);
         }
         return;
@@ -34424,7 +35031,10 @@ export function createScheduler(deps) {
     }
     const covered = covered_id && q.attempts?.[covered_id];
     const attempts =
-      covered_id && isQuickfixDeployWait(covered) && adoptedWaitMatches(covered)
+      covered_id &&
+      isQuickfixDeployWait(covered) &&
+      (adoptedWaitMatches(covered) ||
+        covered.late_delivery?.state === 'adopted')
         ? { ...q.attempts, [covered_id]: { ...covered, status: 'failed' } }
         : q.attempts || {};
     const conflict = Object.values(attempts).find(
@@ -38453,6 +39063,9 @@ export function createScheduler(deps) {
         recordSkipReason(workspace, bead_id, 'bd_snapshot_failed');
         return { ok: false, reason: 'bd_snapshot_failed' };
       }
+      if (continuation.retry && snap.status === 'resolved') {
+        return { ok: false, reason: 'not_ready:resolved' };
+      }
       if (!snap.ready || snap.blocked) {
         const prerequisite = await recordNotReady(workspace, bead_id, snap);
         return {
@@ -38779,6 +39392,9 @@ export function createScheduler(deps) {
       tool_fix_id ||
       continuation.technical_recovery
     ) {
+      if (continuation.retry && snap.status === 'resolved') {
+        return { ok: false, reason: 'not_ready:resolved' };
+      }
       if ((!snap.ready || snap.blocked) && snap.status !== 'in_progress') {
         if (dequeueIfClosed(workspace, bead_id, snap)) {
           return { ok: false, reason: notReadyReason(snap) };
@@ -46784,9 +47400,19 @@ export function createScheduler(deps) {
         .map((a) => a.bead_id)
     );
     const earliest = earliestRetryAt({
-      lineages: state.lineages.filter(
-        ({ bead_id }) => !waiting.has(bead_id) && !launchHeld(bead_id)
-      )
+      lineages: state.lineages
+        .filter(({ bead_id }) => !waiting.has(bead_id) && !launchHeld(bead_id))
+        .map((row) => {
+          const key = workspace + '\0' + row.bead_id;
+          const wake = delivery_wakes.get(key);
+          if (!wake || wake.at <= now() || !isDeepStrictEqual(row, wake.rung)) {
+            delivery_wakes.delete(key);
+            return row;
+          }
+          return row.next_at !== null && wake.at > row.next_at
+            ? { ...row, next_at: wake.at }
+            : row;
+        })
     });
     if (earliest === null) {
       return;
@@ -47016,7 +47642,15 @@ export function createScheduler(deps) {
       // move off the past or `armRetryTimer` would re-fire on it in a tight
       // loop.
       deps.store.applyRetryEvent(workspace, {
-        event: { kind: 'retry_deferred', bead_id, at },
+        event: {
+          kind: 'retry_deferred',
+          bead_id,
+          at,
+          reason:
+            refusal === 'provider_gate'
+              ? (feedback.current(workspace, bead_id)?.value.reason ?? refusal)
+              : refusal
+        },
         now: at
       });
       return;
@@ -47232,6 +47866,17 @@ export function createScheduler(deps) {
       }
       const manual_retry = clicked_bead === bead_id;
       const latest_attempt = latestImplementationAttempt(q, bead_id);
+      if (
+        await lateDelivery(workspace, latest_attempt, {
+          manual: manual_retry,
+          expected: lineage,
+          request_id: manual_retry
+            ? feedback.current(workspace, bead_id)?.value.feedback_id
+            : undefined
+        })
+      ) {
+        continue;
+      }
       if (launchHeld(latest_attempt || { bead_id })) {
         continue;
       }
@@ -47255,7 +47900,12 @@ export function createScheduler(deps) {
         // lanes. The rung stays unspent — the live attempt's settlement closes
         // or advances the lineage.
         deps.store.applyRetryEvent(workspace, {
-          event: { kind: 'retry_deferred', bead_id, at },
+          event: {
+            kind: 'retry_deferred',
+            bead_id,
+            at,
+            reason: 'bead_running'
+          },
           now: at
         });
         continue;
@@ -47268,7 +47918,7 @@ export function createScheduler(deps) {
       if (owner_refusal !== null) {
         log('retry rung held for %s: %s', bead_id, owner_refusal);
         deps.store.applyRetryEvent(workspace, {
-          event: { kind: 'retry_deferred', bead_id, at },
+          event: { kind: 'retry_deferred', bead_id, at, reason: owner_refusal },
           now: at
         });
         continue;
@@ -47476,6 +48126,18 @@ export function createScheduler(deps) {
             item.attempts === lineage.attempts
         )
       ) {
+        // Both resume and dispatch report their final issue read here, after
+        // releasing their launch claim. No launch follows this observation.
+        if (
+          refusal === 'not_ready:resolved' &&
+          (await lateDelivery(workspace, after_attempt, {
+            expected: lineage,
+            manual: manual_retry,
+            request_id: progress?.value.feedback_id
+          }))
+        ) {
+          continue;
+        }
         settleRefusedRetry(workspace, bead_id, refusal, at);
         feedback.wait(workspace, bead_id, refusal || 'admission');
       }
@@ -49567,6 +50229,42 @@ export function createScheduler(deps) {
       }
       bead_id = wait.subject_bead_id;
     }
+    const clicked = deps.store.snapshot(workspace);
+    const original = latestImplementationAttempt(clicked, bead_id);
+    if (expected_revision === undefined && original?.late_delivery) {
+      await lateDelivery(workspace, original, {
+        manual: true,
+        request_id: feedback_id
+      });
+      return { ok: true };
+    }
+    if (
+      expected_revision === undefined &&
+      original?.status === 'retry_wait' &&
+      !original.conflict_resolution &&
+      !original.external_conflict
+    ) {
+      if (
+        !clicked.lineages.some(
+          (/** @type {any} */ row) => row.bead_id === bead_id
+        ) &&
+        original.retry?.next_at != null
+      ) {
+        deps.store.restoreRetryLineage(workspace, {
+          attempt_id: original.attempt_id,
+          at: original.retry.next_at
+        });
+      }
+      if (
+        await lateDelivery(workspace, original, {
+          manual: true,
+          request_id: feedback_id
+        })
+      ) {
+        armRetryTimer(workspace);
+        return { ok: true };
+      }
+    }
     // `[지금 재시도]` redispatches the same rung, so a session that took the
     // bead over refuses it here before the ladder moves (UI-68r5 §3.4).
     const owner_refusal = await sessionOwnerRefusal(workspace, bead_id);
@@ -49583,6 +50281,9 @@ export function createScheduler(deps) {
       return { ok: false, reason: 'continuation_source_stale' };
     }
     const source = latestImplementationAttempt(current, bead_id);
+    if (source?.late_delivery || source?.attempt_id !== original?.attempt_id) {
+      return { ok: false, reason: 'delivery_pending' };
+    }
     if (launchHeld(source || { bead_id })) {
       return { ok: false, reason: 'other_operation' };
     }
@@ -50649,6 +51350,7 @@ export function createScheduler(deps) {
     pollVerification,
     onConditionRecheck,
     observeQuickfixDeployWaits,
+    observeRetryDelivery,
     reconcileInteractiveSessions,
     reenterConversation,
     observeCodexRejection,

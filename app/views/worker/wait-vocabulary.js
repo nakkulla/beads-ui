@@ -216,7 +216,7 @@ export function waitHeadline(reason) {
  *
  * @param {WaitKindRow|null|undefined} row
  * @param {WaitVerdict|null|undefined} verdict
- * @param {{ since?: unknown, now?: number, label?: string }} [clocks]
+ * @param {{ since?: unknown, next_check_at?: number, now?: number, label?: string }} [clocks]
  * @returns {string}
  */
 export function waitBadgeText(row, verdict, clocks = {}) {
@@ -232,7 +232,10 @@ export function waitBadgeText(row, verdict, clocks = {}) {
     return `⛔ ${label} · 조치 필요`;
   }
   if (verdict === 'overdue') {
-    const since = clocks.since;
+    const since =
+      row.kind === 'retry_wait' && Object.hasOwn(clocks, 'next_check_at')
+        ? clocks.next_check_at
+        : clocks.since;
     const now = typeof clocks.now === 'number' ? clocks.now : Date.now();
     const minutes =
       typeof since === 'number' && Number.isFinite(since)

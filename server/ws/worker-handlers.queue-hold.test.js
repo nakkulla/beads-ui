@@ -24,6 +24,7 @@ vi.mock('../worker/attach.js', () => ({
   // Keep unrelated wait rows out of the parked-tile contract.
   workerWaitState: () => ({ wait_reasons: [], external_waits: [] }),
   workerLaunchFeedback: () => undefined,
+  retryWorkerBeadNow: async () => ({ ok: false, reason: 'other_operation' }),
   // Nobody acts on a halt from an issue thread here.
   besideHaltActions: (
     /** @type {string} */ _workspace,
@@ -170,6 +171,87 @@ afterEach(() => {
     /* ignore */
   }
 });
+
+test('late delivery never forces a resume after a refused check', async () => {
+  const store = getWorkerRuntime().queueStore;
+  const attempt_id = 'check';
+  store.appendAttempt(WS, {
+    expected_revision: store.snapshot(WS).revision,
+    attempt: {
+      attempt_id,
+      bead_id: 'UI-1',
+      status: 'retry_wait',
+      retry: {
+        cause: 'network',
+        next_at: null,
+        origin_attempt_id: attempt_id,
+        attempts: 1,
+        max: 3
+      },
+      late_delivery: {
+        kind: 'push',
+        target: null,
+        state: 'check',
+        origin_attempt_id: attempt_id,
+        attempts: 1,
+        at: 5,
+        reason: 'remote_unknown',
+        notified: true
+      }
+    }
+  });
+  vi.mocked(forceWorker).mockClear();
+
+  const { reply } = await dispatch(
+    handlers.handleWorkerAttemptRetryNow,
+    'worker-attempt-retry-now',
+    { bead_id: 'UI-1' }
+  );
+
+  expect(forceWorker).not.toHaveBeenCalled();
+  expect(reply.payload).toMatchObject({
+    retried: false,
+    reason: 'other_operation'
+  });
+});
+
+test.each([1, 2])(
+  'late delivery projects only the live schedule of rung %i',
+  (attempts) => {
+    const retry = {
+      attempts: 1,
+      origin_attempt_id: 'a',
+      max: 3,
+      next_at: 1,
+      cause: 'network'
+    };
+    const attempt = {
+      attempt_id: 'a',
+      bead_id: 'B',
+      status: 'retry_wait',
+      retry
+    };
+    const lineages = [
+      {
+        ...retry,
+        bead_id: 'B',
+        attempts,
+        next_at: 5000,
+        deferred_reason: 'provider_gate'
+      }
+    ];
+
+    const result = summarizeQueue(
+      /** @type {any} */ ({ attempts: { a: attempt }, lineages })
+    );
+
+    expect(result.attempts.a.retry.next_at).toBe(attempts === 1 ? 5000 : null);
+    expect(result.attempts.a.retry.deferred_reason).toBe(
+      attempts === 1 ? 'provider_gate' : undefined
+    );
+    expect(retry.next_at).toBe(1);
+  }
+);
 
 describe('parked tile resolution (UI-gjp2 §3.3)', () => {
   test('routes a stalled recovery click to its inquiry pane', async () => {

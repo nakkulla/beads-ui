@@ -12,6 +12,7 @@ import {
   sumAttemptUsage,
   summarizeUsage
 } from '../../app/utils/token-usage.js';
+import { liveRetry } from '../worker/queue-hold.js';
 import { humanResumeOf } from '../worker/wait-judgment.js';
 
 const ATTEMPT_FIELDS = [
@@ -252,6 +253,23 @@ export function summarizeQueue(queue, catalog = queue.runner_catalog ?? null) {
     projected[id] = pickFields(attempt, fields);
     if (active) {
       projected[id].human_resume = humanResumeOf(attempt, queue);
+      if (attempt.retry && attempt.status === 'retry_wait') {
+        const rung = liveRetry(queue, attempt);
+        const delivery = attempt.late_delivery;
+        projected[id].retry = {
+          ...attempt.retry,
+          next_at: rung?.next_at ?? null,
+          ...(rung?.deferred_reason
+            ? { deferred_reason: rung.deferred_reason }
+            : {}),
+          ...(delivery
+            ? {
+                delivery_state: delivery.state,
+                delivery_reason: delivery.reason
+              }
+            : {})
+        };
+      }
     } else if (attempt.difficulty) {
       projected[id].difficulty = recordedAssignment(attempt.difficulty);
       if (attempt.delegation_sessions?.length) {

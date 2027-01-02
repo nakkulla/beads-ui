@@ -1968,7 +1968,16 @@ function retryProjection(attempt) {
     cause: typeof retry.cause === 'string' ? retry.cause : null,
     attempts: typeof retry.attempts === 'number' ? retry.attempts : 0,
     max: typeof retry.max === 'number' ? retry.max : 0,
-    next_at: typeof retry.next_at === 'number' ? retry.next_at : null
+    next_at: typeof retry.next_at === 'number' ? retry.next_at : null,
+    ...(retry.deferred_reason
+      ? { deferred_reason: retry.deferred_reason }
+      : {}),
+    ...(retry.delivery_state
+      ? {
+          delivery_state: retry.delivery_state,
+          delivery_reason: retry.delivery_reason
+        }
+      : {})
   };
 }
 

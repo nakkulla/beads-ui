@@ -702,6 +702,19 @@ describe('worker/notify argv assembly', () => {
     );
   });
 
+  test('late delivery reports a missing commit without suggesting a new execution', async () => {
+    const spawn = makeFakeSpawn();
+    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+
+    await notifier.resultUnconfirmed({
+      bead_id: 'UI-1',
+      delivery_reason: 'not_contained'
+    });
+
+    expect(messageOf(spawn.last())).toContain('기준 브랜치');
+    expect(messageOf(spawn.last())).not.toContain('5분');
+  });
+
   test('sends the unconfirmed result to the Worker notification channel', async () => {
     const spawn = makeFakeSpawn();
     const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
