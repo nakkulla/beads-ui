@@ -963,6 +963,15 @@ function laneCountsFor(root_dir, queue, runnableFor, sessionActiveFor) {
     doneAtByBead(queue),
     sessionOwnershipOf(queue)
   );
+  // Match buildLanes when an older attempt or session still names a direct seat.
+  /** @type {Set<string>} */
+  const direct_waits = new Set();
+  if (Array.isArray(queue.direct_prerequisites)) {
+    for (const wait of queue.direct_prerequisites) {
+      direct_waits.add(wait.bead_id);
+      claimed.delete(wait.bead_id);
+    }
+  }
   const running = claimed.size;
   // Sessions rank immediately after `running` (UI-yrzu §4.2). The exclusion set
   // is what keeps that priority honest, so the count reads exactly the rows the
@@ -980,7 +989,7 @@ function laneCountsFor(root_dir, queue, runnableFor, sessionActiveFor) {
       if (typeof bead_id !== 'string' || bead_id.length === 0) {
         continue;
       }
-      if (claimed.has(bead_id)) {
+      if (claimed.has(bead_id) || direct_waits.has(bead_id)) {
         continue;
       }
       claimed.add(bead_id);
@@ -995,7 +1004,7 @@ function laneCountsFor(root_dir, queue, runnableFor, sessionActiveFor) {
     if (typeof bead_id !== 'string' || bead_id.length === 0) {
       continue;
     }
-    if (claimed.has(bead_id)) {
+    if (claimed.has(bead_id) || direct_waits.has(bead_id)) {
       continue;
     }
     claimed.add(bead_id);

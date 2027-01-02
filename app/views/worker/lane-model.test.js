@@ -1,6 +1,7 @@
 import { render } from 'lit-html';
 import { describe, expect, test } from 'vitest';
 import { judgeWaitReasons } from '../../../server/worker/wait-judgment.js';
+import { createMonitorPipelineStore } from '../../data/monitor-pipeline-store.js';
 import { createWorkerQueueStore } from '../../data/worker-queue-store.js';
 import {
   activeAttemptStates,
@@ -22,7 +23,12 @@ import {
   runningLaneBeadIds,
   validTime
 } from './lane-model.js';
-import { candidateCard, setChipPresetContext } from './lanes.js';
+import {
+  candidateCard,
+  miniRow,
+  queueRowOps,
+  setChipPresetContext
+} from './lanes.js';
 import { runningTile, runningTileInput } from './running-grid.js';
 import { createWorkspaceAdapter } from './workspace-adapter.js';
 
@@ -295,6 +301,179 @@ function state(patch = {}) {
     ...patch
   };
 }
+
+describe('W5 direct prerequisite waits', () => {
+  const bead_id = 'A-1';
+  const entry = { bead_id, added_at: 10 };
+  const wait = {
+    bead_id,
+    position: { lane: 'parallel', index: 0 },
+    state: 'waiting',
+    prerequisite_reasons: [
+      { bead_id: 'A-2', code: 'not_closed' },
+      { bead_id: 'B-3', code: 'not_deployed' },
+      { bead_id: 'B-4', code: 'not_landed' },
+      { bead_id: 'B-5', code: 'not_deployed' }
+    ]
+  };
+
+  test('shows one waiting row in both tabs despite stale running, session and PR records', () => {
+    const snapshot = workspace({
+      queue: [entry],
+      direct_prerequisites: [wait],
+      attempts: {
+        old: { bead_id, attempt_id: 'old', status: 'running', started_at: 1 }
+      },
+      session_active: [{ bead_id }],
+      pr_wait: [{ bead_id }]
+    });
+    const queue_store = createWorkerQueueStore();
+    queue_store.setSnapshot({ root_dir: WS_A, queue: snapshot });
+    const pipeline = createMonitorPipelineStore();
+    pipeline.set([snapshot], [state()]);
+    const adapter = createWorkspaceAdapter({
+      queueStore: queue_store,
+      getWorkspacePath: () => WS_A
+    });
+
+    const input = adapter.read({
+      candidate_sort: normalizeCandidateSort(null)
+    });
+    const worker = buildLanes(input.workspaces, input.workspaces_state);
+    const monitor = buildLanes(pipeline.get(), pipeline.getWorkspacesState());
+    adapter.destroy();
+
+    expect(queue_store.get()?.pr_wait).toEqual([]);
+    expect(pipeline.get()?.[0].pr_wait).toEqual([]);
+    for (const model of [worker, monitor]) {
+      expect(model.running).toHaveLength(0);
+      expect(model.pr_wait).toHaveLength(0);
+      expect(model.queue).toHaveLength(1);
+      expect(model.queue[0]).toMatchObject({
+        id: bead_id,
+        lane: 'queue',
+        draggable: true
+      });
+      expect(model.queue[0].reason).toContain('선행 대기 · A-2');
+      expect(model.queue[0].reason).toContain('반영 대기 · B-4');
+      expect(model.queue[0].reason).toContain('배포 대기 · B-3, B-5');
+    }
+    expect(worker.queue[0].reason).toBe(monitor.queue[0].reason);
+  });
+
+  test('keeps the original Telegram wait on the serial row without offering a launch', () => {
+    const snapshot = workspace({
+      serial_lanes: [{ id: 's1', entries: [entry] }],
+      admission: { [bead_id]: { reason: 'old_refusal' } },
+      attempts: {
+        old: {
+          bead_id,
+          attempt_id: 'old',
+          status: 'done',
+          started_at: 1,
+          restored_window_reason: 'user_typing'
+        }
+      },
+      direct_prerequisites: [
+        {
+          bead_id,
+          position: { lane: 's1', index: 0 },
+          state: 'input',
+          prerequisite_reasons: [{ bead_id, code: 'relay_unconfirmed' }]
+        }
+      ]
+    });
+    const host = document.createElement('div');
+
+    const item = buildLanes([snapshot], [state()]).queue[0];
+    render(miniRow(item, { actions: queueRowOps(item) }), host);
+
+    expect(host.querySelector('.worker-mini__reason')?.textContent).toMatch(
+      /Telegram.*입력.*보류/
+    );
+    expect(host.textContent).not.toMatch(
+      /relay_unconfirmed|old_refusal|작성 중/
+    );
+    expect(host.querySelector('[data-action="queue-start-now"]')).toBeNull();
+    expect(host.querySelector('[data-action="queue-remove"]')).not.toBeNull();
+  });
+
+  test.each([
+    { reasons: wait.prerequisite_reasons.slice(0, 1), expected: '' },
+    {
+      reasons: wait.prerequisite_reasons.slice(0, 2),
+      expected: '배포 대기 · B-3'
+    }
+  ])(
+    'leaves open prerequisites to the badge and chips while retaining "$expected"',
+    ({ reasons, expected }) => {
+      const snapshot = workspace({
+        queue: [entry],
+        direct_prerequisites: [{ ...wait, prerequisite_reasons: reasons }],
+        bead_blocked_by: { [bead_id]: ['A-2'] },
+        wait_reasons: [
+          {
+            kind: 'prerequisite',
+            subject: { root_dir: WS_A, bead_id },
+            headline: '',
+            verdict: 'normal',
+            targets: [{ id: 'A-2', kind: 'issue' }],
+            actions: []
+          }
+        ]
+      });
+
+      const item = buildLanes([snapshot], [state()]).queue[0];
+
+      expect(item.wait_reasons?.[0].kind).toBe('prerequisite');
+      expect(item.blocked_by).toEqual(['A-2']);
+      expect(item.reason).toBe(expected);
+    }
+  );
+
+  test('restores the retained PR when a patch withdraws the direct wait', () => {
+    const store = createWorkerQueueStore();
+    const pr_wait = [{ bead_id }, { bead_id: 'A-7' }];
+    store.setSnapshot({
+      root_dir: WS_A,
+      queue: workspace({
+        queue: [entry],
+        direct_prerequisites: [wait],
+        pr_wait
+      })
+    });
+    const during = store.get()?.pr_wait;
+
+    store.applyPatch({
+      seq: 2,
+      set: { 'queue/direct_prerequisites': [], 'queue/queue': [] },
+      unset: []
+    });
+
+    expect(during).toEqual([{ bead_id: 'A-7' }]);
+    expect(store.get()?.pr_wait).toEqual(pr_wait);
+  });
+
+  test('drops the direct reason on the first patch that withdraws the wait', () => {
+    const store = createWorkerQueueStore();
+    store.setSnapshot({
+      root_dir: WS_A,
+      queue: workspace({ queue: [entry], direct_prerequisites: [wait] })
+    });
+    const before = buildLanes([workspace(store.get() || {})], [state()]);
+
+    store.applyPatch({
+      seq: 2,
+      set: { 'queue/direct_prerequisites': [] },
+      unset: []
+    });
+    const after = buildLanes([workspace(store.get() || {})], [state()]);
+
+    expect(before.queue[0].reason).toContain('배포 대기');
+    expect(after.queue[0].reason).toBe('');
+    expect(after.queue[0].direct_prerequisite).toBeUndefined();
+  });
+});
 
 test('attaches prerequisite judgments to the second serial entry without admission', () => {
   const reason = {

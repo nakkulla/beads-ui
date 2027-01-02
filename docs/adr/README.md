@@ -5,6 +5,7 @@
 ## 현재 유효한 결정
 | # | 제목 | 날짜 | 요약 |
 | --- | --- | --- | --- |
+| UI-gocc | [Worker가 직접 세션의 선행 대기를 추적하고 실행은 넘겨받지 않는다](UI-gocc-direct-session-prerequisite-wait.md) | 2027-01-02 | Worker가 직접 세션의 선행 대기를 추적하고 한 대화의 인수만 확인하며 직접 작업을 Worker 실행으로 전환하지 않는다 |
 | UI-0cd2 | [종료된 시도의 대화에 들어간 글의 점유와 정산](UI-0cd2-ended-conversation-input.md) | 2027-01-02 | 종료 기록이 있는 대화에 들어간 사람의 글을 보호하고 같은 이슈의 중복 실행을 막으며 확인된 결과만 반영한다 |
 | UI-xuyl | [Worker 창 유지와 Claude 사용량 한도 전환](UI-xuyl-worker-session-limit-switch.md) | 2027-01-01 | Worker는 대기와 일시정지 중 창을 유지하고 완료·내리기·실행을 이을 수 없는 경우에만 닫되, 사용량 한도로 멈추면 사람이 이어받은 창도 닫고 허용 계정의 새 창에서 같은 세션을 잇는다 |
 | UI-yvny | [병합을 사용자가 결정하는 작업의 표시와 Worker의 보관](UI-yvny-merge-decision-contract-key.md) | 2026-12-25 | 병합을 사용자가 결정하는 작업은 초안 PR이 아니라 이슈의 계약 키로 표시하고 Worker는 그 PR을 보관한 채 사람의 병합이나 보관 해제를 기다린다 |

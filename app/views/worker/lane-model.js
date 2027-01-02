@@ -54,6 +54,7 @@ import {
 import { resolveExecutionSettings } from '../../utils/execution-defaults.js';
 import {
   RESUME_REFUSALS,
+  directPrerequisiteSentence,
   isRunnerMismatchFailure,
   priorWindowDelayLines,
   restoredWindowSentence
@@ -118,7 +119,11 @@ import {
   specAuthoringFields,
   tileResolveFields
 } from './tile-resolve.js';
-import { waitHeadline, waitKindRow } from './wait-vocabulary.js';
+import {
+  representativeWaitReason,
+  waitHeadline,
+  waitKindRow
+} from './wait-vocabulary.js';
 
 export { latestTerminalAttempt, resolvesConflict };
 
@@ -815,13 +820,19 @@ export function runningLaneBeadIds(queue) {
       done_at_by_bead.set(entry.bead_id, entry.added_at);
     }
   }
-  return new Set(
+  const running = new Set(
     activeByBead(objectOf(snapshot.attempts), done_at_by_bead, {
       session_ownership: sessionOwnershipMap(snapshot.session_ownership),
       admission: objectOf(snapshot.admission),
       bead_blocked_by: objectOf(snapshot.bead_blocked_by)
     }).keys()
   );
+  if (Array.isArray(snapshot.direct_prerequisites)) {
+    for (const wait of snapshot.direct_prerequisites) {
+      running.delete(wait.bead_id);
+    }
+  }
+  return running;
 }
 
 /**
@@ -3662,12 +3673,23 @@ export function buildLanes(workspaces, workspaces_state, options) {
     }
   }
 
+  /** @type {Map<string, import('../../protocol.js').WaitReason[]>} */
+  const reasons_by_subject = new Map();
   for (const workspace of list) {
     if (!workspace || typeof workspace.root_dir !== 'string') {
       continue;
     }
     const root_dir = workspace.root_dir;
     const workspace_name = workspace.name || root_dir;
+    for (const reason of workspace.wait_reasons || []) {
+      if (reason.subject.root_dir !== root_dir) {
+        continue;
+      }
+      const key = `${root_dir}\u0000${reason.subject.bead_id}`;
+      const reasons = reasons_by_subject.get(key) || [];
+      reasons.push(reason);
+      reasons_by_subject.set(key, reasons);
+    }
     const state = state_by_root.get(root_dir);
     const expected_revision =
       state && typeof state.revision === 'number'
@@ -4209,6 +4231,14 @@ export function buildLanes(workspaces, workspaces_state, options) {
       }
     }
 
+    // Reserve direct seats before looking at possibly older attempts, sessions and PRs.
+    /** @type {Map<string, import('../../utils/failure-sentences.js').DirectPrerequisite>} */
+    const direct_waits = new Map();
+    if (Array.isArray(workspace.direct_prerequisites)) {
+      for (const wait of workspace.direct_prerequisites) {
+        direct_waits.set(wait.bead_id, wait);
+      }
+    }
     /** @type {Set<string>} */
     const claimed = new Set();
     /** @type {Set<string>} */
@@ -4245,6 +4275,9 @@ export function buildLanes(workspaces, workspaces_state, options) {
       // third seat input its session exclusion and running count read.
       session_ownership
     })) {
+      if (direct_waits.has(bead_id)) {
+        continue;
+      }
       claimed.add(bead_id);
       running_claimed.add(bead_id);
       // Worker 실행 중 타일 전용 필드 (UI-4tud §4.3). 재료가 없으면 키 자체를
@@ -4486,7 +4519,10 @@ export function buildLanes(workspaces, workspaces_state, options) {
     // 지금 실제로 돌고 있는 리뷰 세션이 함께 보일 뿐이다. 점유
     // 계산(`activeByBead`)은 구현 attempt만 본다 — 그대로 둔다.
     for (const [bead_id, review] of reviewSessionAttemptStates(attempts)) {
-      if (running.some((item) => item.id === bead_id)) {
+      if (
+        direct_waits.has(bead_id) ||
+        running.some((item) => item.id === bead_id)
+      ) {
         continue;
       }
       const a = review.attempt;
@@ -4542,7 +4578,11 @@ export function buildLanes(workspaces, workspaces_state, options) {
       ? workspace.session_active
       : []) {
       const bead_id = entry && entry.bead_id;
-      if (typeof bead_id !== 'string' || claimed.has(bead_id)) {
+      if (
+        typeof bead_id !== 'string' ||
+        claimed.has(bead_id) ||
+        direct_waits.has(bead_id)
+      ) {
         continue;
       }
       claimed.add(bead_id);
@@ -4698,7 +4738,11 @@ export function buildLanes(workspaces, workspaces_state, options) {
       ? workspace.pr_wait
       : []) {
       const bead_id = entry && entry.bead_id;
-      if (typeof bead_id !== 'string' || claimed.has(bead_id)) {
+      if (
+        typeof bead_id !== 'string' ||
+        claimed.has(bead_id) ||
+        direct_waits.has(bead_id)
+      ) {
         continue;
       }
       claimed.add(bead_id);
@@ -4739,7 +4783,13 @@ export function buildLanes(workspaces, workspaces_state, options) {
         return null;
       }
       claimed.add(bead_id);
-      const parked = revise_parked[bead_id];
+      const direct = direct_waits.get(bead_id);
+      const badge =
+        direct &&
+        representativeWaitReason(
+          reasons_by_subject.get(`${root_dir}\u0000${bead_id}`)
+        );
+      const parked = !direct && revise_parked[bead_id];
       const projected_discard = discardProjection(discard_operations, bead_id);
       const discard = projected_discard.operation ? projected_discard : null;
       // 서버 투영의 `exec_pins`는 exec 칩의 재료이자 칩 바인딩 판정의 재료다
@@ -4760,7 +4810,8 @@ export function buildLanes(workspaces, workspaces_state, options) {
         lane,
         // 유예 칩(`⏳`)과 `[지금 시작]`의 유일한 판정 재료 (UI-q1tg §3.3). 큐
         // 항목이 이미 갖고 있는 값을 읽기만 하고, 없으면 필드 자체가 없다.
-        ...(typeof entry.added_at === 'number'
+        ...(direct ? { direct_prerequisite: true } : {}),
+        ...(!direct && typeof entry.added_at === 'number'
           ? { added_at: entry.added_at }
           : {}),
         // 대기 행의 route 칩 재료 (UI-yrzu §5·§7.2). 서버는 이미 대기 레인
@@ -4774,12 +4825,18 @@ export function buildLanes(workspaces, workspaces_state, options) {
         // 출발 전까지 대기 행도 같은 칩을 단다 (D8) — 출발이 새 attempt를 만들면
         // 서버가 항목을 지운다.
         ...withdrawnFields(withdrawn_beads, bead_id),
-        reason: last_impl_by_bead.get(bead_id)?.restored_window_reason
-          ? restoredWindowSentence(
-              last_impl_by_bead.get(bead_id)?.restored_window_reason
+        reason: direct
+          ? directPrerequisiteSentence(
+              direct,
+              badge?.kind === 'prerequisite' ||
+                badge?.kind === 'prerequisite_foreign'
             )
-          : admissionBadge(admission, bead_id, now),
-        ...(admission[bead_id]?.stale === true
+          : last_impl_by_bead.get(bead_id)?.restored_window_reason
+            ? restoredWindowSentence(
+                last_impl_by_bead.get(bead_id)?.restored_window_reason
+              )
+            : admissionBadge(admission, bead_id, now),
+        ...(!direct && admission[bead_id]?.stale === true
           ? { rereview_required: true }
           : {}),
         seq: queue_index + 1,
@@ -4887,7 +4944,9 @@ export function buildLanes(workspaces, workspaces_state, options) {
       // 막지 못한다: 처리된 실패(✕ dismiss·supersede·done)는 실행중에서 빠지지만 레인
       // 점유는 그것을 해제로 읽지 않는다. `claimed`에는 넣어야 그 bead가 뒤의 후보 레인으로
       // 새어나가지 않는다.
-      const ghost_ids = new Set(occupied_by);
+      const ghost_ids = new Set(
+        occupied_by.filter((/** @type {string} */ id) => !direct_waits.has(id))
+      );
       /** @type {LaneItem[]} */
       const items = [];
       for (let i = 0; i < entries.length; i++) {
@@ -5534,6 +5593,9 @@ export function buildLanes(workspaces, workspaces_state, options) {
       }
       serial_head_seen.add(lane_key);
     }
+    if (item.direct_prerequisite) {
+      continue;
+    }
     const record = gate_input.admission[item.id];
     if (record?.reason === 'cpu_wait' && Number.isSafeInteger(record.at)) {
       const seconds =
@@ -6051,19 +6113,6 @@ export function buildLanes(workspaces, workspaces_state, options) {
     item.manual_only = manual_only_roots.has(item.root_dir);
   }
 
-  /** @type {Map<string, import('../../protocol.js').WaitReason[]>} */
-  const reasons_by_subject = new Map();
-  for (const workspace of list) {
-    for (const reason of workspace.wait_reasons || []) {
-      if (reason.subject.root_dir !== workspace.root_dir) {
-        continue;
-      }
-      const key = `${reason.subject.root_dir}\u0000${reason.subject.bead_id}`;
-      const reasons = reasons_by_subject.get(key) || [];
-      reasons.push(reason);
-      reasons_by_subject.set(key, reasons);
-    }
-  }
   for (const item of [
     ...model.queue,
     ...model.runnable,

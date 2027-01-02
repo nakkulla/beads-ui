@@ -129,6 +129,162 @@ export function restoredWindowSentence(reason) {
     ? (RESTORED_REASONS.get(restoredWindowReason(reason)) ?? CHECK_CONVERSATION)
     : RESTORED_WINDOW_SENTENCE;
 }
+
+const CHECK_ORIGINAL = '원래 대화에서 작업 상태를 확인해 주세요.';
+const CHECK_ISSUE = '이슈에서 선행 관계와 처리 기록을 확인해 주세요.';
+const CHECK_REGISTRATION = '원래 대화에서 승인과 등록 자료를 확인해 주세요.';
+const DIRECT_PROBLEMS = new Map([
+  ['workspace_changed', ['작업 폴더가 바뀌었습니다.', CHECK_ORIGINAL]],
+  ['approval_invalid', ['승인 기록을 확인할 수 없습니다.', CHECK_REGISTRATION]],
+  ['evidence_invalid', ['등록 자료를 확인할 수 없습니다.', CHECK_REGISTRATION]],
+  [
+    'ledger_unconfirmed',
+    ['대기 등록 기록이 일치하지 않습니다.', CHECK_REGISTRATION]
+  ],
+  [
+    'registration_failed',
+    ['대기 등록 복구에 실패했습니다.', CHECK_REGISTRATION]
+  ],
+  [
+    'release_unconfirmed',
+    ['이슈가 대기로 돌아왔는지 확인할 수 없습니다.', CHECK_ISSUE]
+  ],
+  ['edge_changed', ['선행 관계가 바뀌었습니다.', CHECK_ISSUE]],
+  ['owner_changed', ['선행 이슈의 저장소가 바뀌었습니다.', CHECK_ISSUE]],
+  [
+    'closure_unconfirmed',
+    ['선행 이슈가 정상적으로 끝났는지 확인할 수 없습니다.', CHECK_ISSUE]
+  ],
+  [
+    'landing_missing',
+    ['반영 기록이 없어 자동으로 확인할 수 없습니다.', CHECK_ISSUE]
+  ],
+  [
+    'deployment_missing',
+    ['배포 선언이 없어 자동으로 확인할 수 없습니다.', CHECK_ISSUE]
+  ],
+  ['lookup_failed', ['이슈의 처리 상태를 조회할 수 없습니다.', CHECK_ISSUE]],
+  [
+    'delivery_unknown',
+    ['재개 요청의 전달 결과를 확인하지 못했습니다.', CHECK_ORIGINAL]
+  ],
+  [
+    'claim_pending',
+    ['원래 대화의 작업 인수를 확인하지 못했습니다.', CHECK_ORIGINAL]
+  ],
+  ['claim_mismatch', ['작업 인수 기록이 일치하지 않습니다.', CHECK_ORIGINAL]],
+  ['account_changed', ['대화에 연결된 계정이 바뀌었습니다.', CHECK_ORIGINAL]],
+  [
+    'process_remains',
+    ['이전 실행의 종료를 확인하지 못했습니다.', CHECK_ORIGINAL]
+  ],
+  ['ambiguous_target', ['재개할 대화를 특정할 수 없습니다.', CHECK_ORIGINAL]],
+  ['state_changed', ['확인 중 대화 상태가 바뀌었습니다.', CHECK_ORIGINAL]],
+  ['worker_owned', ['Worker가 이미 작업을 맡고 있습니다.', CHECK_ISSUE]],
+  [
+    'request_missing',
+    ['재개 요청 기록을 찾을 수 없습니다.', CHECK_REGISTRATION]
+  ],
+  ['bad_request', ['재개 요청을 확인할 수 없습니다.', CHECK_REGISTRATION]],
+  ['conflict', ['재개 요청이 기존 기록과 다릅니다.', CHECK_REGISTRATION]],
+  [
+    'reconcile_request',
+    ['이전 요청의 결과를 확인하지 못했습니다.', CHECK_ORIGINAL]
+  ],
+  ['observe_only', ['대화에 자동으로 입력할 수 없습니다.', CHECK_ORIGINAL]],
+  ['not_confirmed', ['대화 상태를 확인할 수 없습니다.', CHECK_ORIGINAL]],
+  ['interrupted', ['재개 요청이 중단됐습니다.', CHECK_ORIGINAL]],
+  ['not_resumable', ['원래 대화를 복원할 수 없습니다.', CHECK_ORIGINAL]],
+  ['start_failed', ['새 대화를 열지 못했습니다.', CHECK_ORIGINAL]],
+  ['hub_blocked', ['대화 재개가 차단됐습니다.', CHECK_ORIGINAL]],
+  ['cancelled', ['재개 요청이 취소됐습니다.', CHECK_ORIGINAL]],
+  ['frozen', ['자동 재개가 보류됐습니다.', CHECK_ORIGINAL]]
+]);
+
+/** @param {string} code */
+export function directPrerequisiteLines(code) {
+  return (
+    DIRECT_PROBLEMS.get(code) ?? [
+      '재개 상태를 확인할 수 없습니다.',
+      CHECK_ORIGINAL
+    ]
+  );
+}
+
+const DIRECT_INPUT = new Map([
+  ['busy', '원래 대화에서 작업 중입니다.'],
+  ['user_typing', '입력 중인 글이 있습니다.'],
+  ['modal_blocked', '답을 기다리는 질문이나 확인 화면이 있습니다.'],
+  [
+    'relay_unconfirmed',
+    '원래 Telegram 대화를 확인하지 못해 입력을 보류했습니다.'
+  ],
+  ['startup_screen', '시작 화면이 닫히기를 기다립니다.'],
+  ['not_confirmed', '입력할 수 있는지 확인 중입니다.'],
+  ['interrupted', '입력이 중단되어 대화 상태를 확인 중입니다.']
+]);
+const DIRECT_WAITS = new Map([
+  ['not_closed', '선행 대기'],
+  ['not_landed', '반영 대기'],
+  ['not_deployed', '배포 대기']
+]);
+
+/**
+ * @typedef {{state: string, prerequisite_reasons: Array<{bead_id: string, code: string}>}} DirectPrerequisite
+ */
+
+/**
+ * @param {DirectPrerequisite} wait
+ * @param {boolean} [prerequisite_badge] - The badge and dependency chips already cover open issues.
+ */
+export function directPrerequisiteSentence(
+  { state, prerequisite_reasons },
+  prerequisite_badge = false
+) {
+  if (state === 'frozen') {
+    return '자동 재개 보류';
+  }
+  if (state === 'reserved' || state === 'unknown') {
+    return '재개를 요청하고 전달 결과를 확인 중입니다.';
+  }
+  if (
+    (state === 'delivered' || state === 'claiming') &&
+    !prerequisite_reasons.some(({ code }) => code === 'claim_pending')
+  ) {
+    return '재개를 요청하고 작업 인수를 확인 중입니다.';
+  }
+  if (!prerequisite_reasons.length) {
+    return prerequisite_badge ? '' : '선행 대기';
+  }
+  /** @type {Set<string>} */
+  const parts = new Set();
+  for (const [kind, label] of DIRECT_WAITS) {
+    if (kind === 'not_closed' && prerequisite_badge) {
+      continue;
+    }
+    const ids = prerequisite_reasons
+      .filter(({ code }) => code === kind)
+      .map(({ bead_id }) => bead_id);
+    if (ids.length) {
+      parts.add(`${label} · ${ids.join(', ')}`);
+    }
+  }
+  for (const { code } of prerequisite_reasons) {
+    if (DIRECT_WAITS.has(code)) {
+      continue;
+    }
+    const input = DIRECT_INPUT.get(code);
+    if (input && state === 'input') {
+      parts.add(`입력 대기 · ${input}`);
+    } else if (code === 'lookup_failed' && state === 'waiting') {
+      parts.add('선행 이슈의 처리 상태를 다시 확인 중입니다.');
+    } else {
+      parts.add(directPrerequisiteLines(code).join(' '));
+    }
+  }
+  return [...parts].join(' / ');
+}
+
 const FINISH_WINDOW_WORK = '작업 중이면 마친 뒤 이전 창을 닫아 주세요.';
 const PRIOR_WINDOW_HOLDS = new Map([
   [
