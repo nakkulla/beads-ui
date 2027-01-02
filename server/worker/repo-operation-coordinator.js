@@ -58,6 +58,7 @@ import {
   activeFollowupRecheck,
   heldForSeat,
   heldWithoutBead,
+  linkedQuickfixDeploy,
   nextExplicitManualRun,
   normalizeDeployRestart,
   reverifyAuthority,
@@ -5646,7 +5647,7 @@ export function createRepoOperationCoordinator(deps) {
    * refusal here (a moved target above all) leave the ledger untouched — a
    * later merge then finds the same content-addressed key still pending.
    *
-   * @param {{ target_base: string, target_sha: string, bead_id: string, script_path: string, script_mode: string, script_blob_sha: string }} input
+   * @param {{ target_base: string, target_sha: string, bead_id: string, script_path: string, script_mode: string, script_blob_sha: string, before_effect?: () => Promise<boolean> }} input
    */
   async function prepareJob(input) {
     const release = await deps.locks.repoOperationLock(deps.repo);
@@ -5658,7 +5659,7 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
-   * @param {{ target_base: string, target_sha: string, bead_id: string, script_path: string, script_mode: string, script_blob_sha: string, force_request?: string }} input
+   * @param {{ target_base: string, target_sha: string, bead_id: string, script_path: string, script_mode: string, script_blob_sha: string, force_request?: string, before_effect?: () => Promise<boolean> }} input
    */
   async function prepareJobLocked(input) {
     const workspace = deps.workspace;
@@ -5704,12 +5705,18 @@ export function createRepoOperationCoordinator(deps) {
     ) {
       return { ok: false, code: 'repo_operation_busy' };
     }
+    if (input.before_effect && !(await input.before_effect())) {
+      return { ok: false, code: 'repo_operation_busy' };
+    }
     const aligned = await alignJobWorktree(target_sha, timeout_ms);
     if (!aligned.ok || typeof aligned.path !== 'string') {
       return {
         ok: false,
         code: aligned.code || 'repo_ops_worktree_align_failed'
       };
+    }
+    if (input.before_effect && !(await input.before_effect())) {
+      return { ok: false, code: 'repo_operation_busy' };
     }
     const operation_id = jobOperationId({
       target_sha,
@@ -5745,7 +5752,7 @@ export function createRepoOperationCoordinator(deps) {
    * Phase 2 of a job run: re-align and spawn the record {@link prepareJob}
    * wrote and the caller's ledger now names.
    *
-   * @param {{ operation_id: string }} input
+   * @param {{ operation_id: string, before_effect?: () => Promise<boolean> }} input
    */
   async function launchJob(input) {
     const release = await deps.locks.repoOperationLock(deps.repo);
@@ -5760,6 +5767,7 @@ export function createRepoOperationCoordinator(deps) {
         return { ok: true, operation_id: input.operation_id, adopted: true };
       }
       return await launchRecordedJob(workspace, input.operation_id, operation, {
+        before_effect: input.before_effect,
         retry: operation.state === 'retry_pending'
       });
     } finally {
@@ -5775,7 +5783,7 @@ export function createRepoOperationCoordinator(deps) {
    * @param {string} workspace
    * @param {string} operation_id
    * @param {any} operation
-   * @param {{ retry?: boolean }} plan
+   * @param {{ retry?: boolean, before_effect?: () => Promise<boolean> }} plan
    */
   async function launchRecordedJob(workspace, operation_id, operation, plan) {
     const target_sha = operation.target_sha;
@@ -5815,6 +5823,10 @@ export function createRepoOperationCoordinator(deps) {
       target_sha,
       timeout_ms,
       async (aligned_path) => {
+        if (plan.before_effect && !(await plan.before_effect())) {
+          spawned = await refuse('repo_operation_busy');
+          return;
+        }
         spawned = await spawnRecorded(workspace, operation_id, operation, {
           script_path: path.join(aligned_path, operation.script_path),
           cwd: aligned_path,
@@ -8088,13 +8100,84 @@ export function createRepoOperationCoordinator(deps) {
   /**
    * @param {string} requested_id - Resolved to its retry chain's tip
    * (UI-btsr §3.3); the evidence names the record it actually read.
-   * @param {{ target_base: string, merged_sha: string, bead_id?: string, link_bead_id?: string, proven_only?: boolean }} subject
+   * @param {{ target_base: string, merged_sha: string, bead_id?: string, link_bead_id?: string, proven_only?: boolean, covering_operation_id?: string }} subject
    * - `link_bead_id` names whose cleanup asks where `bead_id` would also bind
    * the subject. `proven_only` reads real runs alone, past a result a person
    * forced for this Bead (worker-force-api §3).
    */
   async function deploymentEvidence(requested_id, subject) {
     const operations = deps.store.snapshot(deps.workspace).repo_operations;
+    if (subject.covering_operation_id !== undefined) {
+      const binding = {
+        repo: deps.repo,
+        bead_id: subject.bead_id ?? '',
+        target_base: subject.target_base,
+        merged_sha: subject.merged_sha.toLowerCase()
+      };
+      const link = linkedQuickfixDeploy(operations, requested_id, binding);
+      if (
+        !link ||
+        link.success_id !== subject.covering_operation_id ||
+        !link.success.target_sha
+      ) {
+        return { state: 'failed', code: 'repo_operation_link_changed' };
+      }
+      const mismatch = {
+        state: 'failed',
+        code: 'repo_operation_subject_not_contained'
+      };
+      const refs = new Set([binding.merged_sha]);
+      for (const record of link.chain.values()) {
+        if (record.target_sha && record.target_sha !== binding.merged_sha) {
+          const contained = await ancestryStatus(
+            binding.merged_sha,
+            record.target_sha
+          );
+          if (contained === 'unknown') {
+            throw new Error('repo_operation_ancestry_unobservable');
+          }
+          if (contained !== 'ancestor') {
+            return mismatch;
+          }
+        }
+        for (const ref of coverageRefsOf(record)) {
+          refs.add(ref);
+        }
+      }
+      for (const ref of refs) {
+        if (ref === link.success.target_sha) {
+          continue;
+        }
+        const contained = await ancestryStatus(ref, link.success.target_sha);
+        if (contained === 'unknown') {
+          throw new Error('repo_operation_ancestry_unobservable');
+        }
+        if (contained !== 'ancestor') {
+          return mismatch;
+        }
+      }
+      const tip = operations[link.tip_id];
+      if (tip.covered_by && !(await deliveredBy(tip, link.success))) {
+        return { state: 'unknown', code: 'deployment_unconfirmed' };
+      }
+      if (
+        !isDeepStrictEqual(
+          link,
+          linkedQuickfixDeploy(
+            deps.store.snapshot(deps.workspace).repo_operations,
+            requested_id,
+            binding
+          )
+        )
+      ) {
+        return { state: 'unknown', code: 'repo_operation_link_changed' };
+      }
+      return {
+        state: 'succeeded',
+        operation_id: link.success_id,
+        covered_operation_id: link.tip_id
+      };
+    }
     const operation_id = retryTipOf(operations, requested_id);
     const operation = operations[operation_id];
     const request = operations[requested_id];

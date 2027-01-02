@@ -569,6 +569,7 @@ describe('interactive session persistence', () => {
           ],
           effective_base_sha: 'b'.repeat(40),
           target_base: 'main',
+          target_sha: 'b'.repeat(40),
           script_mode: '100755',
           script_blob_sha: 'c'.repeat(40),
           ...(retry && operation_id === 'dep-cover'
@@ -599,6 +600,92 @@ describe('interactive session persistence', () => {
       });
       return store;
     }
+
+    test('persists the linked success and original subject wait together across restart', () => {
+      const store = seedCoveredDeploy(0, false);
+      store.claimCoverageResume(WS, 'dep-fail', 'UI-1');
+      const before =
+        store.snapshot(WS).repo_operations['dep-fail'].coverage_resumed;
+      const reservation = {
+        attempt_id: 'landing',
+        bead_id: 'UI-1',
+        repo: WS,
+        target_base: 'main',
+        failure_id: 'dep-fail',
+        tip_id: 'dep-fail',
+        success_id: 'dep-cover',
+        merged_sha: 'a'.repeat(40),
+        state: /** @type {const} */ ('reserved'),
+        rejections: 1,
+        ordinal: 2,
+        manual: null
+      };
+      store.appendAttempt(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        attempt: {
+          attempt_id: reservation.attempt_id,
+          bead_id: reservation.bead_id,
+          repo: WS,
+          target_base: 'main',
+          status: 'failed',
+          quickfix_lane: true,
+          quickfix_coverage: reservation,
+          quickfix_landing: {
+            head_sha: reservation.merged_sha,
+            cursor: 'repo_operations',
+            reason: 'script_failed',
+            deploy_operation_id: 'dep-fail'
+          }
+        }
+      });
+      const restarted = createQueueStore();
+      const reserved = restarted.load(WS);
+
+      const adopted = restarted.adoptQuickfixCoverage(WS, reservation);
+      const duplicate = restarted.adoptQuickfixCoverage(WS, reservation);
+      const after = createQueueStore().load(WS);
+
+      expect([adopted.ok, duplicate.ok]).toEqual([true, false]);
+      expect(after.revision).toBe(reserved.revision + 1);
+      expect(after.attempts.landing).toMatchObject({
+        status: 'waiting',
+        cause: 'landing_deploy_wait',
+        quickfix_coverage: { ...reservation, state: 'adopted' },
+        quickfix_landing: {
+          cursor: 'post_merge_jobs',
+          reason: null,
+          head_sha: reservation.merged_sha,
+          deploy_wait: {
+            operation_id: 'dep-cover',
+            state: 'succeeded',
+            merged_sha: reservation.merged_sha
+          }
+        }
+      });
+      expect(after.repo_operations['dep-fail'].coverage_resumed).toEqual(
+        before
+      );
+    });
+
+    test('keeps malformed coverage budgets distinct from unused failures on reload', () => {
+      const store = seedCoveredDeploy(0, false);
+      store.appendAttempt(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        attempt: {
+          attempt_id: 'invalid',
+          bead_id: 'UI-1',
+          status: 'failed',
+          quickfix_coverage: /** @type {any} */ ({
+            state: 'reserved',
+            rejections: -1
+          })
+        }
+      });
+
+      const reloaded = createQueueStore().load(WS);
+
+      expect(reloaded.attempts.invalid.quickfix_coverage).toBeNull();
+    });
 
     test('spends a subject resume of a covered failed deploy only once', () => {
       const store = seedCoveredDeploy(0, false);

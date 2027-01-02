@@ -2846,6 +2846,134 @@ describe('RepoOperation coordinator', () => {
     });
   });
 
+  /** @param {Record<string,boolean|'error'>} [ancestry] */
+  function linkedDeploys(ancestry = {}) {
+    const made = coordinatorFor({ gitRun: gitWithAncestry(ancestry) });
+    const { store } = made;
+    const subject = {
+      bead_id: 'UI-1',
+      merged_sha: HEAD,
+      target_base: 'main',
+      covering_operation_id: 'linked',
+      proven_only: true
+    };
+    for (const [operation_id, target_sha, exit_code] of /** @type {const} */ ([
+      ['first', ADVANCED_HEAD, 0],
+      ['failure', HEAD, 1],
+      ['tip', HEAD, 1],
+      ['linked', TARGET, 0]
+    ])) {
+      const { queue } = store.ensureRepoOperation(root, {
+        operation_id,
+        repo_id: root,
+        kind: 'deploy',
+        target_sha,
+        subjects: [{ bead_id: 'UI-1', merged_sha: HEAD }],
+        effective_base_sha: BASE,
+        target_base: 'main',
+        script_mode: '100755',
+        script_blob_sha: '5'.repeat(40),
+        ...(operation_id === 'tip' ? { retry_of: 'failure' } : {})
+      });
+      store.settleRepoOperation(root, {
+        operation_id,
+        attempt_id: queue.repo_operations[operation_id].attempt_id,
+        exit_code,
+        signal: null
+      });
+    }
+    store.supersedeRepoOperation(root, {
+      operation_id: 'failure',
+      successor_id: 'tip'
+    });
+    store.supersedeRepoOperation(root, {
+      operation_id: 'tip',
+      successor_id: 'linked'
+    });
+    return { ...made, subject };
+  }
+
+  test('reads only the linked success at the failed retry tip', async () => {
+    const { coordinator, subject } = linkedDeploys();
+
+    const evidence = await coordinator.deploymentEvidence('failure', subject);
+
+    expect(evidence).toMatchObject({
+      state: 'succeeded',
+      operation_id: 'linked',
+      covered_operation_id: 'tip'
+    });
+  });
+
+  test.each([
+    [
+      'wrong commit',
+      'failure',
+      { subjects: [{ bead_id: 'UI-1', merged_sha: BASE }] }
+    ],
+    ['wrong branch', 'linked', { target_base: 'release' }],
+    ['different repo', 'linked', { repo_id: 'other' }],
+    [
+      'partial PR only',
+      'tip',
+      {
+        superseded_by: null,
+        subject_coverage: { 'UI-1': { operation_id: 'linked' } }
+      }
+    ],
+    ['patched success', 'linked', { patched: { request_id: 'forced', at: 1 } }],
+    ['forced skip', 'linked', { forced: { action: 'skip' } }],
+    ['cancelled', 'linked', { state: 'cancelled' }],
+    ['held', 'linked', { execution_hold: 'deployment_unconfirmed' }],
+    ['dismissed', 'tip', { dismissed: { at: 1, by: 'person' } }],
+    ['cycle', 'failure', { retry_of: 'tip' }],
+    ['fork', 'first', { retry_of: 'failure' }],
+    ['broken link', 'tip', { superseded_by: 'absent' }],
+    ['own retry', 'linked', { retry_of: 'tip' }]
+  ])('rejects a linked deployment with %s', async (_label, id, patch) => {
+    const { coordinator, subject, store } = linkedDeploys();
+    const snapshot = structuredClone(store.snapshot(root));
+    Object.assign(snapshot.repo_operations[String(id)], patch);
+    vi.spyOn(store, 'snapshot').mockReturnValue(snapshot);
+
+    const evidence = await coordinator.deploymentEvidence('failure', subject);
+
+    expect(evidence.state).not.toBe('succeeded');
+  });
+
+  test('keeps an unreadable linked ancestry unknown despite an earlier success', async () => {
+    const { coordinator, subject } = linkedDeploys({
+      [`${HEAD}->${TARGET}`]: 'error'
+    });
+
+    const reading = coordinator.deploymentEvidence('failure', subject);
+
+    await expect(reading).rejects.toThrow(
+      'repo_operation_ancestry_unobservable'
+    );
+  });
+
+  test('uses a real manual execution when it covers the whole failure', async () => {
+    const { coordinator, subject, store } = linkedDeploys();
+    const snapshot = structuredClone(store.snapshot(root));
+    Object.assign(snapshot.repo_operations.linked, {
+      source: 'manual',
+      manual_request: 'requested',
+      log_path: 'deploy.log',
+      started_at: 100,
+      finished_at: 200,
+      exit_code: 0
+    });
+    vi.spyOn(store, 'snapshot').mockReturnValue(snapshot);
+
+    const evidence = await coordinator.deploymentEvidence('failure', subject);
+
+    expect(evidence).toMatchObject({
+      state: 'succeeded',
+      operation_id: 'linked'
+    });
+  });
+
   test('returns the terminal deploy failure log path', async () => {
     const { store, coordinator } = coordinatorFor({
       gitRun: vi.fn(async () => ({ code: 1, stdout: '', stderr: '' }))

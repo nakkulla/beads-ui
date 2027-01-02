@@ -220,6 +220,13 @@ function pinnedStop(run) {
  * @returns {Promise<'applied'|'started'>}
  */
 async function continueAttempt(ctx, run, attempt_id) {
+  if (
+    run.record.steps.some(
+      (step) => step.result === 'ok' && step.data?.covered === true
+    )
+  ) {
+    return 'applied';
+  }
   if (await startedBefore(ctx, run)) {
     return 'started';
   }
@@ -270,6 +277,25 @@ async function continueAttempt(ctx, run, attempt_id) {
     await returnToQuestion(ctx, run, current, question);
     run.note('답하지 않은 질문으로 돌아갔습니다');
     return 'applied';
+  }
+  if (ctx.request.action === 'resume' && current.quickfix_lane) {
+    const covered = ctx.att?.scheduler?.coveredQuickfix?.(
+      ctx.workspace,
+      current.attempt_id,
+      ctx.request.digest
+    );
+    // A linked success that does not contain this commit is none. The stop
+    // goes on below as it did before the link was read.
+    const result = covered && (await covered);
+    if (result && (result.ok || !result.uncovered)) {
+      await run.step(`continue:landing ${bead_id}`, () => {
+        if (!result.ok) {
+          throw new ForceFailure(result.reason);
+        }
+        return { data: { covered: true } };
+      });
+      return 'applied';
+    }
   }
   if (current.status === 'running' || current.status === 'pending') {
     run.note('이미 실행 중입니다');

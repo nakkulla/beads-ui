@@ -219,7 +219,7 @@ function isHygieneBead(issue) {
  */
 
 /**
- * @typedef {{ attempt_id: string, bead_id: string, target_base: string, job_retry?: boolean, automatic_retry?: boolean, confirmed_push?: import('./hub-delivery.js').ConfirmedPush, observe_current?: () => boolean }} QuickfixLandingInput
+ * @typedef {{ attempt_id: string, bead_id: string, target_base: string, job_retry?: boolean, automatic_retry?: boolean, confirmed_push?: import('./hub-delivery.js').ConfirmedPush, observe_current?: () => boolean, before_effect?: () => Promise<boolean> }} QuickfixLandingInput
  * @typedef {{ ok: true, pending?: true }|{ ok: false, reason: string, step: string|null, incident?: string, detail?: any }} QuickfixLandingResult
  */
 
@@ -287,7 +287,7 @@ function cleanupBackupReceipt(value) {
  *     deploymentEvidence?: (operation_id: string, subject: any) => Promise<any>,
  *     eligibleJobHead?: (input: { target_base: string, merge_sha: string }) => Promise<string|null>,
  *     prepareJob?: (input: any) => Promise<any>,
- *     launchJob?: (input: { operation_id: string }) => Promise<any>,
+ *     launchJob?: (input: { operation_id: string, before_effect?: () => Promise<boolean> }) => Promise<any>,
  *     reconcileJob?: (operation_id: string) => Promise<any>,
  *     waitForJobTerminal?: (operation_id: string, input?: any) => Promise<any>
  *   }|null,
@@ -318,13 +318,26 @@ export function createQuickfixLanding(deps) {
   // The `post_merge_jobs` step is the SAME runner the PR cleanup uses
   // (UI-1eag §3.1): this landing only hands it the receipt-bound head, the
   // person's retry authority and its own failure record.
-  const post_merge_jobs = createPostMergeJobRunner({
-    workspace,
-    repo,
-    store: deps.store,
-    gitRun: deps.gitRun,
-    repoOperations: repo_operations
-  });
+  /** @param {QuickfixLandingInput['before_effect']} before_effect */
+  function jobsFor(before_effect) {
+    const { prepareJob, launchJob } = repo_operations || {};
+    return createPostMergeJobRunner({
+      workspace,
+      repo,
+      store: deps.store,
+      gitRun: deps.gitRun,
+      repoOperations:
+        before_effect && prepareJob && launchJob
+          ? {
+              ...repo_operations,
+              prepareJob: (/** @type {any} */ input) =>
+                prepareJob({ ...input, before_effect }),
+              launchJob: (/** @type {{ operation_id:string }} */ input) =>
+                launchJob({ ...input, before_effect })
+            }
+          : repo_operations
+    });
+  }
 
   /**
    * Announce only a newly durable terminal success. The notifier is no-throw by
@@ -832,8 +845,8 @@ export function createQuickfixLanding(deps) {
    * confirming readback — an unconfirmed write is a record failure, not a
    * landing.
    *
-   * @param {{ attempt_id: string, bead_id: string, target_base: string, expected_sha?:string }} input
-   * @returns {Promise<{ ok: true, receipt_sha: string }|{ ok: false, reason: QuickfixLandingReason }>}
+   * @param {{ attempt_id: string, bead_id: string, target_base: string, expected_sha?:string, before_effect?: () => Promise<boolean> }} input
+   * @returns {Promise<{ ok: true, receipt_sha: string }|{ ok: false, reason: QuickfixLandingReason }|null>}
    */
   async function proveDelivery(input) {
     const { attempt_id, bead_id, target_base } = input;
@@ -877,6 +890,9 @@ export function createQuickfixLanding(deps) {
         ok: false,
         reason: 'delivery_unproven:impl_review_sha_mismatch'
       };
+    }
+    if (input.before_effect && !(await input.before_effect())) {
+      return null;
     }
     try {
       await deps.bd.setStatus(bead_id, 'resolved');
@@ -1016,9 +1032,10 @@ export function createQuickfixLanding(deps) {
    *
    * @param {string} bead_id
    * @param {string} base_sha
-   * @returns {Promise<{ ok: true, backup: CleanupBackupReceipt|null, worktree_removed: boolean }|{ ok: false, reason: QuickfixLandingReason, detail?: { manager_reason: string|null, worktree_removed: boolean, branch_removed: boolean, backup?: CleanupBackupReceipt }, backup: CleanupBackupReceipt|null, worktree_removed: boolean }>}
+   * @param {QuickfixLandingInput} input
+   * @returns {Promise<{ ok: true, backup: CleanupBackupReceipt|null, worktree_removed: boolean }|{ ok: false, reason: QuickfixLandingReason, detail?: { manager_reason: string|null, worktree_removed: boolean, branch_removed: boolean, backup?: CleanupBackupReceipt }, backup: CleanupBackupReceipt|null, worktree_removed: boolean }|null>}
    */
-  async function cleanupBranch(bead_id, base_sha) {
+  async function cleanupBranch(bead_id, base_sha, input) {
     const branch = branchForBead(bead_id);
     try {
       const head = await deps.gitRun(
@@ -1032,6 +1049,12 @@ export function createQuickfixLanding(deps) {
           backup: null,
           worktree_removed: false
         };
+      }
+      if (
+        (input.before_effect && !(await input.before_effect())) ||
+        input.observe_current?.() === false
+      ) {
+        return null;
       }
       const removed = await deps.worktree.removeCompleted({
         repo,
@@ -1278,16 +1301,57 @@ export function createQuickfixLanding(deps) {
    *
    * @param {string} bead_id
    * @param {string|null} head_sha
-   * @returns {Promise<{ ok: boolean, wrote: boolean }>}
+   * @param {QuickfixLandingInput} input
+   * @returns {Promise<{ ok: boolean, wrote: boolean }|null>}
    */
-  async function closeBead(bead_id, head_sha) {
+  async function closeBead(bead_id, head_sha, input) {
     let wrote = false;
     try {
-      await closeAfterLanding(deps.bd, bead_id, 'landed', head_sha);
+      // The dependency read in closeAfterLanding can outlive a window claim.
+      let blocked = false;
+      /** @param {() => Promise<void>} write */
+      const guarded = async (write) => {
+        if (
+          (input.before_effect && !(await input.before_effect())) ||
+          input.observe_current?.() === false
+        ) {
+          blocked = true;
+          return;
+        }
+        await write();
+      };
+      const bd = deps.bd;
+      const closeForced = bd.closeForced?.bind(bd);
+      await closeAfterLanding(
+        {
+          listDeps: bd.listDeps?.bind(bd),
+          setStatus: (id, status) => guarded(() => bd.setStatus(id, status)),
+          closeForced: closeForced
+            ? (id, reason) => guarded(() => closeForced(id, reason))
+            : undefined
+        },
+        bead_id,
+        'landed',
+        head_sha
+      );
+      if (blocked) {
+        return null;
+      }
       wrote = true;
       return { ok: (await deps.bd.readStatus(bead_id)) === 'closed', wrote };
     } catch (err) {
       log('quick_fix bd close failed for %s: %o', bead_id, err);
+      if (input.before_effect) {
+        // A lost reply can follow a successful close. Leave parent_close
+        // intact until a read can distinguish it from a refused write.
+        try {
+          if ((await deps.bd.readStatus(bead_id)) === 'closed') {
+            return { ok: true, wrote: true };
+          }
+        } catch {
+          return null;
+        }
+      }
       return { ok: false, wrote };
     }
   }
@@ -1344,7 +1408,14 @@ export function createQuickfixLanding(deps) {
     }
     let residue;
     try {
-      residue = await cleanupBranch(bead_id, fetched.sha);
+      residue = await cleanupBranch(bead_id, fetched.sha, {
+        attempt_id,
+        bead_id,
+        target_base
+      });
+      if (!residue) {
+        throw new Error('no-change cleanup unavailable');
+      }
     } catch (err) {
       log(
         'quick_fix no-change residue removal failed for %s: %o',
@@ -1434,6 +1505,16 @@ export function createQuickfixLanding(deps) {
    */
   async function settle(input) {
     const { attempt_id, bead_id, target_base } = input;
+    const pending = {
+      ok: /** @type {const} */ (true),
+      pending: /** @type {const} */ (true)
+    };
+    if (
+      (input.before_effect && !(await input.before_effect())) ||
+      input.observe_current?.() === false
+    ) {
+      return pending;
+    }
     const snapshot = /** @type {any} */ (deps.store.snapshot(workspace));
     /** @type {Attempt|undefined} */
     const attempt = snapshot.attempts?.[attempt_id];
@@ -1701,6 +1782,12 @@ export function createQuickfixLanding(deps) {
       durable_head_sha !== null &&
       /^[0-9a-f]{40}$/i.test(durable_head_sha)
     ) {
+      if (
+        (input.before_effect && !(await input.before_effect())) ||
+        input.observe_current?.() === false
+      ) {
+        return pending;
+      }
       const moved = deps.store.moveToDone(workspace, {
         bead_id,
         attempt_id,
@@ -1728,7 +1815,7 @@ export function createQuickfixLanding(deps) {
     }
     if (status === 'closed') {
       const no_change_kind = noChangeCloseKind(issue.close_reason);
-      if (no_change_kind === null) {
+      if (no_change_kind === null || input.before_effect) {
         return fail(
           attempt_id,
           'premature_close',
@@ -1770,8 +1857,14 @@ export function createQuickfixLanding(deps) {
         attempt_id,
         bead_id,
         target_base,
-        expected_sha: input.confirmed_push?.sha
+        expected_sha:
+          input.confirmed_push?.sha ??
+          (input.before_effect ? (durable_head_sha ?? undefined) : undefined),
+        before_effect: input.before_effect
       });
+      if (!proven) {
+        return pending;
+      }
       if (!proven.ok) {
         return fail(
           attempt_id,
@@ -2143,25 +2236,29 @@ export function createQuickfixLanding(deps) {
 
     // A foreign landing never runs jobs: the rig Worker owns neither the
     // target's deploy worktree nor its ledger (UI-1eag §3.1, UI-k467 §3.6).
-    if (input.observe_current?.() === false) {
-      return { ok: true, pending: true };
+    if (
+      (input.before_effect && !(await input.before_effect())) ||
+      input.observe_current?.() === false
+    ) {
+      return pending;
     }
     if (!foreign && !jobs_done) {
-      if (!skipped || durable_cursor !== 'post_merge_jobs' || resumes_failure) {
+      if (
+        (!skipped && !input.before_effect) ||
+        durable_cursor !== 'post_merge_jobs' ||
+        resumes_failure
+      ) {
         markStep(attempt_id, 'post_merge_jobs', head_sha, landing_extra, bound);
       }
       // The next deployment can already own the execution slot. No job was
       // admitted on a busy refusal. Leave the same wait for the next pass.
-      const observe_job = skipped && attempt?.status === 'waiting';
-      const pending_job = {
-        ok: /** @type {const} */ (true),
-        pending: /** @type {const} */ (true)
-      };
+      const observe_job =
+        (skipped || !!input.before_effect) && attempt?.status === 'waiting';
       // The job step's merge SHA is the receipt-bound landed head — the same
       // SHA the deploy above was asked for. It is never written to the row.
       let jobs;
       try {
-        jobs = await post_merge_jobs.run({
+        jobs = await jobsFor(input.before_effect).run({
           bead_id,
           merge_sha: head_sha,
           job_retry,
@@ -2174,7 +2271,7 @@ export function createQuickfixLanding(deps) {
           // so the job's failure line and the landing's are one 경위 line.
           onFailure: (reason, evidence) =>
             observe_job && reason === 'repo_operation_busy'
-              ? pending_job
+              ? pending
               : fail(
                   attempt_id,
                   reason,
@@ -2192,7 +2289,7 @@ export function createQuickfixLanding(deps) {
           // The job ledger owns its existing pending and retry rules.
           onPending: () =>
             observe_job
-              ? pending_job
+              ? pending
               : fail(
                   attempt_id,
                   'repo_operation_pending',
@@ -2221,12 +2318,17 @@ export function createQuickfixLanding(deps) {
       }
     }
 
-    if (input.observe_current?.() === false) {
-      return { ok: true, pending: true };
-    }
     if (!cleanup_done) {
-      markStep(attempt_id, 'branch_cleanup', head_sha, landing_extra, bound);
-      const cleaned = await cleanupBranch(bead_id, fetched.sha);
+      if (input.observe_current?.() === false) {
+        return pending;
+      }
+      if (!jobs_done || resumes_failure) {
+        markStep(attempt_id, 'branch_cleanup', head_sha, landing_extra, bound);
+      }
+      const cleaned = await cleanupBranch(bead_id, fetched.sha, input);
+      if (!cleaned) {
+        return pending;
+      }
       recordCleanupBackup(attempt_id, cleaned);
       if (!cleaned.ok) {
         return fail(
@@ -2248,13 +2350,33 @@ export function createQuickfixLanding(deps) {
       }
     }
 
-    if (input.observe_current?.() === false) {
-      return { ok: true, pending: true };
+    if (!cleanup_done || resumes_failure) {
+      // A completed removal is a fact even when a window becomes busy
+      // during it. Only advance the original, still-bound wait.
+      if (input.observe_current?.() === false) {
+        const latest = /** @type {any} */ (deps.store.snapshot(workspace))
+          .attempts?.[attempt_id];
+        if (
+          input.before_effect &&
+          latest?.status === 'waiting' &&
+          latest.bead_id === bead_id &&
+          latest.quickfix_landing?.cursor === 'branch_cleanup' &&
+          latest.quickfix_landing.head_sha === head_sha &&
+          latest.quickfix_landing.deploy_wait?.operation_id ===
+            saved_wait?.operation_id
+        ) {
+          markStep(attempt_id, 'parent_close', head_sha, landing_extra, bound);
+        }
+        return pending;
+      }
+      markStep(attempt_id, 'parent_close', head_sha, landing_extra, bound);
     }
-    markStep(attempt_id, 'parent_close', head_sha, landing_extra, bound);
-    const closed = await closeBead(bead_id, head_sha);
+    const closed = await closeBead(bead_id, head_sha, input);
+    if (!closed) {
+      return pending;
+    }
     if (!closed.ok) {
-      if (closed.wrote) {
+      if (closed.wrote && !input.before_effect) {
         await restoreResolved(bead_id);
       }
       return fail(
@@ -2267,6 +2389,12 @@ export function createQuickfixLanding(deps) {
       );
     }
 
+    if (
+      (input.before_effect && !(await input.before_effect())) ||
+      input.observe_current?.() === false
+    ) {
+      return pending;
+    }
     const moved = deps.store.moveToDone(workspace, {
       bead_id,
       attempt_id,
@@ -2376,5 +2504,10 @@ export function createQuickfixLanding(deps) {
       ? sha
       : null;
   }
-  return { settle, observeFailureFacts, observeDelivery };
+  return {
+    settle,
+    observeFailureFacts,
+    observeDelivery,
+    deploymentEvidence: repo_operations?.deploymentEvidence
+  };
 }

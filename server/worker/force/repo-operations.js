@@ -101,6 +101,20 @@ export async function continueLanding(ctx, run, attempt) {
     }
     if (ctx.guard) {
       ctx.guard.begin();
+      // The confirmed answer can race a successful deployment. Adopt it
+      // before registering a request that could authorize a fresh run.
+      const covered = scheduler.coveredQuickfix?.(
+        ctx.workspace,
+        attempt_id,
+        ctx.request.digest
+      );
+      const adopted = covered && (await covered);
+      if (adopted?.ok) {
+        return { data: { running: false } };
+      }
+      if (adopted && !adopted.uncovered) {
+        throw new ForceFailure(adopted.reason);
+      }
       // The landing starts its own deployment, which has to name this request.
       ctx.att.landingRequests?.set(bead_id, ctx.request.request_id);
     }
