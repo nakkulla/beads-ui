@@ -118,6 +118,28 @@ export function createExternalPrStore(options = {}) {
 
   return {
     /**
+     * Accept one confirmed origin PR without replacing unrelated rows.
+     *
+     * @param {string} workspace
+     * @param {{bead_id:string,pr_url:string,pr_number:number}} input
+     */
+    accept(workspace, input) {
+      const lane = laneFor(workspace);
+      if (lane.has(input.bead_id)) {
+        return false;
+      }
+      lane.set(input.bead_id, {
+        ...input,
+        added_at: now(),
+        repo_slug: prRepoSlugFromUrl(input.pr_url),
+        foreign: false,
+        receipt_key: null,
+        receipt_check: null
+      });
+      return true;
+    },
+
+    /**
      * Replace a workspace's registry with the rows a scan just produced. The
      * whole set is replaced (not merged): a bead that left `resolved`, lost its
      * `pr_url`, or was closed must DISAPPEAR, and only a full replace can

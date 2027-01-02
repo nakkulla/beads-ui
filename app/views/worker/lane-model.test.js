@@ -3452,6 +3452,23 @@ describe('monitor 대기 attempt 투영 (UI-5ym8 §3.1·§3.3·§6)', () => {
     );
   });
 
+  test('late delivery carries the latest deferral into the shared card', () => {
+    const retry = {
+      cause: 'network',
+      attempts: 1,
+      max: 3,
+      next_at: 3000,
+      deferred_reason: 'provider_gate'
+    };
+
+    const map = activeByBead(
+      { a: { attempt_id: 'a', bead_id: 'B', status: 'retry_wait', retry } },
+      new Map()
+    );
+
+    expect(map.get('B')?.retry).toEqual(retry);
+  });
+
   test('projects a retry_wait attempt with its backoff facts', () => {
     const map = activeByBead(
       {

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { liveRetry } from './queue-hold.js';
 
 /**
  * @typedef {import('../../app/protocol.js').LaunchFeedback} LaunchFeedback
@@ -222,7 +223,7 @@ export function createLaunchFeedback(notify) {
           ? active !== value.attempt_id
           : value.stage === 'launched' ||
             (value.operation === 'retry'
-              ? !retry || retry.status !== 'retry_wait'
+              ? !retry || retry.status !== 'retry_wait' || !!retry.late_delivery
               : !waiting.has(id))
       ) {
         entries.delete(id);
@@ -231,11 +232,15 @@ export function createLaunchFeedback(notify) {
         value.stage === 'waiting' &&
         value.reason
       ) {
-        const next_check_at = queue.lineages?.find(
-          (entry) => entry.bead_id === id
-        )?.next_at;
-        if (typeof next_check_at === 'number' && next_check_at > 0) {
-          row.value = { ...value, next_check_at };
+        const rung = liveRetry(queue, retry);
+        if (!rung || rung.next_at === null) {
+          entries.delete(id);
+        } else {
+          row.value = {
+            ...value,
+            next_check_at: rung.next_at,
+            reason: rung.deferred_reason ?? value.reason
+          };
         }
       }
     }

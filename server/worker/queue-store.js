@@ -147,6 +147,7 @@
  * ever holds are `pending`/`running`/`done`/`failed`.
  * @property {string|null} workflow_mode_prior - workflow_mode value snapshotted before launch (null=was unset).
  * @property {string|null} target_base - Merge target base at dispatch.
+ * @property {LateDelivery} [late_delivery]
  * @property {QuickfixCoverage|null} [quickfix_coverage] - A malformed record
  * stays null, distinct from a failure never considered for adoption.
  * @property {number|null} finished_at - Epoch ms the attempt terminated.
@@ -1761,6 +1762,7 @@ import {
   isWithdrawnAttempt
 } from '../../app/utils/active-attempts.js';
 import {
+  DELIVERY_REASONS,
   SEAT_WAIT_EXPIRED,
   restoredWindowReason
 } from '../../app/utils/failure-sentences.js';
@@ -1873,6 +1875,7 @@ import {
 } from './queue-actions.js';
 import {
   RETRY_MAX,
+  liveRetry,
   normalizeRetryState,
   reduceRetryState
 } from './queue-hold.js';
@@ -7240,7 +7243,10 @@ export function makeAttempt(fields) {
           result_unconfirmed_notified:
             fields.result_unconfirmed_notified === true
         }
-      : {}),
+      : fields.status === 'retry_wait' &&
+          fields.result_unconfirmed_notified === true
+        ? { result_unconfirmed_notified: true }
+        : {}),
     ...(fields.transport === 'hub' &&
     fields.status === 'running' &&
     typeof fields.background_wait_since === 'number'
@@ -7577,6 +7583,9 @@ export function makeAttempt(fields) {
           )
         : null,
     quickfix_landing: normalizeQuickfixLanding(fields.quickfix_landing),
+    ...(validLateDelivery(fields.late_delivery, fields)
+      ? { late_delivery: fields.late_delivery }
+      : {}),
     ...(Object.hasOwn(fields, 'quickfix_coverage')
       ? {
           quickfix_coverage: normalizeQuickfixCoverage(fields.quickfix_coverage)
@@ -9384,6 +9393,36 @@ export function providerAutoResumeCapped(attempts, attempt) {
 }
 
 /**
+ * @typedef {{kind:'push'|'pr',state:'adopted'|'check',origin_attempt_id:string,attempts:number,target:string|null,head?:string,at:number,reason:string|null,notified:boolean,request_id?:string}} LateDelivery
+ */
+
+/** @param {LateDelivery|undefined} record
+ * @param {Partial<Attempt>} attempt
+ * @returns {record is LateDelivery}
+ */
+function validLateDelivery(record, attempt) {
+  return (
+    !!record &&
+    !!attempt.retry &&
+    record.origin_attempt_id ===
+      (attempt.retry.origin_attempt_id ?? attempt.attempt_id) &&
+    record.attempts === attempt.retry.attempts &&
+    ['push', 'pr'].includes(record.kind) &&
+    ['adopted', 'check'].includes(record.state) &&
+    Number.isFinite(record.at) &&
+    typeof record.notified === 'boolean' &&
+    (record.reason === null ||
+      (typeof record.reason === 'string' &&
+        Object.hasOwn(DELIVERY_REASONS, record.reason))) &&
+    (record.target === null || typeof record.target === 'string') &&
+    (record.state === 'check' ||
+      (record.kind === 'push'
+        ? isSha(record.target)
+        : !!record.target && isSha(record.head)))
+  );
+}
+
+/**
  * A delivered PR ends implementation backoff, even when a later attempt
  * carries the original timer. Conflict and review work can outlive delivery.
  *
@@ -9410,6 +9449,43 @@ function retireDeliveredRetries(queue, attempts) {
       attempt.retry.next_at = null;
     }
   }
+}
+
+/**
+ * Retire only the original implementation after an external observer has
+ * accepted its PR. There is no waiting seat to move in this case.
+ *
+ * @param {Queue} queue
+ * @param {string} bead_id
+ * @param {string} pr_url
+ */
+function retireExternalRetry(queue, bead_id, pr_url) {
+  const latest = Object.values(queue.attempts)
+    .reverse()
+    .find((row) => row.bead_id === bead_id && isImplementationSource(row));
+  if (
+    !latest ||
+    latest.status !== 'retry_wait' ||
+    latest.conflict_resolution ||
+    latest.external_conflict ||
+    latest.quickfix_lane ||
+    latest.withdrawn ||
+    latest.dismissed_at !== null ||
+    hasActiveDiscardOperation(queue, bead_id)
+  ) {
+    return false;
+  }
+  const record = latest.late_delivery;
+  if (
+    record
+      ? record.kind !== 'pr' ||
+        (record.state === 'adopted' && record.target !== pr_url)
+      : !liveRetry(queue, latest)
+  ) {
+    return false;
+  }
+  retireDeliveredRetries(queue, [latest]);
+  return true;
 }
 
 /**
@@ -11881,6 +11957,18 @@ export function createQueueStore(options = {}) {
   }
 
   /**
+   * @param {string} workspace
+   * @param {number} revision
+   * @param {string} bead_id
+   */
+  function retryRevisionMatches(workspace, revision, bead_id) {
+    return actionRevisionMatches(workspace, revision, [
+      ...targetKeys(bead_id),
+      'retry:' + bead_id
+    ]);
+  }
+
+  /**
    * Remember only the latest 1024 revisions, including gaps on projection failure.
    *
    * @param {string} workspace
@@ -13175,6 +13263,24 @@ export function createQueueStore(options = {}) {
     persist(workspace, next);
     cache.set(keyFor(workspace), deepFreeze(next));
     rememberPlacementFingerprint(workspace, next);
+    // A schedule can be removed and restored between reads without changing
+    // attempt.retry. Only the affected Bead needs to discard its observation.
+    if (!isDeepStrictEqual(cur.lineages, next.lineages)) {
+      const previous = new Map(cur.lineages.map((row) => [row.bead_id, row]));
+      const changed = new Set(previous.keys());
+      for (const row of next.lineages) {
+        if (isDeepStrictEqual(previous.get(row.bead_id), row)) {
+          changed.delete(row.bead_id);
+        } else {
+          changed.add(row.bead_id);
+        }
+      }
+      action_history.mark(
+        keyFor(workspace),
+        [...changed].map((id) => 'retry:' + id),
+        next.revision
+      );
+    }
     // The transfer can remove the ending attempt. Publish only after persist.
     try {
       timelines
@@ -13667,6 +13773,7 @@ export function createQueueStore(options = {}) {
     },
     placementRevisionMatches,
     actionRevisionMatches,
+    retryRevisionMatches,
     directPrerequisitesAvailable,
     /**
      * Journal-only writes neither renew a preview nor change public queue
@@ -22347,7 +22454,7 @@ export function createQueueStore(options = {}) {
      * one store write so no intermediate lane-free state can be observed.
      *
      * @param {string} workspace
-     * @param {{ bead_id: string, pr_url: string, head_ref: string }} input
+     * @param {{ bead_id: string, pr_url: string, head_ref: string, external_accepted?:boolean,merge_sha?:string }} input
      * @returns {QueueOpResult}
      */
     reconcileExternalPrWait(workspace, input) {
@@ -22372,7 +22479,7 @@ export function createQueueStore(options = {}) {
         const serial_lane = next.serial_lanes.find((lane) =>
           lane.entries.some((entry) => entry.bead_id === bead_id)
         );
-        if (!in_parallel && !serial_lane) {
+        if (!in_parallel && !serial_lane && !input.external_accepted) {
           return false;
         }
         const attempts = Object.values(next.attempts).filter(
@@ -22385,10 +22492,23 @@ export function createQueueStore(options = {}) {
         ) {
           return false;
         }
+        if (!in_parallel && !serial_lane) {
+          return retireExternalRetry(next, bead_id, pr_url);
+        }
+        const adopted = attempts.find(
+          (a) =>
+            a.status === 'retry_wait' &&
+            a.late_delivery?.state === 'adopted' &&
+            a.late_delivery.kind === 'pr' &&
+            a.late_delivery.target === pr_url
+        );
         removeFromLanes(next, bead_id, true);
         const entry = makeQueueEntry(bead_id, now());
         entry.pr_url = pr_url;
         entry.head_ref = head_ref;
+        if (input.merge_sha && adopted) {
+          entry.merge_sha = input.merge_sha;
+        }
         if (serial_lane) {
           entry.serial_lane_id = serial_lane.id;
         }
@@ -22836,6 +22956,9 @@ export function createQueueStore(options = {}) {
         entry.head_ref = input.head_ref || null;
         entry.pr_url = input.pr_url || null;
         entry.external = true;
+        if (entry.pr_url && entry.head_ref === input.bead_id) {
+          retireExternalRetry(next, input.bead_id, entry.pr_url);
+        }
         next.pr_wait.push(entry);
         return true;
       });
@@ -23894,6 +24017,80 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * Consume the exact schedule observed before the asynchronous proof. A
+     * revision change also invalidates a removal followed by re-registration.
+     *
+     * @param {string} workspace
+     * @param {{expected_revision:number,attempt_id:string,bead_id:string,delivery:LateDelivery}} input
+     */
+    takeLateDelivery(workspace, input) {
+      const { expected_revision, bead_id } = input;
+      if (!retryRevisionMatches(workspace, expected_revision, bead_id)) {
+        return {
+          ok: false,
+          conflict: true,
+          queue: exportQueue(workspace, ensureLoaded(workspace))
+        };
+      }
+      return applyUnconditional(workspace, (next) => {
+        const { attempt_id, delivery } = input;
+        const attempt = next.attempts[attempt_id];
+        const prior = attempt?.late_delivery;
+        const latest = Object.values(next.attempts)
+          .reverse()
+          .find(
+            (row) => row.bead_id === bead_id && isImplementationSource(row)
+          );
+        if (
+          !attempt ||
+          latest !== attempt ||
+          !attempt.retry ||
+          (attempt.status !== 'retry_wait' &&
+            !(
+              attempt.status === 'waiting' &&
+              attempt.cause === 'landing_deploy_wait' &&
+              prior?.state === 'adopted' &&
+              delivery.state === 'adopted'
+            )) ||
+          attempt.withdrawn ||
+          attempt.dismissed_at !== null ||
+          attempt.conflict_resolution ||
+          attempt.external_conflict ||
+          hasActiveDiscardOperation(next, bead_id) ||
+          !validLateDelivery(delivery, attempt) ||
+          next.pr_wait.some((row) => row.bead_id === bead_id) ||
+          next.done.some((row) => row.bead_id === bead_id)
+        ) {
+          return false;
+        }
+        if (prior) {
+          if (
+            next.lineages.some((row) => row.bead_id === bead_id) ||
+            attempt.retry.next_at !== null ||
+            (prior.state === 'adopted' &&
+              (delivery.target !== prior.target ||
+                delivery.kind !== prior.kind ||
+                delivery.head !== prior.head))
+          ) {
+            return false;
+          }
+        } else {
+          const rung = liveRetry(next, attempt);
+          if (
+            !rung ||
+            next.lineages.filter((row) => row.bead_id === bead_id).length !== 1
+          ) {
+            return false;
+          }
+          next.lineages = next.lineages.filter((row) => row !== rung);
+        }
+        attempt.retry.next_at = null;
+        attempt.late_delivery = { ...delivery };
+        return true;
+      });
+    },
+
+    /**
      * Apply one event to the durable retry lineages and return its effects.
      *
      * @param {string} workspace
@@ -24002,6 +24199,7 @@ export function createQueueStore(options = {}) {
         if (
           !attempt ||
           (attempt.status !== 'retry_wait' && !shared_retry) ||
+          attempt.late_delivery ||
           attempt.withdrawn ||
           !attempt.retry ||
           (attempt.conflict_resolution &&

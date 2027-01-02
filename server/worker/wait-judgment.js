@@ -18,6 +18,7 @@ import {
   takeoverTarget
 } from './external-wait/takeover.js';
 import { latestImplementationSources } from './implementation-attempt.js';
+import { liveRetry } from './queue-hold.js';
 import { conditionWaitPolicy } from './repo-operation-policy.js';
 import {
   FIX_WAIT_LIMIT_MS,
@@ -1340,17 +1341,22 @@ export function judgeWaitReasons(input) {
       wait_reasons.push(result);
     }
     if (
-      attempt?.status === 'retry_wait' ||
+      (attempt?.status === 'retry_wait' && !attempt.late_delivery) ||
       (attempt?.status === 'waiting' &&
         attempt.cause === 'base_moved' &&
         timestamp(attempt.retry?.next_at) !== undefined)
     ) {
-      const next_at = timestamp(attempt.retry?.next_at);
+      const next_at = timestamp(
+        attempt.status === 'retry_wait'
+          ? liveRetry(queue, attempt)?.next_at
+          : attempt.retry?.next_at
+      );
+      const cause = line(attempt.retry?.cause || attempt.cause);
       const result = reason(
         'retry_wait',
         bead_id,
         root_dir,
-        `${line(attempt.retry?.cause || attempt.cause)} 재시도 대기`.trim(),
+        /^[a-z0-9_:-]+$/i.test(cause) ? `${cause} 재시도 대기` : '재시도 대기',
         next_at === undefined ? '' : `${localClock(next_at)}에 자동 재시도`
       );
       addClocks(result, { since: attempt.finished_at, next_check_at: next_at });

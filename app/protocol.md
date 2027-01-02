@@ -2108,8 +2108,16 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   [지금 재시도] (D9): pulls that bead's retry rung to now and runs the due
   retries; the rung is still spent by the attempt that launches, and no other
   bead moves (this is not the queue-wide retry-now ADR UI-a5l2 retired). Reply
-  `{ bead_id, retried, reason, force? }`. A bead with no rung left is resumed by
-  the forced request `attempt.resume` ([`force`](#기존-버튼의-강제-결과)).
+  `{ bead_id, retried, reason, force?, next_check_at?, deferred_reason? }`. When
+  the same retry is still pending, the reply carries its current deadline and
+  any known deferral code. On a retry tile the server supplies `retry.next_at`
+  and optional `retry.deferred_reason` from the live schedule matching the
+  original attempt and retry count. An absent schedule gives `null` and no
+  deferral. After a late delivery, `retry.delivery_state` is `check` or
+  `adopted` and `retry.delivery_reason` is a public reason code or `null`. The
+  check button only rechecks delivery. Neither state permits fallback to a
+  forced resume. Other beads without a rung retain the forced request
+  `attempt.resume` ([`force`](#기존-버튼의-강제-결과)).
 - `worker-attempt-resume` payload:
   `{ attempt_id, expected_revision, continuation?, decision_token?, instructions?, stop_id?, grant?, exec_override? }`
   — `exec_override` accepts the closed-session `exec` override above alone, or

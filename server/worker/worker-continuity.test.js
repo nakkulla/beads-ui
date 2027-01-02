@@ -1965,6 +1965,64 @@ test.each([
   }
 );
 
+test.each(['queued', 'reserved'])(
+  'late delivery defers settlement while a %s instruction survives restart',
+  async (stage) => {
+    const w = threadFixture('instruction', true);
+    const retry = {
+      cause: 'network',
+      attempts: 1,
+      max: 3,
+      origin_attempt_id: ID,
+      next_at: 500
+    };
+    w.active.store.updateAttempt(ROOT, {
+      attempt_id: ID,
+      patch: { retry, quickfix_lane: true }
+    });
+    w.active.store.restoreRetryLineage(ROOT, { attempt_id: ID, at: 500 });
+    const { lineages } = w.active.store.snapshot(ROOT);
+    await w.hold();
+    if (stage === 'reserved') {
+      expect((await w.send()).state).toBe('reserved');
+    }
+    w.restart();
+    const { store, service } = w.active;
+    const settle = vi.fn();
+    const sha = 'a'.repeat(40);
+    const scheduler = createScheduler(
+      /** @type {any} */ ({
+        store,
+        workerDelivery: service,
+        now: () => 1000,
+        interactiveLauncher: {
+          listPanesExtended: async () => ({ ok: true, rows: [] })
+        },
+        bd: {
+          readIssue: async () => ({
+            id: BEAD,
+            status: 'resolved',
+            metadata: { route: 'quick_fix', impl_review: 'codex@' + sha }
+          }),
+          snapshotBead: async () => ({ repo: 'test/repo', target_base: 'main' })
+        },
+        quickfixLanding: {
+          observeLateDelivery: async () => ({ sha, target: null }),
+          settle
+        }
+      })
+    );
+
+    await scheduler.retryNow(ROOT, BEAD);
+
+    const after = store.snapshot(ROOT);
+    expect(after.lineages).toEqual(lineages);
+    expect(after.attempts[ID].late_delivery).toBeUndefined();
+    expect(settle).not.toHaveBeenCalled();
+    expect(w.base.operations).toEqual([]);
+  }
+);
+
 test.each([true, false])(
   'W2 respects a human wait even after a status change (inactive %s)',
   async (inactive) => {

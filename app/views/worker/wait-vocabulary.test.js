@@ -213,6 +213,16 @@ describe('waitBadgeText', () => {
     expect(waitBadgeText(prerequisite, 'normal')).toBe('⛓ 선행 대기');
   });
 
+  test('late delivery measures overdue minutes from the current deadline', () => {
+    const text = waitBadgeText(waitKindRow({ kind: 'retry_wait' }), 'overdue', {
+      since: 0,
+      next_check_at: 60_000,
+      now: 420_000
+    });
+
+    expect(text).toContain('지연 6분');
+  });
+
   test('adds the elapsed minutes to an overdue badge', () => {
     const text = waitBadgeText(waitKindRow({ kind: 'retry_wait' }), 'overdue', {
       since: 1000,

@@ -1835,6 +1835,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     worktree,
     verify,
     quickfixLanding,
+    observeRetryPr: (input) => prPoller.observeRetryPr(input),
     sessionLog: runtime.sessionLog,
     usage: runtime.usageStore,
     workerSessionObservations: runtime.workerSessionObservations,
@@ -3213,6 +3214,8 @@ export function createWorkerAttachment(workspace_root, options = {}) {
   // is 0, while durable auto-merge/merge-queue/deployment demand can still wake
   // it after restart.
   const prPoller = createPrPoller({
+    retryDelivery: (bead_id) =>
+      scheduler.observeRetryDelivery(keyFor(workspace_root), bead_id),
     landingTurns: landing_turns,
     workspace: keyFor(workspace_root),
     repo,
@@ -3240,6 +3243,8 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     // never.
     external: {
       refresh: refreshExternalPrs,
+      accept: (input) =>
+        runtime.externalPrs.accept(keyFor(workspace_root), input),
       list: () => runtime.externalPrs.list(keyFor(workspace_root)),
       // The scan's statuses, read before a PR read (UI-26du closed seats).
       statusOf: (bead_id) =>

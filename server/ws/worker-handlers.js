@@ -226,6 +226,7 @@ import {
   targetKeys
 } from '../worker/queue-actions.js';
 import { onQueueChanged } from '../worker/queue-events.js';
+import { liveRetry } from '../worker/queue-hold.js';
 import {
   placeBundleInQueue,
   placeBundleShapeOf
@@ -9925,6 +9926,9 @@ export async function handleWorkerAttemptRetryNow(ws, req) {
   }
   /** @type {{ ok: boolean, reason?: string }} */
   let result = { ok: false, reason: 'no_attachment' };
+  const before = latestImplementationAttempts(
+    queueStore().snapshot(key).attempts
+  ).get(p.bead_id);
   try {
     result = await retryWorkerBeadNow(
       key,
@@ -9944,18 +9948,38 @@ export async function handleWorkerAttemptRetryNow(ws, req) {
   let force = null;
   if (result.ok) {
     recordUserAction(key, p.bead_id, 'retry_now', '[지금 재시도]');
-  } else if (latest_attempt) {
+  } else if (
+    latest_attempt &&
+    !before?.late_delivery &&
+    !latest_attempt.late_delivery &&
+    latest_attempt.attempt_id === before?.attempt_id &&
+    result.reason !== 'delivery_pending'
+  ) {
     force = await forceFromButton(key, {
       target: { kind: 'attempt', attempt_id: latest_attempt.attempt_id },
       action: 'resume'
     });
   }
   const retried = result.ok || (!!force && force.outcome !== 'failed');
+  const after = queueStore().snapshot(key);
+  const source = latestImplementationAttempts(after.attempts).get(p.bead_id);
+  const rung =
+    source?.status === 'retry_wait' && source.attempt_id === before?.attempt_id
+      ? liveRetry(after, source)
+      : undefined;
   ws.send(
     JSON.stringify(
       makeOk(req, {
         bead_id: p.bead_id,
         retried,
+        ...(rung
+          ? {
+              next_check_at: rung.next_at,
+              ...(rung.deferred_reason
+                ? { deferred_reason: rung.deferred_reason }
+                : {})
+            }
+          : {}),
         reason: retried
           ? null
           : force?.failure?.reason || result.reason || null,

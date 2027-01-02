@@ -38,6 +38,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { externalJobIdentity } from '../../app/protocol.js';
 import {
   UNKNOWN_FAILURE_TEXT,
+  deliverySentence,
   directPrerequisiteLines,
   failureCauseSentence,
   priorWindowDelayLines,
@@ -807,7 +808,7 @@ function failureConversationLine(conversation, options) {
  *   restoredWindow: (input: { bead_id: string, pane_id: string, reason?: string }) => Promise<boolean>,
  *   directPrerequisite: (input: { bead_id: string, code: string }) => Promise<void>,
  *   leafLimitQuestion: (input: { bead_id: string, repo?: string|null, text: string }) => Promise<boolean>,
- *   resultUnconfirmed: (input: { bead_id: string, repo?: string|null, first_line?: string|null, terminal_kind?: NonNullable<import('./runner/session.js').RunnerVerdict['terminal_result']>['kind']|null }) => Promise<boolean>,
+ *   resultUnconfirmed: (input: { bead_id: string, repo?: string|null, delivery_reason?:string, first_line?: string|null, terminal_kind?: NonNullable<import('./runner/session.js').RunnerVerdict['terminal_result']>['kind']|null }) => Promise<boolean>,
  *   startupAutoAdvance: (input: { bead_id: string, title?: string|null, heading: string, choice: string, tmux_session?: string|null, tmux_window?: string|null, repo?: string|null }) => Promise<void>,
  *   needsHuman: (input: NeedsHumanInput, options?: FailurePushOptions) => Promise<void>,
  *   hold: (input: NeedsHumanInput, options?: FailurePushOptions) => Promise<void>,
@@ -1863,6 +1864,12 @@ export function createNotifier(deps) {
       const { bead_id } = input;
       return announce('result_unconfirmed', { bead_id }, async () => {
         const title = await lookupTitle(input.bead_id);
+        if (input.delivery_reason) {
+          return [
+            headline('반영 확인 필요', bead_id, title),
+            deliverySentence(input.delivery_reason)
+          ];
+        }
         const lines = [
           headline('결과 미확인', input.bead_id, title),
           '자동 구현 창이 5분 동안 유휴 상태입니다. 실행 창과 작업 결과를 확인해 주세요.'

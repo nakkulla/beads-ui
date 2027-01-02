@@ -3,6 +3,37 @@ import { createLaunchFeedback } from './launch-feedback.js';
 
 const WS = '/one';
 
+test('late delivery removes a previous countdown after a rung changes', () => {
+  const feedback = createLaunchFeedback(vi.fn());
+  const active = feedback.begin(WS, 'B', 'retry', 'f', 'a');
+  feedback.update(active, { stage: 'waiting', reason: 'admission' });
+  const row = {
+    bead_id: 'B',
+    attempts: 1,
+    origin_attempt_id: 'a',
+    next_at: 2000,
+    deferred_reason: 'provider_gate'
+  };
+  const queue = /** @type {any} */ ({
+    attempts: {
+      a: {
+        bead_id: 'B',
+        attempt_id: 'a',
+        status: 'retry_wait',
+        retry: { ...row, next_at: 100 }
+      }
+    },
+    lineages: [row]
+  });
+
+  const first = feedback.snapshot(WS, queue).B;
+  row.attempts++;
+  const later = feedback.snapshot(WS, queue).B;
+
+  expect(first).toMatchObject({ next_check_at: 2000, reason: 'provider_gate' });
+  expect(later?.next_check_at).toBeUndefined();
+});
+
 function installing() {
   const notify = vi.fn();
   const feedback = createLaunchFeedback(notify);

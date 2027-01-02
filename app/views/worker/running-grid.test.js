@@ -5213,6 +5213,24 @@ describe('retry_wait 타일의 [지금 재시도] (stall-reconcile D9)', () => {
     return /** @type {HTMLElement} */ (mount.querySelector('.rtile'));
   }
 
+  test('late delivery offers only a result check with the public reason', () => {
+    const tile = renderRetry({
+      retry: {
+        attempts: 1,
+        max: 3,
+        next_at: null,
+        delivery_state: 'check',
+        delivery_reason: 'remote_unknown'
+      }
+    });
+
+    expect(tile.querySelector('.rtile__retry-now')?.getAttribute('title')).toBe(
+      '반영 결과만 다시 확인합니다'
+    );
+    expect(tile.textContent).toContain('원격을 읽지 못했습니다');
+    expect(tile.textContent).not.toContain('자동 재시도');
+  });
+
   test('puts [지금 재시도] before [폐기] in the action foot', () => {
     const tile = renderRetry({ discard: discardInput() });
 

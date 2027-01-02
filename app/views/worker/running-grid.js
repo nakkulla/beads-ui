@@ -18,8 +18,10 @@ import {
   LANDING_STEP_LABELS,
   OPERATION_KIND_WORDS,
   RESUME_HINT,
+  RETRY_DEFERRALS,
   RUNNER_MISMATCH_SENTENCE,
   UNKNOWN_FAILURE_TEXT,
+  deliverySentence,
   endedResumeText,
   failureCodeWords,
   failureSegments,
@@ -334,6 +336,9 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * @property {number} attempts
  * @property {number} max
  * @property {number|null} next_at
+ * @property {string} [deferred_reason]
+ * @property {'check'|'adopted'} [delivery_state]
+ * @property {string|null} [delivery_reason]
  */
 
 /**
@@ -460,6 +465,9 @@ function summaryText(summary) {
  * @returns {string}
  */
 function retryWaitBadgeText(retry) {
+  if (retry?.delivery_state) {
+    return retry.delivery_state === 'check' ? '반영 확인 필요' : '반영 확인됨';
+  }
   const count =
     retry && retry.attempts > 0 && retry.max > 0
       ? ` ${retry.attempts}/${retry.max}`
@@ -1938,6 +1946,14 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ? { actions: '' }
       : waitReasonLines(reason, { now })
   );
+  const retry_detail =
+    retry_wait && tile.retry?.delivery_reason
+      ? deliverySentence(tile.retry.delivery_reason)
+      : retry_wait &&
+          tile.retry?.deferred_reason &&
+          Object.hasOwn(RETRY_DEFERRALS, tile.retry.deferred_reason)
+        ? RETRY_DEFERRALS[tile.retry.deferred_reason]
+        : '';
   const wait_representative = representativeWaitReason(wait_reasons);
   const wait_body_lines = external.badge
     ? external
@@ -2270,7 +2286,15 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
             now,
             // 재시도 대기 라벨은 회차와 예약 시각까지 말한다 (§5.2 "기존 문구").
             ...(retry_wait
-              ? { label: retryWaitBadgeText(tile.retry).replace('↻ ', '') }
+              ? {
+                  label: retryWaitBadgeText(tile.retry).replace('↻ ', ''),
+                  ...(tile.retry?.delivery_state
+                    ? {
+                        release:
+                          retry_detail || '반영 후 남은 단계를 확인합니다.'
+                      }
+                    : {})
+                }
               : {}),
             ...(refusal_badge
               ? {
@@ -2427,12 +2451,14 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
   // [지금 재시도] (D9): 이 Bead의 재시도 예약만 지금으로 당긴다 — 큐 전체를
   // 움직이던 은퇴한 조작(UI-a5l2)과 다르다. 자리는 슬롯 6 foot의 `폐기` 앞이다.
   const retry_now_button =
-    retry_wait && !discard_running
+    retry_wait && !discard_running && tile.retry?.delivery_state !== 'adopted'
       ? html`<button
           type="button"
           class="op-btn rtile__retry-now"
           aria-busy=${ifDefined(tile.launch?.busy ? 'true' : undefined)}
-          title="예약 시각을 기다리지 않고 지금 재시도 — 재시도 횟수는 그대로 쓴다"
+          title=${tile.retry?.delivery_state === 'check'
+            ? '반영 결과만 다시 확인합니다'
+            : '예약 시각을 기다리지 않고 지금 재시도 — 재시도 횟수는 그대로 쓴다'}
           aria-label="지금 재시도"
         >
           지금 재시도
@@ -2581,6 +2607,8 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
     <div class="rtile__title">${tile.title}</div>
     ${details
       ? html`<div class="ui-notice">${details}</div>`
+      : ''}${retry_detail
+      ? html`<p class="rtile__held-summary">${retry_detail}</p>`
       : ''}${launchProgress(tile.launch)}${tile.continuation_label
       ? html`<div class="ui-notice">${tile.continuation_label}</div>`
       : ''}${tile.verify_failure

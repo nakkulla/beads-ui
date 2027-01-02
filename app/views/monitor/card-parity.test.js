@@ -706,6 +706,42 @@ describe('초안과 병합 결정 대기 rows on both tabs (UI-yvny §6)', () =>
   });
 });
 
+test('late delivery uses the deferred retry on both tabs', async () => {
+  const bead_id = 'Y-3';
+  fixture.extra_rows = [row(bead_id, { status: 'open' })];
+  const retry = {
+    attempts: 1,
+    origin_attempt_id: 'a',
+    cause: 'network',
+    next_at: NOW - HOUR,
+    max: 3
+  };
+  const attempt = makeAttempt({
+    bead_id,
+    attempt_id: 'a',
+    status: 'retry_wait',
+    retry,
+    finished_at: NOW - HOUR
+  });
+  const { worker, monitor } = await drawBothTabs(undefined, {
+    attempts: { a: attempt },
+    lineages: [
+      {
+        ...retry,
+        bead_id,
+        next_at: NOW + HOUR,
+        deferred_reason: 'provider_gate'
+      }
+    ]
+  });
+
+  for (const mount of [worker, monitor]) {
+    const tile = cardsByBead(mount).get(bead_id);
+    expect(tile?.textContent).toContain('공급자');
+    expect(tile?.querySelector('.rtile__retry-now.op-btn')).toBeTruthy();
+  }
+});
+
 describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () => {
   test.each([true, false])(
     'sends the direct handoff on both tabs only after confirmation (%s)',

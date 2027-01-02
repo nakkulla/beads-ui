@@ -3236,6 +3236,7 @@ export function waitVerdictLabel(reason, clocks = {}) {
   const row = waitKindRow(reason);
   return waitBadgeText(row, reason.verdict, {
     since: reason.since,
+    next_check_at: reason.next_check_at,
     now: clocks.now,
     ...(clocks.label ? { label: clocks.label } : {})
   });
@@ -3578,7 +3579,7 @@ function waitBadgeTemplate(row, reason, others, hold, now, overrides = {}) {
       : liveWaitBadgeText(
           row,
           reason ? reason.verdict : null,
-          reason?.since,
+          reason?.kind === 'retry_wait' ? reason.next_check_at : reason?.since,
           now,
           label
         );
@@ -3762,7 +3763,7 @@ export function waitReasonLines(reason, options = {}) {
     : liveWaitBadgeText(
         waitKindRow(reason),
         reason.verdict,
-        reason.since,
+        reason.kind === 'retry_wait' ? reason.next_check_at : reason.since,
         now_ms
       );
   const since = formatClockLocal(reason.since, now_ms);

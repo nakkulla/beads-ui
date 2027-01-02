@@ -42,6 +42,7 @@ import {
   bindForeignTarget,
   foreignPrRefOf,
   judgeForeignPreMerge,
+  parsePrUrlStrict,
   repositorySlugOf
 } from './foreign-target.js';
 import { GH_CALL_TIMEOUT_MS } from './gh.js';
@@ -62,6 +63,7 @@ import {
 } from './queue-store.js';
 import { resolveRepoOps as defaultResolveRepoOps } from './repo-ops-resolver.js';
 import { createSendConfirmation } from './verification-turns.js';
+import { branchForBead } from './worktree.js';
 
 const log = debug('worker:pr-poller');
 
@@ -276,7 +278,7 @@ export async function observedOriginBase(gitRun, repo, base_ref) {
  * @param {{
  *   workspace: string,
  *   repo: string,
- *   store: { snapshot: (workspace: string) => Queue, expireReviewWaiver?: (workspace: string, bead_id: string, head_sha: string) => void, forgetDirectRejection?: (workspace:string,bead_id:string,request_id:string)=>unknown, closeMergeSend?: (workspace: string, input: { pr_url: string }) => unknown, shelveForMergeDecision?: (workspace: string, input: { bead_id: string, pr_url: string, overlay?: boolean }) => { ok: boolean, cancelled_attempt_ids: string[] }, liftMergeDecisionShelf?: (workspace: string, bead_id: string) => unknown, reconcileExternalPrWait?: (workspace: string, input: { bead_id: string, pr_url: string, head_ref: string }) => { ok: boolean }, promoteMergedExternal?: (workspace: string, input: any) => { ok: boolean }, recordCleanupFailure?: (workspace: string, input: any) => unknown, retireClosedPrWait?: (workspace: string, bead_id: string) => { ok: boolean }, dropClosedVerifyRepair?: (workspace: string, input: { bead_id: string, pr_url: string }) => { ok: boolean } },
+ *   store: { snapshot: (workspace: string) => Queue, expireReviewWaiver?: (workspace: string, bead_id: string, head_sha: string) => void, forgetDirectRejection?: (workspace:string,bead_id:string,request_id:string)=>unknown, closeMergeSend?: (workspace: string, input: { pr_url: string }) => unknown, shelveForMergeDecision?: (workspace: string, input: { bead_id: string, pr_url: string, overlay?: boolean }) => { ok: boolean, cancelled_attempt_ids: string[] }, liftMergeDecisionShelf?: (workspace: string, bead_id: string) => unknown, reconcileExternalPrWait?: (workspace: string, input: { bead_id: string, pr_url: string, head_ref: string,external_accepted?:boolean,merge_sha?:string }) => { ok: boolean }, promoteMergedExternal?: (workspace: string, input: any) => { ok: boolean }, recordCleanupFailure?: (workspace: string, input: any) => unknown, retireClosedPrWait?: (workspace: string, bead_id: string) => { ok: boolean }, dropClosedVerifyRepair?: (workspace: string, input: { bead_id: string, pr_url: string }) => { ok: boolean } },
  *   gh: { prDetail: (repo_dir: string, number: number) => Promise<import('./gh.js').GhResult<import('./gh.js').PrDetail>>, repoSlug?: (repo_dir: string) => Promise<string|null> },
  *   observations: ReturnType<typeof import('./pr-observations.js').createPrObservationStore>,
  *   readIssue?: (bead_id: string) => Promise<Record<string, any>>,
@@ -289,10 +291,12 @@ export async function observedOriginBase(gitRun, repo, base_ref) {
  *   onMerged?: (bead_id: string, merge_sha: string, refs?: { head_ref: string|null, pr_url: string|null }) => Promise<unknown>,
  *   onDiscardObservation?: (bead_id: string) => Promise<unknown>,
  *   external?: {
+ *     accept?:(input:{bead_id:string,pr_url:string,pr_number:number})=>boolean,
  *     refresh: () => Promise<unknown>,
  *     list: () => import('./external-pr.js').ExternalPrRow[],
  *     statusOf?: (bead_id: string) => string|null
  *   },
+ *   retryDelivery?:(bead_id:string)=>Promise<boolean>,
  *   notifyChanged?: (workspace: string) => void,
  *   actionInFlight?: (bead_id: string) => boolean,
  *   locks?: Pick<ReturnType<typeof import('./locks.js').createLockManager>, 'acquire'|'isLocked'>,
@@ -622,6 +626,35 @@ export function createPrPoller(deps) {
   }
 
   /**
+   * @param {import('./external-pr.js').ExternalPrRow|null} external_row
+   * @param {{number:number,url:string}} ref
+   * @param {import('./gh.js').PrDetail} pr
+   */
+  function acceptExternalPr(external_row, ref, pr) {
+    if (!external_row || !deps.store.reconcileExternalPrWait) {
+      return;
+    }
+    const { bead_id } = external_row;
+    try {
+      const registered =
+        pr.url === external_row.pr_url &&
+        pr.number === ref.number &&
+        pr.head_ref === branchForBead(bead_id) &&
+        external
+          ?.list()
+          .some((row) => row.bead_id === bead_id && row.pr_url === pr.url);
+      deps.store.reconcileExternalPrWait(workspace, {
+        bead_id,
+        pr_url: pr.url || ref.url,
+        head_ref: pr.head_ref || '',
+        ...(registered ? { external_accepted: true } : {})
+      });
+    } catch (err) {
+      log('external PR-wait reconcile failed for %s: %o', bead_id, err);
+    }
+  }
+
+  /**
    * Observe one bead's PR. Returns true when the cache changed.
    *
    * @param {Queue} queue
@@ -631,6 +664,9 @@ export function createPrPoller(deps) {
    * @returns {Promise<{ verify: Promise<void>|null }>}
    */
   async function observeBead(queue, bead_id, external_row = null) {
+    if (external_row && (await deps.retryDelivery?.(bead_id))) {
+      return { verify: null };
+    }
     const closed_before = closedBeforeRead(bead_id, external_row);
     // The pinned foreign target (UI-k467 §3.3), re-derived from the scan's
     // pins on every turn. A Worker-delivered row is not in the registry
@@ -914,20 +950,7 @@ export function createPrPoller(deps) {
       return { verify: null };
     }
 
-    if (
-      external_row !== null &&
-      typeof deps.store.reconcileExternalPrWait === 'function'
-    ) {
-      try {
-        deps.store.reconcileExternalPrWait(workspace, {
-          bead_id,
-          pr_url: pr.url || ref.url,
-          head_ref: pr.head_ref || ''
-        });
-      } catch (err) {
-        log('external PR-wait reconcile failed for %s: %o', bead_id, err);
-      }
-    }
+    acceptExternalPr(external_row, ref, pr);
 
     // A Bead this pass could not read is `undetermined`, not `invalid`:
     // `invalid` is what the record itself says (route off the enum), while an
@@ -1252,20 +1275,7 @@ export function createPrPoller(deps) {
     if (closed_before && retireClosedRow(bead_id)) {
       return { verify: null };
     }
-    if (
-      external_row !== null &&
-      typeof deps.store.reconcileExternalPrWait === 'function'
-    ) {
-      try {
-        deps.store.reconcileExternalPrWait(workspace, {
-          bead_id,
-          pr_url: pr.url || ref.url,
-          head_ref: pr.head_ref || ''
-        });
-      } catch (err) {
-        log('external PR-wait reconcile failed for %s: %o', bead_id, err);
-      }
-    }
+    acceptExternalPr(external_row, ref, pr);
     const git = deps.gitRun;
     if (typeof git !== 'function') {
       deps.observations.record(workspace, bead_id, {
@@ -1934,8 +1944,131 @@ export function createPrPoller(deps) {
     );
   }
 
+  /**
+   * Read one submission without starting a verification or a merge. The
+   * scheduler confirms the owner and records adoption before the lane moves.
+   *
+   * @param {{bead_id:string,pr_url:string,head_sha:string,target_base:string,current?:()=>boolean,adopt:(merged:boolean)=>Promise<boolean>}} input
+   * @returns {Promise<string|null>}
+   */
+  async function observeRetryPr(input) {
+    const { bead_id, pr_url, head_sha, target_base } = input;
+    const ref = parsePrUrlStrict(pr_url);
+    const origin = ref && (await prMatchesOrigin(deps.gh, repo, pr_url));
+    if (!ref || origin === false) {
+      return 'pr_mismatch';
+    }
+    if (
+      origin === null ||
+      deps.actionInFlight?.(bead_id) ||
+      cleaning.has(bead_id)
+    ) {
+      return 'pr_unknown';
+    }
+    const read = deps.observations.beginPrRead();
+    const detail = await deps.gh.prDetail(repo, ref.number).catch(() => null);
+    if (!detail || detail.state !== 'ok') {
+      return detail?.state === 'empty' ? 'pr_missing' : 'pr_unknown';
+    }
+    const pr = detail.data;
+    const merged = pr.state === 'MERGED';
+    const merge_sha = pr.merge_sha || pr.merged_sha;
+    if (
+      pr.number !== ref.number ||
+      pr.url !== pr_url ||
+      pr.is_cross_repository === true ||
+      pr.base_ref !== target_base ||
+      pr.head_ref !== branchForBead(bead_id) ||
+      pr.head_sha !== head_sha ||
+      !/^[a-f0-9]{40}$/.test(head_sha) ||
+      (merged && !/^[a-f0-9]{40}$/i.test(merge_sha ?? ''))
+    ) {
+      return 'pr_mismatch';
+    }
+    if (!merged && pr.state !== 'OPEN') {
+      return 'pr_closed';
+    }
+    const q = deps.store.snapshot(workspace);
+    if (
+      q.verify_repairs?.[pr_url]?.reservation ||
+      q.cleanup_failed?.[bead_id] ||
+      deps.actionInFlight?.(bead_id) ||
+      (merged && !deps.onMerged)
+    ) {
+      return 'pr_unknown';
+    }
+    const outside =
+      !q.queue.some((row) => row.bead_id === bead_id) &&
+      !q.serial_lanes?.some((lane) =>
+        lane.entries.some((row) => row.bead_id === bead_id)
+      );
+    const registered = () =>
+      external
+        ?.list()
+        .some(
+          (row) =>
+            row.bead_id === bead_id &&
+            row.pr_url === pr_url &&
+            !row.foreign &&
+            !row.foreign_error &&
+            !row.foreign_target
+        );
+    if (outside && !registered() && !external?.accept) {
+      return 'pr_unknown';
+    }
+    if (
+      cleaning.has(bead_id) ||
+      !(await input.adopt(merged)) ||
+      input.current?.() === false
+    ) {
+      return null;
+    }
+    if (
+      outside &&
+      !registered() &&
+      !external?.accept?.({ bead_id, pr_url, pr_number: ref.number })
+    ) {
+      return 'pr_unknown';
+    }
+    const accepted = deps.store.reconcileExternalPrWait?.(workspace, {
+      bead_id,
+      pr_url,
+      head_ref: pr.head_ref,
+      external_accepted: outside,
+      ...(merged && merge_sha ? { merge_sha } : {})
+    });
+    if (!accepted?.ok) {
+      return null;
+    }
+    read(pr);
+    if (merged && merge_sha) {
+      deps.observations.record(workspace, bead_id, { pr, error: null });
+      await cleanupMerged(bead_id, merge_sha, {
+        pr_url,
+        head_ref: pr.head_ref,
+        external: outside
+      });
+    } else {
+      const issue = await deps.readIssue?.(bead_id).catch(() => null);
+      const merge_decision = await settleMergeDecision(
+        bead_id,
+        pr_url,
+        issue ?? null,
+        outside
+      );
+      deps.observations.record(workspace, bead_id, {
+        pr,
+        error: null,
+        merge_decision
+      });
+    }
+    notifyChanged(workspace);
+    return null;
+  }
+
   return {
     tick,
+    observeRetryPr,
     settleEntries,
 
     /**

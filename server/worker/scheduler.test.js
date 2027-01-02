@@ -66,6 +66,7 @@ import { createDirectionInquiry } from './direction-inquiry.js';
 import { createDiscardCoordinator } from './discard-coordinator.js';
 import { EXEC_SETTING_KEYS } from './exec-enums.js';
 import { createExecPresetCoordinator } from './exec-preset-coordinator.js';
+import { createExternalPrStore } from './external-pr.js';
 import { observeSlurmJob } from './external-wait/adapters/slurm.js';
 import { createExternalWaitSessionResume } from './external-wait/session-resume.js';
 import {
@@ -85,6 +86,8 @@ import {
 } from './interactive-progress.js';
 import { createLockManager } from './locks.js';
 import { resolveExecSettings } from './policy.js';
+import { createPrObservationStore } from './pr-observations.js';
+import { createPrPoller } from './pr-poller.js';
 import * as processController from './process-controller.js';
 import { createProviderHealth } from './provider-health.js';
 import { createFakeChannel } from './provider-notices-fixture.js';
@@ -2963,6 +2966,7 @@ function setup(opts) {
     worktree,
     verify,
     quickfixLanding: opts.quickfixLanding,
+    observeRetryPr: /** @type {any} */ (opts).observeRetryPr,
     sessionLog,
     usage,
     workerSessionObservations: opts.workerSessionObservations,
@@ -13248,7 +13252,7 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
       const landed = git('rev-parse', 'HEAD');
       git('push', '-q', 'origin', 'main');
       git('commit', '-q', '--allow-empty', '-m', 'unpushed');
-      return { repo, base, landed, unpushed: git('rev-parse', 'HEAD') };
+      return { repo, remote, base, landed, unpushed: git('rev-parse', 'HEAD') };
     }
 
     /**
@@ -13268,6 +13272,292 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
         };
       };
     }
+
+    test.each([true, false])(
+      'late delivery trusts only the reviewed commit on the isolated origin (published %s)',
+      async (published) => {
+        const { repo, base, landed, unpushed } = sessionRepo({ deploy: false });
+        const sha = published ? landed : unpushed;
+        const metadata = {
+          route: 'quick_fix',
+          impl_review: 'codex@' + sha,
+          exec_receipt: 'main:owner@' + sha,
+          session_ref: 'codex:original@host',
+          review_authorship: {
+            version: 1,
+            implementation: [
+              { gate: 'implementation', anchor: sha, previous: null, base }
+            ]
+          }
+        };
+        const quickfixLanding = {};
+        const launch = vi.fn();
+        const env = setup({
+          config: { B1: { repo, ready: false, status: 'resolved', metadata } },
+          quickfixLanding,
+          ...{
+            interactiveLauncher: {
+              launch,
+              listPanesExtended: async () => ({ ok: true, rows: [] })
+            }
+          }
+        });
+        const cleanup = vi.fn(async () => ({
+          ok: true,
+          removed: true,
+          reason: null
+        }));
+        const close = vi.fn(async () => {
+          env.bd.statuses.B1 = 'closed';
+        });
+        const { store } = env;
+        Object.assign(
+          quickfixLanding,
+          createQuickfixLanding({
+            workspace: WS,
+            repo,
+            store,
+            now: () => 1000,
+            bd: {
+              readIssue: env.bd.readIssue,
+              readStatus: async () => env.bd.statuses.B1,
+              setStatus: close,
+              readMetadata: async (_id, key) =>
+                key === 'impl_review' ? metadata.impl_review : null
+            },
+            gitRun: gitIn(repo),
+            readPushLog: () => ({ ok: false, reason: 'absent' }),
+            repoOperations: null,
+            worktree: {
+              pathFor: () => repo,
+              withTopologyLock: (_repo, fn) => fn(),
+              removeIfDiscardable: cleanup,
+              removeCompleted: cleanup
+            }
+          })
+        );
+        const attempt_id = 'original-retry';
+        store.appendAttempt(WS, {
+          expected_revision: store.snapshot(WS).revision,
+          attempt: {
+            attempt_id,
+            bead_id: 'B1',
+            repo,
+            target_base: 'main',
+            quickfix_lane: true,
+            status: 'retry_wait',
+            runner: 'codex',
+            transport: 'hub',
+            hub_phase: 'closed',
+            session_id: 'original',
+            base_oid: base,
+            head_oid: base,
+            finished_at: 200,
+            hub_initial_delivery: { target: null, receipt_sha: null },
+            receipt_baseline: { exec_receipt: null },
+            retry: {
+              cause: 'network',
+              attempts: 1,
+              max: 3,
+              next_at: 500,
+              origin_attempt_id: attempt_id
+            }
+          }
+        });
+
+        await env.scheduler.retryNow(WS, 'B1');
+        await env.restart().retryNow(WS, 'B1');
+
+        expect(store.snapshot(WS).lineages).toEqual([]);
+        expect(env.runner.spawnOrder).toEqual([]);
+        expect(launch).not.toHaveBeenCalled();
+        expect(cleanup).toHaveBeenCalledTimes(published ? 1 : 0);
+        expect(close).toHaveBeenCalledTimes(published ? 1 : 0);
+        expect(store.readAttempt(WS, 'B1', attempt_id)).toMatchObject(
+          published
+            ? { status: 'done' }
+            : {
+                status: 'retry_wait',
+                late_delivery: { state: 'check', reason: 'not_contained' }
+              }
+        );
+      }
+    );
+
+    function foreignRetry() {
+      const { repo, base } = sessionRepo();
+      const foreign = sessionRepo({ deploy: false });
+      const attempt_id = 'foreign-retry';
+      const bead_id = 'B1';
+      const target = { repo: foreign.remote, path: foreign.repo, base: 'main' };
+      const metadata = {
+        route: 'quick_fix',
+        impl_review: 'codex@' + foreign.landed,
+        foreign_repo: target.repo,
+        foreign_path: target.path,
+        foreign_base: target.base
+      };
+      const quickfixLanding = {};
+      const resultUnconfirmed = vi.fn();
+      const env = setup({
+        config: { B1: { repo, ready: false, status: 'resolved', metadata } },
+        quickfixLanding,
+        notify: { resultUnconfirmed },
+        ...{
+          interactiveLauncher: {
+            listPanesExtended: async () => ({ ok: true, rows: [] })
+          }
+        }
+      });
+      const { store, bd } = env;
+      const cleanup = vi.fn(async () => ({
+        ok: true,
+        removed: true,
+        reason: null
+      }));
+      const landing = createQuickfixLanding({
+        workspace: WS,
+        repo,
+        store,
+        bd,
+        now: () => 1000,
+        gitRun: (args, options) => gitIn(options?.cwd ?? repo)(args),
+        repoOperations: null,
+        worktree: {
+          pathFor: () => repo,
+          withTopologyLock: (_repo, fn) => fn(),
+          removeIfDiscardable: cleanup,
+          removeCompleted: cleanup
+        }
+      });
+      Object.assign(quickfixLanding, landing);
+      store.appendAttempt(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        attempt: {
+          attempt_id,
+          bead_id,
+          repo,
+          target_base: 'main',
+          quickfix_lane: true,
+          status: 'retry_wait',
+          transport: 'hub',
+          hub_phase: 'closed',
+          runner: 'codex',
+          session_id: 'foreign-session',
+          base_oid: base,
+          finished_at: 200,
+          hub_initial_delivery: {
+            target,
+            receipt_sha: null,
+            branch: target.base,
+            before: foreign.base
+          },
+          retry: {
+            cause: 'network',
+            attempts: 1,
+            max: 3,
+            next_at: 500,
+            origin_attempt_id: attempt_id
+          }
+        }
+      });
+      store.restoreRetryLineage(WS, { attempt_id, at: 500 });
+      return {
+        ...env,
+        landing,
+        attempt_id,
+        metadata,
+        sha: foreign.landed,
+        resultUnconfirmed,
+        cleanup
+      };
+    }
+
+    test.each([false, true])(
+      'late delivery completes a pinned foreign landing once after close (restart %s)',
+      async (restart) => {
+        const env = foreignRetry();
+        const { store, attempt_id } = env;
+        const move = vi.spyOn(store, 'moveToDone');
+        if (restart) {
+          move.mockImplementationOnce(() => {
+            throw new Error('interrupted before completion');
+          });
+        }
+
+        await env.scheduler.retryNow(WS, 'B1');
+        expect(env.bd.statuses.B1).toBe('closed');
+        expect(store.snapshot(WS).done).toHaveLength(restart ? 0 : 1);
+        if (restart) {
+          expect(store.snapshot(WS).attempts[attempt_id]).toMatchObject({
+            late_delivery: { state: 'adopted', target: env.sha },
+            quickfix_landing: { cursor: 'parent_close', head_sha: env.sha }
+          });
+        }
+        store.__clearCacheForTest();
+        await env.restart().reconcile(WS);
+        await env.restart().reconcile(WS);
+
+        expect(store.snapshot(WS).done).toMatchObject([{ bead_id: 'B1' }]);
+        const saved = move.mock.results.filter((r) => r.type === 'return');
+        const writes = env.bd.calls.filter((c) => c.method === 'setStatus');
+        expect(saved).toHaveLength(1);
+        expect(env.cleanup).toHaveBeenCalledOnce();
+        expect(writes).toEqual([
+          { method: 'setStatus', bead_id: 'B1', value: 'closed' }
+        ]);
+        expect(env.resultUnconfirmed).not.toHaveBeenCalled();
+        expect(env.runner.spawnOrder).toEqual([]);
+      }
+    );
+
+    test.each(['missing', 'mismatched'])(
+      'late delivery rejects a foreign close with a %s close record',
+      async (cursor) => {
+        const env = foreignRetry();
+        const { store, attempt_id } = env;
+        store.takeLateDelivery(WS, {
+          expected_revision: store.snapshot(WS).revision,
+          attempt_id,
+          bead_id: 'B1',
+          delivery: {
+            kind: 'push',
+            target: env.sha,
+            state: 'adopted',
+            origin_attempt_id: attempt_id,
+            attempts: 1,
+            at: 1000,
+            reason: null,
+            notified: false
+          }
+        });
+        if (cursor === 'mismatched') {
+          store.updateAttempt(WS, {
+            attempt_id,
+            patch: {
+              quickfix_landing: {
+                cursor: 'parent_close',
+                head_sha: 'f'.repeat(40),
+                reason: null
+              }
+            }
+          });
+        }
+        env.bd.statuses.B1 = 'closed';
+        const attempt = store.snapshot(WS).attempts[attempt_id];
+
+        const evidence = await env.landing.observeLateDelivery(
+          attempt,
+          env.metadata
+        );
+        await env.restart().reconcile(WS);
+
+        expect(attempt.late_delivery?.state).toBe('adopted');
+        expect(evidence).toHaveProperty('reason');
+        expect(env.cleanup).not.toHaveBeenCalled();
+        expect(store.snapshot(WS).done).toEqual([]);
+      }
+    );
 
     /** @param {string} commit */
     const running = (commit) => async () => ({
@@ -42337,6 +42627,64 @@ describe('scheduler quick_fix landing settlement', () => {
     expect(env.runner.spawnOrder).toHaveLength(spawn_count);
   });
 
+  test.each(['session', 'deploy'])(
+    'restores the original settings on an ordinary quick fix %s failure',
+    async (stage) => {
+      const settle = vi.fn(async () => ({
+        ok: false,
+        reason: 'worktree_remove_failed',
+        step: 'branch_cleanup'
+      }));
+      const env = setup({
+        config: { S1: { route: 'quick_fix', workflow_mode: 'standard' } },
+        quickfixLanding: { settle }
+      });
+      seedQueue(env.store, ['S1']);
+      const attempt_id = 'S1-1000-1';
+      if (stage === 'session') {
+        await env.scheduler.tick(WS);
+      } else {
+        env.store.appendAttempt(WS, {
+          expected_revision: env.store.snapshot(WS).revision,
+          attempt: {
+            attempt_id,
+            bead_id: 'S1',
+            repo: '/repo',
+            target_base: 'main',
+            quickfix_lane: true,
+            status: 'waiting',
+            cause: 'landing_deploy_wait'
+          }
+        });
+      }
+      env.store.updateAttempt(WS, {
+        attempt_id,
+        patch: {
+          workflow_mode_prior: 'standard',
+          exec_stamped_keys: ['orchestration_model'],
+          exec_restore_values: { orchestration_model: 'opus' }
+        }
+      });
+      await env.bd.setMetadata('S1', 'workflow_mode', 'fast_track');
+      await env.bd.setMetadata('S1', 'orchestration_model', 'sol');
+
+      if (stage === 'session') {
+        env.runner.finish('S1', { success: true, reason: 'ok', exit: 0 });
+      } else {
+        env.scheduler.observeQuickfixDeployWaits(WS);
+      }
+      await vi.waitFor(() => {
+        const attempt = env.store.snapshot(WS).attempts[attempt_id];
+        expect(attempt.status).toBe('failed');
+      });
+
+      const model = await env.bd.readMetadata('S1', 'orchestration_model');
+      expect(settle).toHaveBeenCalledOnce();
+      expect(await env.bd.readMetadata('S1', 'workflow_mode')).toBe('standard');
+      expect(model).toBe('opus');
+    }
+  );
+
   test('records the landing reason when settlement fails', async () => {
     const env = setup({
       config: { S1: { route: 'quick_fix' } },
@@ -58968,6 +59316,513 @@ describe('일시 장애 정지 복구 (2026-10-01 stall-reconcile)', () => {
       await flush();
     }
 
+    /** @param {string} lane
+     * @param {boolean} [session]
+     */
+    function lateEnv(lane, session = true) {
+      const sha = 'b'.repeat(40);
+      const store = makeQueueStore();
+      const observeLateDelivery = vi.fn(
+        async () => /** @type {any} */ ({ sha, target: null })
+      );
+      const settle = vi.fn(async (/** @type {any} */ input) => {
+        if (!(await input.before_effect()) || input.keep_worktree()) {
+          return { ok: true, pending: true };
+        }
+        return store.moveToDone(WS, {
+          bead_id: 'B1',
+          attempt_id: 'a',
+          patch: { status: 'done' }
+        });
+      });
+      const resultUnconfirmed = vi.fn();
+      const waits = /** @type {any[]} */ ([]);
+      const env = stallEnv({
+        store,
+        externalWait: { list: () => waits, findByBead: () => null },
+        quickfixLanding: { observeLateDelivery, settle },
+        notify: { resultUnconfirmed },
+        resolveSessionFile: () =>
+          session ? { locality: 'local', file: '/transcript' } : null
+      });
+      if (lane !== 'outside') {
+        seedLanes(store, { [lane]: ['B1'] });
+      }
+      const retry = {
+        cause: 'network',
+        attempts: 1,
+        max: 3,
+        next_at: 1000,
+        origin_attempt_id: 'a'
+      };
+      seedAttempt(store, 'a', 'B1', {
+        status: 'retry_wait',
+        cause: 'network',
+        retry,
+        quickfix_lane: true,
+        target_base: 'main',
+        session_id: 'original',
+        finished_at: 100
+      });
+      store.restoreRetryLineage(WS, { attempt_id: 'a', at: 1000 });
+      env.bd.statuses.B1 = 'resolved';
+      Object.assign(env.config.B1, {
+        status: 'resolved',
+        ready: false,
+        metadata: { route: 'quick_fix', impl_review: 'reviewer@' + sha }
+      });
+
+      return {
+        ...env,
+        observeLateDelivery,
+        settle,
+        resultUnconfirmed,
+        sha,
+        waits
+      };
+    }
+
+    test('late delivery survives unrelated writes during every proof and effect check', async () => {
+      const env = lateEnv('outside');
+      let changes = 0;
+      env.observeLateDelivery.mockImplementation(async () => {
+        seedAttempt(env.store, 'other-' + ++changes, 'B2', {
+          status: 'failed'
+        });
+        return { sha: env.sha, target: null };
+      });
+
+      await env.scheduler.retryNow(WS, 'B1');
+
+      expect(changes).toBeGreaterThanOrEqual(2);
+      expect(env.settle).toHaveBeenCalledOnce();
+      expect(env.store.snapshot(WS).done).toMatchObject([{ bead_id: 'B1' }]);
+      expect(env.runner.spawnOrder).toEqual([]);
+    });
+
+    test.each(['awaiting_user', 'external_wait', 'session_owned'])(
+      'late delivery persists the next check while held by %s',
+      async (reason) => {
+        const env = lateEnv('outside');
+        if (reason === 'session_owned') {
+          env.waits.push({
+            bead_id: 'B1',
+            stage: 'hold',
+            owner_kind: 'session',
+            registered_at: 800
+          });
+        } else {
+          env.config.B1.metadata[reason] = 'pending';
+        }
+
+        await env.scheduler.retryNow(WS, 'B1');
+
+        const queue = makeQueueStore().snapshot(WS);
+        expect(queue.lineages).toMatchObject([
+          {
+            attempts: 1,
+            next_at: env.clock.now + RETRY_DELAYS_MS[0],
+            deferred_reason: reason
+          }
+        ]);
+        expect(queue.attempts.a.retry?.next_at).toBe(1000);
+        expect(env.settle).not.toHaveBeenCalled();
+        expect(env.runner.spawnOrder).toEqual([]);
+      }
+    );
+
+    /** @param {ReturnType<typeof lateEnv>} env */
+    function loseOwnerRead(env) {
+      env.store.updateAttempt(WS, {
+        attempt_id: 'a',
+        patch: { bead_session_ref: 'claude:original@host' }
+      });
+      env.config.B1.throwOnSnapshotAt = 'all';
+    }
+
+    test('late delivery announces a repeated unknown owner once across restart', async () => {
+      const env = lateEnv('outside');
+      loseOwnerRead(env);
+
+      await env.scheduler.retryNow(WS, 'B1');
+      expect(env.resultUnconfirmed).not.toHaveBeenCalled();
+      expect(env.store.snapshot(WS).lineages[0].deferred_reason).toBe(
+        'session_owner_unobservable'
+      );
+      env.clock.now += RETRY_DELAYS_MS[0];
+      await env.scheduler.retryNow(WS, 'B1');
+      expect(env.resultUnconfirmed).toHaveBeenCalledOnce();
+      env.store.__clearCacheForTest();
+      env.clock.now += RETRY_DELAYS_MS[0];
+      await env.restart().retryNow(WS, 'B1');
+
+      expect(env.resultUnconfirmed).toHaveBeenCalledExactlyOnceWith({
+        bead_id: 'B1',
+        delivery_reason: 'session_owner_unobservable'
+      });
+      expect(env.store.snapshot(WS).lineages[0].attempts).toBe(1);
+      expect(env.settle).not.toHaveBeenCalled();
+      expect(env.runner.spawnOrder).toEqual([]);
+    });
+
+    test('late delivery withholds an owner notice until its marker is saved', async () => {
+      const env = lateEnv('outside');
+      loseOwnerRead(env);
+      await env.scheduler.retryNow(WS, 'B1');
+      env.clock.now += RETRY_DELAYS_MS[0];
+      vi.spyOn(env.store, 'updateAttempt').mockImplementationOnce(() => {
+        throw new Error('storage unavailable');
+      });
+
+      await env.scheduler.retryNow(WS, 'B1');
+      expect(env.resultUnconfirmed).not.toHaveBeenCalled();
+      env.clock.now += RETRY_DELAYS_MS[0];
+      await env.restart().retryNow(WS, 'B1');
+
+      expect(env.resultUnconfirmed).toHaveBeenCalledOnce();
+      expect(env.settle).not.toHaveBeenCalled();
+    });
+
+    test('late delivery announces an unknown owner immediately after adoption', async () => {
+      const env = lateEnv('outside');
+      env.settle.mockRejectedValueOnce(new Error('interrupted after adoption'));
+      await env.scheduler.retryNow(WS, 'B1');
+      expect(env.store.snapshot(WS).attempts.a.late_delivery?.state).toBe(
+        'adopted'
+      );
+      loseOwnerRead(env);
+
+      await env.restart().reconcile(WS);
+      expect(env.resultUnconfirmed).toHaveBeenCalledOnce();
+      env.store.__clearCacheForTest();
+      await env.restart().reconcile(WS);
+
+      expect(env.resultUnconfirmed).toHaveBeenCalledExactlyOnceWith({
+        bead_id: 'B1',
+        delivery_reason: 'session_owner_unobservable'
+      });
+      expect(env.store.snapshot(WS).lineages).toEqual([]);
+      expect(env.settle).toHaveBeenCalledOnce();
+    });
+
+    test('late delivery preserves a future deadline on a blocked click', async () => {
+      const env = lateEnv('outside');
+      env.clock.now = 500;
+      env.config.B1.metadata.awaiting_user = 'pending';
+      const before = env.store.snapshot(WS).lineages;
+
+      await env.scheduler.retryNow(WS, 'B1');
+
+      expect(env.store.snapshot(WS).lineages).toEqual(before);
+      expect(env.settle).not.toHaveBeenCalled();
+    });
+
+    test.each([
+      ['parallel', 'now', false],
+      ['s1', 'due', true],
+      ['outside', 'boot', false],
+      ['s1', 'lost', true]
+    ])(
+      'late delivery finishes only the original %s attempt on %s (session %s)',
+      async (lane, trigger, session) => {
+        const env = lateEnv(String(lane), Boolean(session));
+        if (trigger === 'lost') {
+          env.store.applyRetryEvent(WS, {
+            event: { kind: 'retry_succeeded', bead_id: 'B1' }
+          });
+        }
+
+        if (trigger === 'now') {
+          await Promise.all([
+            env.scheduler.retryNow(WS, 'B1'),
+            env.scheduler.retryNow(WS, 'B1')
+          ]);
+        } else {
+          const scheduler = trigger === 'due' ? env.scheduler : env.restart();
+          await scheduler.reconcile(WS);
+          await scheduler.recoverControls(WS);
+          await vi.advanceTimersByTimeAsync(0);
+          await flush();
+        }
+
+        const q = env.store.snapshot(WS);
+        expect(q.lineages).toEqual([]);
+        expect(env.store.readAttemptsForBead(WS, 'B1')).toMatchObject([
+          { attempt_id: 'a', status: 'done' }
+        ]);
+        expect(env.runner.spawnOrder).toEqual([]);
+        expect(env.settle).toHaveBeenCalledTimes(1);
+      }
+    );
+
+    /** @param {boolean} outside
+     * @param {number} subscribers
+     * @param {boolean} [merged]
+     */
+    function retryPr(outside, subscribers, merged = false) {
+      const store = makeQueueStore();
+      const registry = createExternalPrStore();
+      const pr_url = 'https://github.com/o/r/pull/23';
+      const head_sha = 'e'.repeat(40);
+      const bead_id = 'B1';
+      const attempt_id = 'pr-source';
+      const row = { bead_id, pr_url, pr_number: 23 };
+      registry.replace(WS, [
+        row,
+        ...(subscribers
+          ? []
+          : [
+              {
+                bead_id: 'B2',
+                pr_url: 'https://github.com/o/r/pull/42',
+                pr_number: 42
+              }
+            ])
+      ]);
+      const refresh = vi.fn(async () => {});
+      const prDetail = vi.fn(async () => ({
+        state: /** @type {const} */ ('ok'),
+        data: {
+          number: 23,
+          url: pr_url,
+          head_ref: bead_id,
+          head_sha,
+          base_ref: 'main',
+          state: merged ? 'MERGED' : 'OPEN',
+          merge_sha: merged ? 'a'.repeat(40) : null,
+          mergeable: 'MERGEABLE',
+          merge_state_status: 'CLEAN'
+        }
+      }));
+      /** @type {ReturnType<typeof createPrPoller>} */
+      let poller;
+      const env = stallEnv({
+        store,
+        observeRetryPr: (
+          /** @type {Parameters<typeof poller.observeRetryPr>[0]} */ input
+        ) => poller.observeRetryPr(input)
+      });
+      env.bd.statuses.B1 = 'resolved';
+      env.config.B1.metadata = {
+        route: 'spec_backed',
+        pr_url,
+        impl_review: 'codex@' + head_sha
+      };
+      if (!outside) {
+        seedLanes(store, { s1: [bead_id] });
+      }
+      seedAttempt(store, attempt_id, bead_id, {
+        status: 'retry_wait',
+        target_base: 'main',
+        retry: {
+          cause: 'network',
+          origin_attempt_id: attempt_id,
+          attempts: 1,
+          max: 3,
+          next_at: 5000
+        }
+      });
+      store.restoreRetryLineage(WS, { attempt_id, at: 5000 });
+      const onMerged = vi.fn(async () => ({ ok: true }));
+      poller = createPrPoller({
+        onMerged,
+        workspace: WS,
+        repo: '/repo',
+        store,
+        gh: { prDetail, repoSlug: async () => 'o/r' },
+        observations: createPrObservationStore(),
+        getSubscriberCount: () => subscribers,
+        readIssue: env.bd.readIssue,
+        external: { refresh, list: () => registry.list(WS) },
+        retryDelivery: (id) => env.scheduler.observeRetryDelivery(WS, id)
+      });
+      return { ...env, poller, prDetail, refresh, attempt_id, onMerged };
+    }
+
+    test('late delivery retires the outside retry on external merge promotion', async () => {
+      const env = retryPr(true, 1, true);
+
+      await env.poller.tick();
+
+      const queue = env.store.snapshot(WS);
+      expect(env.onMerged).toHaveBeenCalledOnce();
+      expect(queue.pr_wait).toMatchObject([
+        { bead_id: 'B1', external: true, merge_sha: 'a'.repeat(40) }
+      ]);
+      expect(queue.lineages).toEqual([]);
+      expect(queue.attempts[env.attempt_id].status).toBe('superseded');
+    });
+
+    test('late delivery reads only the submitted PR with no polling demand', async () => {
+      const env = retryPr(false, 0);
+
+      await env.scheduler.retryNow(WS, 'B1');
+
+      const queue = env.store.snapshot(WS);
+      expect(queue.auto_merge).toBe(false);
+      expect(env.prDetail.mock.calls).toEqual([['/repo', 23]]);
+      expect(env.refresh).not.toHaveBeenCalled();
+      expect(queue.pr_wait).toMatchObject([
+        { bead_id: 'B1', serial_lane_id: 's1' }
+      ]);
+      expect(queue.lineages).toEqual([]);
+      expect(env.runner.spawnOrder).toEqual([]);
+    });
+
+    test.each([
+      { outside: false, check: false },
+      { outside: true, check: false },
+      { outside: false, check: true },
+      { outside: true, check: true }
+    ])(
+      'late delivery lets the regular PR poll retire a future or stopped retry (outside $outside, check $check)',
+      async ({ outside, check }) => {
+        const env = retryPr(outside, 1);
+        if (check) {
+          delete env.config.B1.metadata.impl_review;
+          await env.scheduler.retryNow(WS, 'B1');
+          expect(
+            env.store.snapshot(WS).attempts[env.attempt_id].late_delivery?.state
+          ).toBe('check');
+        }
+
+        await env.poller.tick();
+
+        const queue = env.store.snapshot(WS);
+        expect(queue.lineages).toEqual([]);
+        expect(queue.pr_wait).toHaveLength(outside ? 0 : 1);
+        expect(env.store.readAttempt(WS, 'B1', env.attempt_id)?.status).toBe(
+          'superseded'
+        );
+        expect(env.runner.spawnOrder).toEqual([]);
+      }
+    );
+
+    test.each(['parallel', 's1', 'outside'])(
+      'late delivery hands off one recorded PR from %s',
+      async (lane) => {
+        const store = makeQueueStore();
+        const pr_url = 'https://github.com/o/r/pull/23';
+        const head_sha = 'e'.repeat(40);
+        const observeRetryPr = vi.fn(async (/** @type {any} */ input) => {
+          if (await input.adopt(false)) {
+            store.reconcileExternalPrWait(WS, {
+              bead_id: input.bead_id,
+              head_ref: input.bead_id,
+              pr_url: input.pr_url,
+              external_accepted: lane === 'outside'
+            });
+          }
+          return null;
+        });
+        const env = stallEnv({ store, observeRetryPr });
+        if (lane !== 'outside') {
+          seedLanes(store, { [lane]: ['B1'] });
+        }
+        seedAttempt(store, 'a', 'B1', {
+          status: 'retry_wait',
+          target_base: 'main',
+          retry: {
+            cause: 'network',
+            origin_attempt_id: 'a',
+            attempts: 1,
+            max: 3,
+            next_at: 5
+          }
+        });
+        store.restoreRetryLineage(WS, { attempt_id: 'a', at: 5 });
+        env.bd.statuses.B1 = 'resolved';
+        env.config.B1.metadata = {
+          route: 'spec_backed',
+          pr_url,
+          impl_review: 'codex@' + head_sha
+        };
+
+        await env.scheduler.retryNow(WS, 'B1');
+        await env.restart().reconcile(WS);
+
+        const queue = store.snapshot(WS);
+        expect(observeRetryPr).toHaveBeenCalledOnce();
+        expect(queue.lineages).toEqual([]);
+        expect(store.readAttempt(WS, 'B1', 'a')?.status).toBe('superseded');
+        expect(queue.pr_wait).toHaveLength(lane === 'outside' ? 0 : 1);
+        expect(env.runner.spawnOrder).toEqual([]);
+      }
+    );
+
+    test('late delivery keeps a check across restart and observes again only on a new request', async () => {
+      const env = lateEnv('outside');
+      env.observeLateDelivery.mockResolvedValue({ reason: 'remote_unknown' });
+
+      await env.scheduler.retryNow(WS, 'B1', undefined, 'first');
+      const restarted = env.restart();
+      await restarted.reconcile(WS);
+      await restarted.retryNow(WS, 'B1', undefined, 'first');
+      const stopped = env.store.snapshot(WS);
+      env.observeLateDelivery.mockResolvedValue({ sha: env.sha, target: null });
+      await restarted.retryNow(WS, 'B1', undefined, 'new');
+
+      expect(stopped.lineages).toEqual([]);
+      expect(stopped.attempts.a).toMatchObject({
+        retry: { next_at: null, attempts: 1 },
+        late_delivery: { state: 'check', reason: 'remote_unknown' }
+      });
+      expect(env.resultUnconfirmed).toHaveBeenCalledTimes(1);
+      expect(env.settle).toHaveBeenCalledTimes(1);
+      expect(env.runner.spawnOrder).toEqual([]);
+    });
+
+    test.each(['withdraw', 'discard', 'replacement', 'write'])(
+      'late delivery abandons an observation interrupted by %s',
+      async (change) => {
+        const env = lateEnv('parallel');
+        if (change === 'write') {
+          vi.spyOn(env.store, 'takeLateDelivery').mockImplementation(() => {
+            throw new Error('read only');
+          });
+        } else {
+          env.observeLateDelivery.mockImplementationOnce(async () => {
+            if (change === 'replacement') {
+              seedAttempt(env.store, 'next', 'B1', { status: 'failed' });
+            } else if (change === 'discard') {
+              seedActiveDiscard(env.store, 'B1', 'a');
+            } else {
+              env.store.remove(WS, {
+                expected_revision: env.store.snapshot(WS).revision,
+                bead_id: 'B1'
+              });
+              env.store.place(WS, {
+                expected_revision: env.store.snapshot(WS).revision,
+                bead_id: 'B1'
+              });
+            }
+            return { sha: env.sha, target: null };
+          });
+        }
+
+        await env.scheduler.retryNow(WS, 'B1');
+
+        expect(env.settle).not.toHaveBeenCalled();
+        expect(env.runner.spawnOrder).toEqual([]);
+        expect(env.store.snapshot(WS).attempts.a.late_delivery).toBeUndefined();
+      }
+    );
+
+    test('late delivery rechecks a resolved dispatch refusal before deferring', async () => {
+      const env = lateEnv('parallel', false);
+      const read = env.bd.readIssue;
+      vi.spyOn(env.bd, 'readIssue')
+        .mockResolvedValueOnce({ id: 'B1', status: 'open' })
+        .mockResolvedValueOnce({ id: 'B1', status: 'open' })
+        .mockImplementation(read);
+
+      await env.scheduler.retryNow(WS, 'B1');
+
+      expect(env.store.snapshot(WS).lineages).toEqual([]);
+      expect(env.settle).toHaveBeenCalledTimes(1);
+      expect(env.runner.spawnOrder).toEqual([]);
+    });
+
     test('starts the rung of an attempt that ran outside the waiting lanes', async () => {
       const env = stallEnv({ verify: ghDown() });
       seedQueue(env.store, ['B1']);
@@ -67738,6 +68593,11 @@ console.log(JSON.stringify(record));
           async (/** @type {string} */ _id, /** @type {string} */ key) =>
             env.metadata[key] ?? null
         );
+        const close = vi.fn(
+          async (/** @type {string} */ _id, /** @type {string} */ status) => {
+            env.bd.statuses.S1 = status;
+          }
+        );
         const landing = createQuickfixLanding({
           workspace: WS,
           repo,
@@ -67746,9 +68606,7 @@ console.log(JSON.stringify(record));
           bd: {
             readIssue: (id) => env.bd.readIssue(id),
             readStatus: async () => env.bd.statuses.S1,
-            setStatus: async (_id, status) => {
-              env.bd.statuses.S1 = status;
-            },
+            setStatus: close,
             readMetadata
           },
           gitRun: async (args) => ({
@@ -67758,6 +68616,11 @@ console.log(JSON.stringify(record));
           }),
           worktree: {
             pathFor: () => '/wt/S1',
+            exists: () => removeCompleted.mock.calls.length === 0,
+            observeOwnedByBead: async () => ({
+              ok: true,
+              present: removeCompleted.mock.calls.length === 0
+            }),
             withTopologyLock: (_repo, fn) => fn(),
             removeIfDiscardable: removeCompleted,
             removeCompleted
@@ -67768,8 +68631,296 @@ console.log(JSON.stringify(record));
           }
         });
         Object.assign(env.quickfixLanding, landing);
-        return { ...env, readMetadata, removeCompleted, ensureDeploy };
+        return { ...env, readMetadata, removeCompleted, ensureDeploy, close };
       }
+
+      test.each(['due', 'click', 'restart'])(
+        'late delivery protects an idle restored folder through %s',
+        async (trigger) => {
+          const env = await directText(false);
+          env.observed.inputs.length = 0;
+          env.observed.text = false;
+          Object.assign(env.quickfixLanding, {
+            observeLateDelivery: async () => ({ sha: env.sha, target: null })
+          });
+          env.publish();
+          env.due();
+
+          if (trigger === 'click') {
+            await env.scheduler.retryNow(WS, 'S1');
+          } else {
+            await (
+              trigger === 'restart' ? env.restart() : env.scheduler
+            ).reconcileInteractiveSessions(WS);
+          }
+          const held = env.store.snapshot(WS);
+          const removed = env.removeCompleted.mock.calls.length;
+          env.ended();
+          await env.restart().reconcileInteractiveSessions(WS);
+          await env.pass();
+
+          expect(held.lineages).toEqual([]);
+          expect(held.attempts[env.attempt_id].late_delivery?.state).toBe(
+            'adopted'
+          );
+          expect(removed).toBe(0);
+          expect(env.closes).toHaveLength(0);
+          expect(env.launcher.launch).toHaveBeenCalledOnce();
+          expect(env.removeCompleted).toHaveBeenCalledOnce();
+          expect(env.store.snapshot(WS).done).toMatchObject([
+            { bead_id: 'S1' }
+          ]);
+        }
+      );
+
+      test.each(['held', 'text', 'question'])(
+        'late delivery pauses for a live %s before adopting',
+        async (kind) => {
+          const env = await directText(false);
+          env.observed.inputs.length = 0;
+          env.observed.text = kind === 'text';
+          env.observed.held = kind === 'held';
+          if (kind === 'question') {
+            env.pane.agent_attention = 'question';
+          }
+          env.publish();
+          env.due();
+
+          await env.pass();
+
+          expect(env.current().late_delivery).toBeUndefined();
+          expect(env.removeCompleted).not.toHaveBeenCalled();
+          expect(env.closes).toHaveLength(0);
+        }
+      );
+
+      /** @param {boolean} [deploys] */
+      async function lateWindow(deploys = false) {
+        const env = await directText(deploys);
+        const [entry] = env.observed.inputs.splice(0);
+        env.observed.text = false;
+        Object.assign(env.quickfixLanding, {
+          observeLateDelivery: async () => ({ sha: env.sha, target: null })
+        });
+        env.publish();
+        env.due();
+        return { ...env, entry };
+      }
+
+      test('late delivery resumes an adopted landing after the restored marker clears', async () => {
+        const env = await lateWindow();
+        const { store, attempt_id } = env;
+        const move = vi.spyOn(store, 'moveToDone');
+        await env.pass();
+        expect(env.current().late_delivery?.state).toBe('adopted');
+        expect(env.removeCompleted).not.toHaveBeenCalled();
+        env.ended();
+        store.updateAttempt(WS, {
+          attempt_id,
+          patch: { restored_window: undefined }
+        });
+        store.__clearCacheForTest();
+        const gone = readHubRecord(env.dir, 'gone.json', attempt_id);
+        expect(gone?.restored).toBe(true);
+        expect(env.current().restored_window).toBeUndefined();
+        expect(store.snapshot(WS).lineages).toEqual([]);
+
+        const restarted = env.restart();
+        await restarted.reconcile(WS);
+        await restarted.reconcile(WS);
+
+        expect(env.removeCompleted).toHaveBeenCalledOnce();
+        expect(env.close).toHaveBeenCalledOnce();
+        expect(move).toHaveBeenCalledOnce();
+        expect(store.snapshot(WS).done).toMatchObject([{ bead_id: 'S1' }]);
+        expect(env.closes).toEqual([]);
+        expect(env.launcher.launch).toHaveBeenCalledOnce();
+        expect(env.runner.spawnOrder).toEqual([]);
+      });
+
+      test.each(['retry', 'input'])(
+        'late delivery preserves newer settings after a failed %s adoption',
+        async (origin) => {
+          const env = await lateWindow(true);
+          if (origin === 'input') {
+            env.observed.inputs.push(env.entry);
+            env.observed.text = true;
+          }
+          env.ended();
+          env.store.updateAttempt(WS, {
+            attempt_id: env.attempt_id,
+            patch: {
+              workflow_mode_prior: 'standard',
+              exec_stamped_keys: ['orchestration_model'],
+              exec_restore_values: { orchestration_model: 'opus' }
+            }
+          });
+          await env.bd.setMetadata('S1', 'workflow_mode', 'fast_track');
+          await env.bd.setMetadata('S1', 'orchestration_model', 'sol');
+
+          if (origin === 'input') {
+            await env.pass();
+          } else {
+            await env.scheduler.retryNow(WS, 'S1');
+          }
+
+          const step = env.current().quickfix_landing?.failed_step;
+          const mode = await env.bd.readMetadata('S1', 'workflow_mode');
+          const model = await env.bd.readMetadata('S1', 'orchestration_model');
+          expect(env.ensureDeploy).toHaveBeenCalledOnce();
+          expect(step).toBe('repo_operations');
+          expect(mode).toBe('fast_track');
+          expect(model).toBe('sol');
+        }
+      );
+
+      test('late delivery persists the next observation of a busy window', async () => {
+        const env = await lateWindow();
+        env.pane.agent_running = '1';
+
+        await env.pass();
+
+        expect(makeQueueStore().snapshot(WS).lineages).toMatchObject([
+          {
+            next_at: env.clock.at + RETRY_DELAYS_MS[0],
+            deferred_reason: 'prior_window_active',
+            attempts: 1
+          }
+        ]);
+        expect(env.removeCompleted).not.toHaveBeenCalled();
+        expect(env.closes).toEqual([]);
+      });
+
+      test.each(['input', 'retry'])(
+        'late delivery finishes one shared result after restart when %s adopts first',
+        async (first) => {
+          const env = await lateWindow();
+          const adopt = vi.spyOn(env.store, 'takeLateDelivery');
+          const move = vi.spyOn(env.store, 'moveToDone');
+          env.observed.held = true;
+          await env.pass();
+          expect(adopt).not.toHaveBeenCalled();
+          expect(env.removeCompleted).not.toHaveBeenCalled();
+          env.observed.held = false;
+          const deliver = () => {
+            env.observed.text = true;
+            env.observed.inputs.push(env.entry);
+          };
+          if (first === 'input') {
+            deliver();
+          } else {
+            env.due();
+          }
+
+          await env.pass();
+          const recorded = env.current().quickfix_landing?.cursor;
+          expect(adopt).toHaveBeenCalledTimes(first === 'retry' ? 1 : 0);
+          if (first === 'retry') {
+            deliver();
+          }
+          await env.restart().reconcileInteractiveSessions(WS);
+          env.observed.text = !env.entry.released;
+          env.ended();
+          await env.restart().reconcileInteractiveSessions(WS);
+          await env.pass();
+
+          expect(recorded).toBe('branch_cleanup');
+          expect(env.entry.released).toBe(true);
+          expect(env.removeCompleted).toHaveBeenCalledOnce();
+          expect(env.close).toHaveBeenCalledOnce();
+          expect(move).toHaveBeenCalledOnce();
+          expect(env.closes).toEqual([]);
+          expect(env.store.snapshot(WS).lineages).toEqual([]);
+          expect(env.store.snapshot(WS).done).toMatchObject([
+            { bead_id: 'S1' }
+          ]);
+          expect(
+            env.pushes.filter(([kind]) =>
+              ['restoredWindow', 'resultUnconfirmed'].includes(kind)
+            )
+          ).toHaveLength(1);
+        }
+      );
+
+      test('late delivery alerts once for a different input result after adoption', async () => {
+        const env = await lateWindow();
+        await env.pass();
+        const prior = env.current().late_delivery;
+        if (!prior) {
+          throw new Error('missing adoption');
+        }
+        env.store.updateAttempt(WS, {
+          attempt_id: env.attempt_id,
+          patch: { late_delivery: { ...prior, target: env.old } }
+        });
+        env.observed.inputs.push(env.entry);
+        env.observed.text = true;
+        env.clock.at += 300001;
+
+        await env.pass();
+        await env.restart().reconcileInteractiveSessions(WS);
+
+        expect(env.entry.notified).toBe(true);
+        expect(env.entry.released).not.toBe(true);
+        expect(
+          env.pushes.filter(
+            ([kind, body]) =>
+              kind === 'resultUnconfirmed' && !body.delivery_reason
+          )
+        ).toHaveLength(1);
+        expect(env.removeCompleted).not.toHaveBeenCalled();
+        expect(env.closes).toEqual([]);
+      });
+
+      test.each(['adopt', 'branch_cleanup', 'parent_close', 'done'])(
+        'late delivery resumes a failed %s save without repeating effects',
+        async (stop) => {
+          const env = await lateWindow();
+          env.ended();
+          const { store } = env;
+          const update = store.updateAttempt;
+          let interrupted = false;
+          const fail = () => {
+            interrupted = true;
+            throw new Error('storage unavailable');
+          };
+          if (stop === 'adopt') {
+            vi.spyOn(store, 'takeLateDelivery').mockImplementationOnce(fail);
+          } else if (stop === 'done') {
+            vi.spyOn(store, 'moveToDone').mockImplementationOnce(fail);
+          } else {
+            vi.spyOn(store, 'updateAttempt').mockImplementation((ws, input) => {
+              if (
+                !interrupted &&
+                input.patch.quickfix_landing?.cursor === stop
+              ) {
+                return fail();
+              }
+              return update(ws, input);
+            });
+          }
+
+          await env.scheduler.retryNow(WS, 'S1');
+          const saved = makeQueueStore().snapshot(WS);
+          const cleanup_count = env.removeCompleted.mock.calls.length;
+          const closes = env.close.mock.calls.length;
+          await env.restart().retryNow(WS, 'S1');
+          await env.restart().reconcileInteractiveSessions(WS);
+
+          expect(interrupted).toBe(true);
+          expect(saved.done).toHaveLength(0);
+          expect(saved.lineages).toHaveLength(stop === 'adopt' ? 1 : 0);
+          expect(cleanup_count).toBe(
+            stop === 'parent_close' || stop === 'done' ? 1 : 0
+          );
+          expect(closes).toBe(stop === 'done' ? 1 : 0);
+          expect(env.removeCompleted).toHaveBeenCalledOnce();
+          expect(env.close).toHaveBeenCalledOnce();
+          expect(store.snapshot(WS).done).toMatchObject([{ bead_id: 'S1' }]);
+          expect(env.launcher.launch).toHaveBeenCalledOnce();
+          expect(env.closes).toEqual([]);
+        }
+      );
 
       test('W3 settles a no-change close following restored input once', async () => {
         const env = await directText();
@@ -76078,7 +77229,7 @@ describe('scheduler quick_fix deployment continuation', () => {
         repoOperations,
         now
       });
-      const { scheduler } = setup({
+      const { scheduler, bd: issues } = setup({
         config: { S1: { repo, route: 'quick_fix' } },
         store,
         quickfixLanding,
@@ -76086,7 +77237,7 @@ describe('scheduler quick_fix deployment continuation', () => {
         worktree,
         now
       });
-      return { store, scheduler, quickfixLanding, repoOperations };
+      return { store, scheduler, issues, quickfixLanding, repoOperations };
     }
 
     const worker = openWorker();
@@ -76120,6 +77271,90 @@ describe('scheduler quick_fix deployment continuation', () => {
       bd
     };
   }
+
+  test('late delivery leaves a failed deploy to the covering success after restart', async () => {
+    const env = deploymentWorkspace();
+    const { store, scheduler, issues, quickfixLanding, repoOperations } =
+      env.worker;
+    const attempt_id = ATTEMPT;
+    const retry = {
+      cause: 'network',
+      origin_attempt_id: attempt_id,
+      attempts: 1,
+      max: 3,
+      next_at: env.clock.at
+    };
+    store.updateAttempt(WS, {
+      attempt_id,
+      patch: { status: 'retry_wait', retry, finished_at: env.clock.at }
+    });
+    store.restoreRetryLineage(WS, { attempt_id, at: env.clock.at });
+    issues.readIssue = async (id) => ({
+      id,
+      status: 'resolved',
+      metadata: { route: 'quick_fix', impl_review: 'reviewer@' + HEAD }
+    });
+    vi.spyOn(quickfixLanding, 'observeLateDelivery').mockResolvedValue({
+      sha: HEAD,
+      target: null
+    });
+    await scheduler.retryNow(WS, 'S1');
+    const accepted = store.snapshot(WS).attempts[attempt_id];
+    expect(accepted.late_delivery?.state).toBe('adopted');
+    const id = String(accepted.quickfix_landing?.deploy_wait?.operation_id);
+    await repoOperations.reconcile(WS);
+    env.clock.at += 360000;
+    env.deploy_exit.code = 1;
+    await repoOperations.reconcile(WS);
+    scheduler.observeQuickfixDeployWaits(WS);
+    await vi.waitFor(() =>
+      expect(store.snapshot(WS).attempts[attempt_id].status).toBe('failed')
+    );
+    const failed = store.snapshot(WS).repo_operations[id];
+    const later = 'f'.repeat(40);
+    const next = store.ensureRepoOperation(WS, {
+      operation_id: 'later',
+      repo_id: failed.repo_id,
+      kind: 'deploy',
+      target_base: 'main',
+      target_sha: later,
+      effective_base_sha: later,
+      subjects: [{ bead_id: 'S2', merged_sha: later }],
+      script_mode: '100755',
+      script_blob_sha: failed.script_blob_sha
+    });
+    store.settleRepoOperation(WS, {
+      operation_id: 'later',
+      attempt_id: next.queue.repo_operations.later.attempt_id,
+      exit_code: 0,
+      signal: null
+    });
+    store.supersedeRepoOperation(WS, {
+      operation_id: id,
+      successor_id: 'later'
+    });
+    const restored = env.openWorker();
+    const proof = vi.spyOn(restored.quickfixLanding, 'observeLateDelivery');
+
+    await restored.scheduler.coveredQuickfix(
+      WS,
+      attempt_id,
+      /** @type {any} */ (null)
+    );
+    await vi.waitFor(() =>
+      expect(restored.store.snapshot(WS).done).toHaveLength(1)
+    );
+    env.openWorker().scheduler.observeQuickfixDeployWaits(WS);
+    await flush();
+
+    expect(restored.store.snapshot(WS).attempts[attempt_id]).toMatchObject({
+      status: 'done',
+      quickfix_coverage: { state: 'adopted', success_id: 'later' }
+    });
+    expect(proof).not.toHaveBeenCalled();
+    expect(env.worktree.removeCompleted).toHaveBeenCalledOnce();
+    expect(env.bd.setStatus).toHaveBeenCalledExactlyOnceWith('S1', 'closed');
+  });
 
   async function skippedQuickfix() {
     const env = deploymentWorkspace(true);

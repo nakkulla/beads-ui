@@ -37,6 +37,58 @@ const NEW_SHA = 'c'.repeat(40);
 const BASE_SHA = 'b'.repeat(40);
 const PR_URL = 'https://github.com/o/r/pull/304';
 
+test.each([
+  { state: 'OPEN', patch: {}, accepted: true },
+  { state: 'MERGED', patch: { merge_sha: NEW_SHA }, accepted: true },
+  { state: 'MERGED', patch: {}, accepted: false },
+  { state: 'CLOSED', patch: {}, accepted: false },
+  { state: 'OPEN', patch: { number: 999 }, accepted: false },
+  { state: 'OPEN', patch: { head_sha: NEW_SHA }, accepted: false },
+  { state: 'OPEN', patch: { head_ref: 'other' }, accepted: false },
+  { state: 'OPEN', patch: { base_ref: 'other' }, accepted: false },
+  {
+    state: 'OPEN',
+    patch: { url: 'https://github.com/x/y/pull/304' },
+    accepted: false
+  }
+])(
+  'late delivery observes only the recorded $state PR with $patch without demand',
+  async ({ state, patch, accepted }) => {
+    const onMerged = vi.fn(async () => ({ ok: true }));
+    const external = externalOf([
+      { bead_id: 'UI-1', pr_url: PR_URL },
+      { bead_id: 'UI-2', pr_url: 'https://github.com/o/r/pull/200' }
+    ]);
+    const { poller, prDetail } = makePoller({
+      queue: queueOf({ pr_wait: [] }),
+      originSlug: 'o/r',
+      subscribers: 0,
+      onMerged,
+      external,
+      detail: {
+        state: 'ok',
+        data: detailOf(/** @type {any} */ ({ state, ...patch }))
+      }
+    });
+    const adopt = vi.fn(async () => true);
+
+    await poller.observeRetryPr({
+      bead_id: 'UI-1',
+      pr_url: PR_URL,
+      head_sha: SHA,
+      target_base: 'main',
+      adopt
+    });
+
+    expect(prDetail.mock.calls).toEqual([['/repo', 304]]);
+    expect(external.refresh).not.toHaveBeenCalled();
+    expect(adopt).toHaveBeenCalledTimes(accepted ? 1 : 0);
+    expect(onMerged).toHaveBeenCalledTimes(
+      accepted && state === 'MERGED' ? 1 : 0
+    );
+  }
+);
+
 afterEach(() => {
   vi.useRealTimers();
   __resetTimingSettingsForTest();
