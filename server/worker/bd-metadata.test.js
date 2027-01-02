@@ -60,6 +60,45 @@ function createBdMetadata(deps = {}) {
   });
 }
 
+describe('worker/bd-metadata hold history', () => {
+  test.each([
+    [['open', 'open', 'in_progress', 'deferred'], false],
+    [['open', 'deferred', 'open', 'in_progress'], true],
+    [['open', 'closed', 'in_progress'], true],
+    [['open'], false]
+  ])(
+    'reads %j, newest first, as held since release: %s',
+    async (rows, held) => {
+      const runJson = vi.fn(async () => ({
+        ok: true,
+        data: rows.map((status) => ({ Issue: { id: 'UI-1', status } }))
+      }));
+      const bd = createBdMetadataModule(/** @type {any} */ ({ runJson }));
+
+      const result = await bd.heldSinceRelease('UI-1');
+
+      expect(result).toBe(held);
+      expect(runJson).toHaveBeenCalledExactlyOnceWith(
+        'history',
+        ['history', 'UI-1', '--json'],
+        expect.objectContaining({ expected_id: 'UI-1' })
+      );
+    }
+  );
+
+  test('throws when the history cannot be read', async () => {
+    const runJson = async () => ({
+      ok: false,
+      error: { code: 'bd_exit_error' }
+    });
+    const bd = createBdMetadataModule(/** @type {any} */ ({ runJson }));
+
+    const result = bd.heldSinceRelease('UI-1');
+
+    await expect(result).rejects.toThrow('issue history unavailable');
+  });
+});
+
 describe('worker/bd-metadata argv contract', () => {
   test.each([
     ['lost', null],

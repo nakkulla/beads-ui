@@ -2800,6 +2800,7 @@ export function interactiveSessionClosingTemplate(views) {
  * @property {number|string} [created_at] - Bead 생성 시각 (UI-d7pw §4).
  * @property {number|string} [updated_at] - Bead 수정 시각 (UI-d7pw §4).
  * @property {number} [done_at] - 완료 레인 진입 시각 = 완료 시각 (UI-rkly §3).
+ * @property {boolean} [direct_prerequisite] - The direct session owns execution while this row waits.
  * @property {number} [added_at] - 대기 레인 진입 시각 (UI-q1tg §3.3). 유예 칩과
  * `[지금 시작]`의 유일한 판정 재료이고, 대기 행이 아니면 필드 자체가 없다.
  * @property {import('./lane-model.js').LaneGate} [gate] - 이 행의 자동 디스패치를
@@ -3102,11 +3103,14 @@ export function graceChipTemplate(item, now = Date.now()) {
  * `serial_lane_not_head`로 거절할 자리다. 순번을 모르면 지우지 않는다
  * (fail-closed). 유예 칩·게이트 칩 자체는 그대로 그린다.
  *
- * @param {{ id: string, launch?:import('./launch-feedback.js').LaunchNotice, cpu_wait?:{at:number,deadline_at:number}, added_at?: number, lane?: string, queue_index?: number, manual_only?: boolean, gate?: import('./lane-model.js').LaneGate }} item
+ * @param {{ id: string, direct_prerequisite?: boolean, launch?:import('./launch-feedback.js').LaunchNotice, cpu_wait?:{at:number,deadline_at:number}, added_at?: number, lane?: string, queue_index?: number, manual_only?: boolean, gate?: import('./lane-model.js').LaneGate }} item
  * @param {number} [now]
  * @returns {import('lit-html').TemplateResult|''}
  */
 export function startNowButtonTemplate(item, now = Date.now()) {
+  if (item.direct_prerequisite) {
+    return '';
+  }
   if (
     typeof item.lane === 'string' &&
     /^s[1-5]$/.test(item.lane) &&
@@ -4621,7 +4625,9 @@ export function queueRowOps(item, options = {}) {
     // 점유 ghost 행은 자리가 아니라 실행 타일의 그림자다 — 조작은 그 타일에 있다.
     return undefined;
   }
-  const force_button = forceButton({ kind: 'bead', bead_id: item.id });
+  const force_button = item.direct_prerequisite
+    ? ''
+    : forceButton({ kind: 'bead', bead_id: item.id });
   if (item.draggable !== true || item.done === true) {
     return html`<span class="worker-mini__actions worker-mini__rowops"
       >${force_button}</span

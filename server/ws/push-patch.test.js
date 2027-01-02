@@ -10,7 +10,12 @@ import { crossRepoTokenTotal } from '../../app/views/monitor/usage.js';
 import { assignmentChip } from '../../app/views/worker/difficulty.js';
 import { buildLanes } from '../../app/views/worker/lane-model.js';
 import { prWaitRowsOf } from '../../app/views/worker/pr-wait-row.js';
+import {
+  buildMonitorPipeline,
+  buildMonitorWorkspacesState
+} from './monitor-handlers.js';
 import { pushKeyed, pushQueueFrames } from './push-patch.js';
+import { decorateQueue } from './worker-handlers.js';
 
 /** @import { KeyedSubscriber } from './push-patch.js' */
 
@@ -275,6 +280,122 @@ function bodyOf(channel, queue) {
     ? { root_dir: queue.root_dir, queue }
     : { workspaces: [queue], workspaces_state: [] };
 }
+
+test.each(/** @type {const} */ (['worker-queue', 'monitor-pipeline']))(
+  'W5 carries only public direct waits through %s updates and withdrawal',
+  (channel) => {
+    const root_dir = '/tmp/example/direct-wait';
+    const bead_id = 'UI-1';
+    const position = { lane: 'parallel', index: 0 };
+    const full = fixture();
+    const summary = fixture();
+    summary.sub.summary = true;
+    const private_fields = {
+      session_id: 'private-session',
+      original_session_id: 'private-original',
+      round: 974635,
+      reservation_id: 'private-reservation',
+      request_id: 'private-request',
+      evidence: { path: '/private-evidence' },
+      account: 'private-account'
+    };
+    const reasons = [{ bead_id, code: 'relay_unconfirmed' }];
+
+    for (const state of ['waiting', 'input', 'cancelled']) {
+      const queue = decorateQueue(root_dir, {
+        revision: 1,
+        attempts: {},
+        exec_defaults: {},
+        queue:
+          state === 'cancelled'
+            ? [{ bead_id: 'UI-2' }]
+            : [{ bead_id }, { bead_id: 'UI-2' }],
+        serial_lanes: [],
+        pr_wait: [],
+        done: [],
+        direct_prerequisites: {
+          [bead_id]: {
+            ...private_fields,
+            bead_id,
+            seat: position,
+            state,
+            reasons: state === 'input' ? reasons : []
+          }
+        }
+      });
+      const body =
+        channel === 'worker-queue'
+          ? { root_dir, queue }
+          : {
+              workspaces: buildMonitorPipeline({
+                listWorkspaces: () => [{ path: root_dir }],
+                listHidden: () => [],
+                snapshotFor: () => queue,
+                runnableFor: () => [],
+                sessionActiveFor: () => [],
+                deferredFor: () => [],
+                titleCache: () => null
+              }),
+              workspaces_state: []
+            };
+      pushQueueFrames([full.sub, summary.sub], channel, body);
+    }
+
+    const prefix = channel === 'worker-queue' ? 'queue' : `ws/${root_dir}`;
+    for (const { frames } of [full, summary]) {
+      const first = frames[0].payload;
+      expect((first.queue ?? first.workspaces[0]).direct_prerequisites).toEqual(
+        [{ bead_id, position, state: 'waiting', prerequisite_reasons: [] }]
+      );
+      expect(frames[1].payload.set[`${prefix}/direct_prerequisites`]).toEqual([
+        { bead_id, position, state: 'input', prerequisite_reasons: reasons }
+      ]);
+      expect(frames[2].payload.set[`${prefix}/direct_prerequisites`]).toEqual(
+        []
+      );
+      expect(JSON.stringify(frames)).not.toMatch(/private-|"round":974635/);
+    }
+  }
+);
+
+test('W5 counts a direct seat once as waiting despite overlapping execution records', () => {
+  const bead_id = 'UI-1';
+  const snapshot = {
+    queue: [{ bead_id }],
+    direct_prerequisites: [
+      {
+        bead_id,
+        position: { lane: 'parallel', index: 0 },
+        state: 'waiting',
+        prerequisite_reasons: []
+      }
+    ],
+    attempts: {
+      old: { bead_id, attempt_id: 'old', status: 'running', started_at: 1 }
+    },
+    pr_wait: [{ bead_id }]
+  };
+
+  const [workspace] = buildMonitorWorkspacesState({
+    listWorkspaces: () => [{ path: '/tmp/example/direct-wait' }],
+    listHidden: () => [],
+    snapshotFor: () => snapshot,
+    issuePrefixFor: () => null,
+    sessionDefaultsFor: () => ({ values: {}, warnings: [] }),
+    workspaceAccountsFor: () => null,
+    runnerCatalog: () => ({}),
+    runnableFor: () => [],
+    sessionActiveFor: () => [{ bead_id }]
+  });
+
+  expect(workspace.counts).toEqual({
+    running: 0,
+    session_active: 0,
+    queue: 1,
+    pr_wait: 0,
+    runnable: 0
+  });
+});
 
 test.each(/** @type {const} */ (['worker-queue', 'monitor-pipeline']))(
   'tracks the current quick_fix deployment across %s summary frames',

@@ -137,6 +137,17 @@ export function queueFilePath(workspace_root) {
 
 /**
  * @param {string} workspace_root
+ * @param {string} [queue_file] - Follow a store's custom queue location too.
+ */
+export function directPrerequisitesPath(
+  workspace_root,
+  queue_file = queueFilePath(workspace_root)
+) {
+  return path.join(path.dirname(queue_file), 'direct-prerequisites.json');
+}
+
+/**
+ * @param {string} workspace_root
  * @returns {string} Per-workspace append-only repo-operation archive.
  */
 export function repoOperationArchivePath(workspace_root) {

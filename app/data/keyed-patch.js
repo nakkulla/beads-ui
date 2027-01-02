@@ -62,13 +62,26 @@ export function assembleWorkerQueue(map) {
       queue_fields.push([key.slice('queue/'.length), value]);
     }
   }
-  return {
-    root_dir: map.get('root_dir'),
-    queue: {
-      ...Object.fromEntries(queue_fields),
-      attempts: Object.fromEntries(attempts)
-    }
-  };
+  const queue = Object.fromEntries(queue_fields);
+  queue.attempts = Object.fromEntries(attempts);
+  // Both tabs render PR rows straight from pr_wait, outside buildLanes.
+  // Keep the keyed baseline intact so removing a wait restores an unchanged PR.
+  if (
+    Array.isArray(queue.direct_prerequisites) &&
+    queue.direct_prerequisites.length &&
+    Array.isArray(queue.pr_wait) &&
+    queue.pr_wait.length
+  ) {
+    const waiting = new Set(
+      queue.direct_prerequisites.map(
+        (/** @type {{bead_id: string}} */ wait) => wait.bead_id
+      )
+    );
+    queue.pr_wait = queue.pr_wait.filter(
+      (/** @type {{bead_id: string}} */ row) => !waiting.has(row.bead_id)
+    );
+  }
+  return { root_dir: map.get('root_dir'), queue };
 }
 
 /**

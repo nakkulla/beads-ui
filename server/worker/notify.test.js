@@ -2300,6 +2300,37 @@ test('W4 preserves unsent input and excludes private details from the restored w
   );
 });
 
+test.each([
+  ['approval_invalid', '승인'],
+  ['evidence_invalid', '등록 자료'],
+  ['workspace_changed', '작업 폴더'],
+  ['delivery_unknown', '전달 결과'],
+  ['claim_pending', '인수'],
+  ['registration_failed', '등록 복구'],
+  ['private-unknown', '재개 상태']
+])('W4 sends one safe direct session notice for %s', async (code, reason) => {
+  const spawn = makeFakeSpawn();
+  const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+  const notice = {
+    bead_id: 'UI-1',
+    code,
+    next: 'check_session',
+    session_id: 'private-session',
+    evidence: { path: '/private-file' },
+    topic: 'private-topic'
+  };
+
+  await notifier.directPrerequisite(notice);
+
+  expect(spawn.calls).toHaveLength(1);
+  const message = messageOf(spawn.last());
+  expect(message).toContain('⏸️ 직접 세션 재개 확인 필요 — UI-1');
+  expect(message).toContain(reason);
+  expect(message).toMatch(/(원래 대화|이슈).*확인해 주세요/);
+  expect(message).not.toContain(code);
+  expect(message).not.toMatch(/private-|check_session/);
+});
+
 test('identifies a lost hub connection by issue, reason and window', async () => {
   const spawn = makeFakeSpawn();
   const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });

@@ -15,6 +15,7 @@ import {
   forceWorker,
   reconcileWorkerRepoOperations,
   workerAttached,
+  workerDirectPrerequisite,
   workerLaunchFeedback,
   workerRepoOperationCoordinator
 } from '../worker/attach.js';
@@ -28,6 +29,7 @@ import {
 } from '../worker/authoring-evidence.js';
 import { verifyAuthoringPlacement } from '../worker/authoring-placement.js';
 import { validDeployRequest } from '../worker/deploy-exclusion.js';
+import { validDirectRequest } from '../worker/direct-prerequisite.js';
 import { WAIT_ID_RE } from '../worker/external-wait/contract.js';
 import { recommendPlacement } from '../worker/placement-recommend.js';
 import { targetKeys } from '../worker/queue-actions.js';
@@ -40,6 +42,7 @@ import { placeBeadInQueue } from '../worker/queue-place.js';
 import { validAutoPosition } from '../worker/queue-registration.js';
 import { isRelocation, relocateQueue } from '../worker/queue-relocate.js';
 import { removeBeadFromQueue } from '../worker/queue-remove.js';
+import { publicDirectPrerequisites } from '../worker/queue-store.js';
 import { validRequestRef } from '../worker/request-origin.js';
 import { getWorkerRuntime } from '../worker/runtime.js';
 import {
@@ -355,6 +358,32 @@ export function workerQueueGetHandler(req, res) {
 }
 
 /**
+ * @param {Request} req
+ * @param {Response} res
+ */
+export async function workerDirectPrerequisiteHandler(req, res) {
+  res.set('Cache-Control', 'no-store');
+  const root = workspaceKeyOf(req.body?.root_dir);
+  if (!root || !validDirectRequest(req.body)) {
+    res.status(400).json({ ok: false, error: 'bad_request' });
+    return;
+  }
+  const { operation, version, bead_id, round, request_id } = req.body;
+  const result = await workerDirectPrerequisite(root, req.body);
+  res.status(200).json(
+    result ?? {
+      ok: true,
+      operation,
+      version,
+      bead_id,
+      round,
+      request_id,
+      outcome: 'unknown'
+    }
+  );
+}
+
+/**
  * The queue a session reads and the queue a force request answers with
  * (worker-force-api §1): one projection, so the two never disagree.
  *
@@ -370,6 +399,8 @@ function sessionQueueView(workspace_key) {
     auto_position: true,
     queue_actions: 1,
     shared_spec_version: SHARED_SPEC_VERSION,
+    direct_prerequisite: { version: 1 },
+    direct_prerequisites: publicDirectPrerequisites(queue),
     ...(launch_feedback ? { launch_feedback } : {}),
     serial_lane_count: queue.serial_lane_count,
     lanes: projectLanes(queue),

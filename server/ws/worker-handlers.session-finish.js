@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { runShell } from '../bd.js';
 import { beadDeferLockKey } from '../worker/bead-defer.js';
+import { activeDirectWait } from '../worker/queue-store.js';
 import { hasExternalWaitKey } from '../worker/runnable-cache.js';
 import {
   isSafeSessionId,
@@ -266,11 +267,15 @@ function createDirectAction(deps, operation) {
       if (queue.session_handoffs?.[bead_id]) {
         return refuse('handoff_pending');
       }
+      const wait =
+        operation === 'continue' && bead?.status === 'open'
+          ? activeDirectWait(queue, bead_id)
+          : undefined;
       if (
         !bead ||
-        bead.status !== 'in_progress' ||
+        (!wait && bead.status !== 'in_progress') ||
         hasExternalWaitKey(bead) ||
-        sessionExcludedBeadIds(queue).has(bead_id)
+        sessionExcludedBeadIds(queue, wait ? bead_id : undefined).has(bead_id)
       ) {
         return refuse('not_session_tile');
       }
@@ -279,6 +284,12 @@ function createDirectAction(deps, operation) {
         return refuse('no_session_ref');
       }
       const { session_id, provider: agent } = entry;
+      if (
+        wait &&
+        (wait.original_session_id !== session_id || wait.agent !== agent)
+      ) {
+        return refuse('session_changed');
+      }
       if (
         (operation === 'continue' || session !== undefined) &&
         (session?.provider !== agent || session.session_id !== session_id)
@@ -341,7 +352,7 @@ function createDirectAction(deps, operation) {
       const latest = await deps.readBead(root_dir, bead_id);
       if (
         !latest ||
-        latest.status !== 'in_progress' ||
+        latest.status !== (wait ? 'open' : 'in_progress') ||
         hasExternalWaitKey(latest)
       ) {
         return refuse('not_session_tile');
@@ -357,7 +368,10 @@ function createDirectAction(deps, operation) {
       const fresh = deps.snapshot(root_dir);
       if (
         fresh.session_handoffs?.[bead_id] ||
-        sessionExcludedBeadIds(fresh).has(bead_id) ||
+        (wait && activeDirectWait(fresh, bead_id)?.round !== wait.round) ||
+        sessionExcludedBeadIds(fresh, wait ? bead_id : undefined).has(
+          bead_id
+        ) ||
         workerOwnsSession(deps, root_dir, bead_id, session_id)
       ) {
         return refuse('session_mismatch');

@@ -38,6 +38,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { externalJobIdentity } from '../../app/protocol.js';
 import {
   UNKNOWN_FAILURE_TEXT,
+  directPrerequisiteLines,
   failureCauseSentence,
   priorWindowDelayLines,
   reportedFailureSummary,
@@ -82,6 +83,7 @@ const TITLE = {
   condition_wait: `${SENDER} ⏳ 배포 조건 대기`,
   startup_wait: `${SENDER} ⏳ 시작 화면 대기`,
   prior_window_delay: `${SENDER} ⏳ 이전 창 정리 대기`,
+  direct_prerequisite: `${SENDER} ⏸️ 직접 세션 재개 확인 필요`,
   startup_advance: `${SENDER} ⏩ 시작 화면 자동 진행`,
   hold: `${SENDER} ⏸️ 머지 보류`,
   github_wait: `${SENDER} ⏳ GitHub 연결 대기`,
@@ -132,6 +134,7 @@ const ROUTES = Object.freeze({
   result_unconfirmed: RING,
   hub_unconfirmed: RING,
   restored_window: RING,
+  direct_prerequisite: RING,
   answer_unsettled: RING,
   conversation_unopened: RING,
   direct_placement: RING,
@@ -802,6 +805,7 @@ function failureConversationLine(conversation, options) {
  *   priorWindowDelay: (input: { bead_id: string, window: Parameters<typeof priorWindowDelayLines>[0], repo?: string|null }) => Promise<void>,
  *   hubUnconfirmed: (input: { bead_id: string, pane_id: string, reason: string }) => Promise<boolean>,
  *   restoredWindow: (input: { bead_id: string, pane_id: string, reason?: string }) => Promise<boolean>,
+ *   directPrerequisite: (input: { bead_id: string, code: string }) => Promise<void>,
  *   leafLimitQuestion: (input: { bead_id: string, repo?: string|null, text: string }) => Promise<boolean>,
  *   resultUnconfirmed: (input: { bead_id: string, repo?: string|null, first_line?: string|null, terminal_kind?: NonNullable<import('./runner/session.js').RunnerVerdict['terminal_result']>['kind']|null }) => Promise<boolean>,
  *   startupAutoAdvance: (input: { bead_id: string, title?: string|null, heading: string, choice: string, tmux_session?: string|null, tmux_window?: string|null, repo?: string|null }) => Promise<void>,
@@ -1910,6 +1914,17 @@ export function createNotifier(deps) {
         ),
         /^[\w:.-]+$/u.test(pane_id) ? `Herdr 창 ${pane_id}` : 'Herdr 복원 창',
         restoredWindowSentence(reason)
+      ]);
+    },
+
+    async directPrerequisite({ bead_id, code }) {
+      await announce('direct_prerequisite', { bead_id }, async () => [
+        headline(
+          TITLE.direct_prerequisite,
+          bead_id,
+          await lookupTitle(bead_id)
+        ),
+        ...directPrerequisiteLines(code)
       ]);
     },
 

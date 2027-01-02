@@ -1,4 +1,5 @@
 /** @import {SessionHandoff, Queue} from '../worker/queue-store.js' */
+import { randomUUID } from 'node:crypto';
 import {
   sessionOwnerRefusal,
   sessionOwnershipMaterial
@@ -7,6 +8,7 @@ import { isWorkerIneligible } from '../../app/utils/worker-eligibility.js';
 import { beadDeferLockKey } from '../worker/bead-defer.js';
 import {
   TERMINAL_ATTEMPT_STATUSES,
+  activeDirectWait,
   handoffSeat
 } from '../worker/queue-store.js';
 import { judgeQuickFixHandoff } from '../worker/quick-fix-handoff.js';
@@ -17,6 +19,7 @@ import {
   resolveSessionFile,
   sessionRefViews
 } from '../worker/session-ref.js';
+import { callPrerequisiteHub } from './direct-session.js';
 import { sessionExcludedBeadIds } from './lane-membership.js';
 import { inspectHumanSession } from './worker-handlers.session-finish.js';
 
@@ -55,6 +58,8 @@ export function createSessionHandoff(deps) {
     let held;
     /** @type {(()=>void)|undefined} */
     let release;
+    /** @type {(()=>Promise<boolean>)|undefined} */
+    let thaw;
     try {
       const first = await read();
       const entry = parseSessionRef(first?.metadata?.session_ref).at(-1);
@@ -77,8 +82,30 @@ export function createSessionHandoff(deps) {
       let bead = await read();
       const route = bead?.metadata?.route;
       const session_ref = bead?.metadata?.session_ref;
+      if (!store.directPrerequisitesAvailable(root_dir)) {
+        return refuse('session_unverified');
+      }
       const queue = snapshot();
       const saved = queue.session_handoffs[bead_id];
+      const wait = activeDirectWait(queue, bead_id);
+      if (wait && ['reserved', 'unknown', 'delivered'].includes(wait.state)) {
+        return refuse('session_unverified');
+      }
+      const retry_freeze =
+        wait?.frozen &&
+        wait.handoff_freeze &&
+        wait.handoff_freeze === wait.freezes.at(-1) &&
+        !saved?.steps.includes('placed');
+      if (
+        wait &&
+        (wait.original_session_id !== session_id ||
+          wait.agent !== provider ||
+          (wait.frozen && !retry_freeze) ||
+          wait.state === 'claiming' ||
+          Object.hasOwn(bead?.metadata || {}, 'awaiting_user'))
+      ) {
+        return refuse('handoff_changed');
+      }
       const seat = handoffSeat(queue, bead_id);
       const linked = saved && seat?.handoff === bead_id;
       if (
@@ -91,10 +118,86 @@ export function createSessionHandoff(deps) {
             route !== saved.route)) ||
         (route !== 'quick_fix' && route !== 'spec_backed') ||
         hasExternalWaitKey(bead) ||
-        (bead.status !== 'in_progress' && !(saved && bead.status === 'open')) ||
+        (bead.status !== 'in_progress' &&
+          !((saved || wait) && bead.status === 'open')) ||
         (saved?.steps.includes('open') && bead.status !== 'open')
       ) {
         return refuse('not_session_tile');
+      }
+      if (wait?.reservation_id) {
+        const status = await callPrerequisiteHub(
+          deps.runHub,
+          'status',
+          root_dir,
+          wait
+        );
+        if (
+          status?.ok !== true ||
+          !['completed', 'in_progress', 'refused'].includes(status.outcome) ||
+          !['registered', 'waiting', 'ready', 'blocked', 'frozen'].includes(
+            status.state
+          ) ||
+          !['restore', 'open', 'send'].every(
+            (key) => status.attempts?.[key] === 0
+          )
+        ) {
+          return refuse('session_unverified');
+        }
+      }
+      const freeze_id = wait?.handoff_freeze ?? randomUUID();
+      /**
+       * A retry uses the same freeze key. Only that operation can thaw it.
+       *
+       * @param {'cancel'|'freeze'|'thaw'} mode
+       */
+      async function changeWait(mode) {
+        const row = snapshot().direct_prerequisites[bead_id];
+        if (!wait || !row || row.round !== wait.round) {
+          return false;
+        }
+        if (
+          mode !== 'cancel' &&
+          (!row.frozen ||
+            row.handoff_freeze !== freeze_id ||
+            row.freezes.at(-1) !== freeze_id)
+        ) {
+          return false;
+        }
+        const reply = await callPrerequisiteHub(
+          deps.runHub,
+          'cancel',
+          root_dir,
+          row,
+          { mode, request_id: freeze_id }
+        );
+        if (reply?.outcome !== 'completed') {
+          return false;
+        }
+        if (mode === 'freeze') {
+          return reply.state === 'frozen';
+        }
+        if (mode === 'cancel') {
+          return (
+            row.state === 'cancelled' &&
+            ['cancelled', 'claimed'].includes(reply.state) &&
+            store.updateDirectPrerequisite(root_dir, row, {
+              hub_cancel_pending: false
+            }).ok
+          );
+        }
+        return (
+          typeof reply.state === 'string' &&
+          !['frozen', 'cancelled', 'claimed'].includes(reply.state) &&
+          store.updateDirectPrerequisite(root_dir, row, {
+            frozen: false,
+            slot: wait.slot
+          }).ok
+        );
+      }
+      if (retry_freeze) {
+        // A previous click may have stopped between the local and hub writes.
+        // Reuse its key even when this retry fails before its own freeze.
+        thaw = async () => (await changeWait('freeze')) && changeWait('thaw');
       }
       const attempts = queue.attempts;
       const material = sessionOwnershipMaterial({
@@ -103,7 +206,7 @@ export function createSessionHandoff(deps) {
         session_rows: [{ bead_id, status: bead.status, session_refs: [entry] }]
       });
       if (
-        (seat && !linked) ||
+        (seat && !linked && !wait) ||
         Object.values(attempts).some(
           (a) =>
             a.bead_id === bead_id &&
@@ -111,7 +214,10 @@ export function createSessionHandoff(deps) {
         ) ||
         sessionOwnerRefusal(attempts, bead_id, material[bead_id], false) ||
         (!linked &&
-          sessionExcludedBeadIds(deps.snapshot(root_dir)).has(bead_id))
+          sessionExcludedBeadIds(
+            deps.snapshot(root_dir),
+            wait ? bead_id : undefined
+          ).has(bead_id))
       ) {
         return refuse('prior_attempt_present');
       }
@@ -161,6 +267,7 @@ export function createSessionHandoff(deps) {
         body.state !== 'ended' ||
         !['resumable', 'ended'].includes(body.control)
       ) {
+        thaw = undefined;
         return refuse(reason || 'session_unverified');
       }
       const base = await deps.resolveBase();
@@ -225,6 +332,35 @@ export function createSessionHandoff(deps) {
         return current;
       }
       bead = await confirm(String(bead.status));
+      if (wait) {
+        if (route === 'quick_fix') {
+          const judgment = judgeQuickFixHandoff(bead);
+          if (
+            !judgment?.digest ||
+            (judgment.state !== 'reviewed' && judgment.missing.length)
+          ) {
+            return refuse('handoff_unreviewed');
+          }
+        }
+        if (!retry_freeze) {
+          const result = store.updateDirectPrerequisite(root_dir, wait, {
+            frozen: true,
+            slot: false,
+            handoff_freeze: freeze_id,
+            freezes: [...wait.freezes, freeze_id]
+          });
+          if (!result.ok) {
+            return refuse('handoff_changed');
+          }
+          revision = result.queue.revision;
+        }
+        if (!(await changeWait('freeze'))) {
+          thaw = undefined;
+          return refuse('session_unverified');
+        }
+        thaw = () => changeWait('thaw');
+        bead = await confirm(String(bead.status));
+      }
       if (!saved) {
         save();
       }
@@ -250,7 +386,7 @@ export function createSessionHandoff(deps) {
         }
       }
       if (!record.steps.includes('worktree')) {
-        if (bead.status !== 'in_progress') {
+        if (bead.status !== 'in_progress' && !wait) {
           return refuse('handoff_changed');
         }
         record.worktree_plan = await deps.worktree({
@@ -273,6 +409,10 @@ export function createSessionHandoff(deps) {
         handoff: bead_id,
         expected_revision: revision
       });
+      if (wait && result.applied) {
+        thaw = undefined;
+        await changeWait('cancel');
+      }
       return result.applied
         ? { bead_id, applied: true, reason: null }
         : refuse(
@@ -280,6 +420,18 @@ export function createSessionHandoff(deps) {
           );
     } catch (error) {
       const code = error instanceof Error ? error.message : '';
+      // A lost write or placement reply may have taken effect. Retain its
+      // freeze and step journal until the next click can read them back.
+      if (
+        ![
+          'handoff_changed',
+          'worktree_target_occupied',
+          'worktree_owner_ambiguous',
+          'worktree_identity_changed'
+        ].includes(code)
+      ) {
+        thaw = undefined;
+      }
       return refuse(
         /^(worktree_[a-z_]+|handoff_changed|session_unverified|base_unresolved)$/.test(
           code
@@ -288,6 +440,9 @@ export function createSessionHandoff(deps) {
           : 'handoff_failed'
       );
     } finally {
+      if (thaw) {
+        await thaw().catch(() => false);
+      }
       release?.();
       if (held) {
         in_flight.delete(held);

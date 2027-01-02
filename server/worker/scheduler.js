@@ -214,6 +214,7 @@ import { cpuStart } from './cpu-start.js';
 import * as default_delegation_monitor from './delegation-monitor.js';
 import { queryDeployEffect } from './deploy-effect.js';
 import { difficultyBead, recommendationEnv } from './difficulty.js';
+import { createDirectPrerequisites } from './direct-prerequisite.js';
 import { discardOperationActive } from './discard-phase.js';
 import { errorDetail } from './error-detail.js';
 import {
@@ -324,6 +325,7 @@ import {
   DEFAULT_SLOTS,
   MIN_SLOTS,
   TERMINAL_ATTEMPT_STATUSES as STORE_TERMINAL_ATTEMPT_STATUSES,
+  activeDirectWait,
   activeLaneLineages,
   attemptHoldsSerialLane,
   beadHoldsHandoffReservation,
@@ -739,7 +741,15 @@ function threadCommit(attempt, metadata, before) {
  * @param {unknown} close_reason
  * @returns {string[]|null}
  */
-function recordedLandingCommits(exec_receipt, close_reason) {
+export function recordedLandingCommits(exec_receipt, close_reason) {
+  // Squash merges record the target commit separately from unit receipts.
+  const landing =
+    typeof close_reason === 'string'
+      ? /^(?:merged|landed): ([0-9a-f]{40})$/u.exec(close_reason.trim())
+      : null;
+  if (landing) {
+    return [landing[1]];
+  }
   if (typeof exec_receipt === 'string' && exec_receipt.trim()) {
     const receipts = parseUnitReceipts(exec_receipt)?.map(
       (item) => item.receipt
@@ -1363,6 +1373,8 @@ export function withQuickFixSelfReview(base_prompt, block) {
 
 /**
  * @typedef {Object} SchedulerDeps
+ * @property {import('../ws/worker-handlers.session-finish.js').SessionFinishDeps['runHub']} [runHub]
+ * @property {string} [directLedgerDir]
  * @property {ReturnType<typeof import('./worker-delivery.js').createWorkerDelivery>} [workerDelivery]
  * @property {typeof sessionQuiescent} [sessionQuiescent]
  * @property {()=>{worker_result_record?:boolean}} [getResultConfig]
@@ -1438,6 +1450,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  *   readIssue?: (bead_id: string) => Promise<Record<string, any>>,
  *   findIssue?: (bead_id: string) => Promise<Record<string, any>|null>,
  *   listDeps?: (id:string)=>Promise<Record<string,any>[]>,
+ *   heldSinceRelease?: (id:string)=>Promise<boolean>,
  *   addDep?: (from_id: string, to_id: string, type: string) => Promise<void>,
  *   readyBeadIds?: () => Promise<Set<string>>
  * }} bd
@@ -1569,6 +1582,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * Completion coordinator settlement hook. Invoked only after the ordinary
  * attempt termination path has durably updated the record.
  * @property {{
+ *   directPrerequisite?: (i:{bead_id:string,code:string,next:string})=>Promise<void>|void,
  *   attemptStarted: (i: any) => void,
  *   attemptFailed: (i: any) => void,
  *   attemptParked?: (i: any) => void,
@@ -2401,6 +2415,8 @@ function unsettledAnswerAt(record) {
  *   recoverControls: (workspace: string) => Promise<void>,
  *   onIssuesChanged: (workspace: string) => Promise<void>,
  *   rescanWaiting: (workspace: string) => Promise<{ checked: number, returned: number }>,
+ *   directPrerequisite: ReturnType<typeof createDirectPrerequisites>['directPrerequisite'],
+ *   checkDirectPrerequisites: ReturnType<typeof createDirectPrerequisites>['checkDirectPrerequisites'],
  *   reopenDisabledSpecs: (workspace: string) => Promise<void>,
  *   reconcile: (workspace: string) => Promise<void>,
  *   pollVerification: (workspace:string) => Promise<void>,
@@ -9303,6 +9319,11 @@ export function createScheduler(deps) {
         out.delete(repair.bead_id);
       }
     }
+    for (const id of Object.keys(queue.direct_prerequisites || {})) {
+      if (activeDirectWait(queue, id)) {
+        out.add(id);
+      }
+    }
     for (const bead_id of cleanup_pending) {
       out.add(bead_id);
     }
@@ -9425,6 +9446,14 @@ export function createScheduler(deps) {
           statuses[bead_id] !== 'closed' &&
           statuses[bead_id] !== 'deferred'
         ) {
+          continue;
+        }
+        const direct = activeDirectWait(q, bead_id);
+        if (direct) {
+          moved =
+            deps.store.updateDirectPrerequisite(workspace, direct, {
+              state: 'cancelled'
+            }).ok || moved;
           continue;
         }
         if (active.has(bead_id)) {
@@ -9580,7 +9609,9 @@ export function createScheduler(deps) {
    */
   async function finishStopCleanup(workspace, repo, bead_id, base) {
     try {
-      await cleanupStopResidue(repo, bead_id, base);
+      if (!activeDirectWait(deps.store.snapshot(workspace), bead_id)) {
+        await cleanupStopResidue(repo, bead_id, base);
+      }
     } finally {
       cleanup_pending.delete(bead_id);
     }
@@ -10371,6 +10402,9 @@ export function createScheduler(deps) {
   function laneLaunchRefusal(workspace, input, excluded_token = null) {
     const launches = deps.store.laneLaunches(workspace);
     const q = deps.store.snapshot(workspace);
+    if (activeDirectWait(q, input.bead_id)) {
+      return 'session_owned';
+    }
     if (observesQuickfixDeploy(latestImplementationAttempt(q, input.bead_id))) {
       return 'landing_deploy_wait';
     }
@@ -27482,9 +27516,10 @@ export function createScheduler(deps) {
    * @param {string} rig
    * @param {string[]} commits
    * @param {any} fix_queue
+   * @param {string} [effect_required]
    * @returns {Promise<string|null>}
    */
-  async function sessionLandingGap(rig, commits, fix_queue) {
+  async function sessionLandingGap(rig, commits, fix_queue, effect_required) {
     const { gitRun } = deps;
     if (typeof gitRun !== 'function') {
       return '반영 조회 실패';
@@ -27503,6 +27538,9 @@ export function createScheduler(deps) {
     if (!(await contains(commits, base.base_oid))) {
       return '원격 기준 브랜치에 없는 커밋';
     }
+    if (effect_required === 'landed') {
+      return null;
+    }
     const policy = await resolveRepoOps({
       repo: rig,
       sha: base.base_oid,
@@ -27512,10 +27550,10 @@ export function createScheduler(deps) {
       return '배포 선언 조회 실패';
     }
     if (policy.deploy === null) {
-      return null;
+      return effect_required === 'deployed' ? '배포 선언 없음' : null;
     }
-    // Deployments only move forward, so the newest success covers the most.
-    const deployed = Object.values(fix_queue?.repo_operations || {})
+    // An unrelated latest deployment cannot vouch for this commit.
+    const deployments = Object.values(fix_queue?.repo_operations || {})
       .filter(
         (/** @type {any} */ row) =>
           row.kind === 'deploy' &&
@@ -27527,9 +27565,13 @@ export function createScheduler(deps) {
       .sort(
         (/** @type {any} */ a, /** @type {any} */ b) =>
           (b.finished_at || 0) - (a.finished_at || 0)
-      )[0];
-    if (deployed && (await contains(commits, deployed.target_sha))) {
-      return null;
+      );
+    for (const deployed of effect_required
+      ? deployments
+      : deployments.slice(0, 1)) {
+      if (await contains(commits, deployed.target_sha)) {
+        return null;
+      }
     }
     // A session's own deployment is in no queue; ask the service itself.
     const effect = await queryDeployEffect({
@@ -32477,6 +32519,11 @@ export function createScheduler(deps) {
     // The queue pass supplies a lease before dispatch. Standalone retries
     // and continuations take their own and cannot be replayed by that pass.
     const queue_dispatch = reservation !== null;
+    if (activeDirectWait(deps.store.snapshot(workspace), bead_id)) {
+      reservation?.release();
+      claimed.delete(bead_id);
+      return;
+    }
     if (launchHeld(bead_id)) {
       reservation?.release();
       refuseDispatch(workspace, bead_id, PRIOR_WINDOW_ACTIVE);
@@ -34372,6 +34419,9 @@ export function createScheduler(deps) {
       log('session owner read failed for %s: %o', bead_id, err);
       return 'session_owner_unobservable';
     }
+    if (activeDirectWait(q, bead_id)) {
+      return 'session_owned';
+    }
     const covered = covered_id && q.attempts?.[covered_id];
     const attempts =
       covered_id && isQuickfixDeployWait(covered) && adoptedWaitMatches(covered)
@@ -34472,6 +34522,9 @@ export function createScheduler(deps) {
     continue_dispatch,
     retry_options = {}
   ) {
+    if (activeDirectWait(deps.store.snapshot(workspace), bead_id)) {
+      return { ok: false, reason: 'session_owned' };
+    }
     claimed.add(bead_id);
     const snap = await deps.bd.snapshotBead(bead_id);
     let residue = describeStaleResidue(observation, bead_id, resume_attempt);
@@ -39936,7 +39989,11 @@ export function createScheduler(deps) {
    * @returns {ReturnType<typeof resumeAttempt>}
    */
   async function resume(workspace, attempt_id, continuation = {}) {
-    const subject = deps.store.snapshot(workspace).attempts?.[attempt_id];
+    const starting_queue = deps.store.snapshot(workspace);
+    const subject = starting_queue.attempts?.[attempt_id];
+    if (subject && activeDirectWait(starting_queue, subject.bead_id)) {
+      return { ok: false, reason: 'session_owned' };
+    }
     if (windowHeld(subject)) {
       await recoverWindows(subject);
       if (windowHeld(subject)) {
@@ -44916,6 +44973,15 @@ export function createScheduler(deps) {
   /** @param {Record<string,any>} q */
   function occupiedBeadIds(q) {
     const occupied = physicalBeadIds(q);
+    for (const id of Object.keys(q.direct_prerequisites || {})) {
+      const row = activeDirectWait(q, id);
+      if (
+        row?.slot &&
+        ['reserved', 'unknown', 'delivered', 'claiming'].includes(row.state)
+      ) {
+        occupied.add(id);
+      }
+    }
     for (const row of handed_off) {
       const live = q.attempts?.[row.attempt_id];
       if (
@@ -46061,7 +46127,10 @@ export function createScheduler(deps) {
       ) {
         continue;
       }
-      if (launchHeld(q.attempts[failed_attempt_id] || { bead_id })) {
+      if (
+        activeDirectWait(q, bead_id) ||
+        launchHeld(q.attempts[failed_attempt_id] || { bead_id })
+      ) {
         continue;
       }
       if (adoptFailureResumeLaunch(workspace, q, bead_id, child_attempt_id)) {
@@ -46095,6 +46164,132 @@ export function createScheduler(deps) {
     }
   }
 
+  /** @param {string} root
+   * @param {string} id */
+  function directBusy(root, id) {
+    const q = deps.store.snapshot(root);
+    return (
+      claimed.has(id) ||
+      launchHeld(id) ||
+      cleanup_pending.has(id) ||
+      deps.store.processBlocked(root, id) ||
+      !!deps.externalPrs?.get(root, id) ||
+      !!q.attempt_failure_resumes[id]?.reservation ||
+      discardActive(q, { bead_id: id }) ||
+      q.pr_wait.some((/** @type {any} */ entry) => entry.bead_id === id) ||
+      Object.values(q.interactive_sessions).some(
+        (/** @type {any} */ session) =>
+          session.bead_id === id && session.settled_at == null
+      )
+    );
+  }
+  const { directPrerequisite, checkDirectPrerequisites } =
+    createDirectPrerequisites(deps, {
+      now,
+      parseSessionRef,
+      changed: notifyChanged,
+      busy: directBusy,
+      available(root, q, row) {
+        const id = row.bead_id;
+        const head = serialHeadOf(q, id);
+        if (
+          !q.auto_advance ||
+          q.auto_advance_pause_reason ||
+          q.provider_hold[row.agent]?.targets.some(
+            (target) => target.kind === 'outage'
+          ) ||
+          row.frozen ||
+          directBusy(root, id) ||
+          !waitingEntryOf(q, id) ||
+          !head.ok ||
+          leafPausedBeads(q).has(id) ||
+          (head.lane_id &&
+            laneOccupiedByOther(activeLaneLineages(q), head.lane_id, id))
+        ) {
+          return false;
+        }
+        if (
+          [...deps.store.laneLaunches(root).values()].some(
+            (launch) =>
+              launch.bead_id === id ||
+              (head.lane_id && launch.serial_lane_id === head.lane_id)
+          )
+        ) {
+          return false;
+        }
+        if (
+          Object.values(q.direct_prerequisites).some(
+            (other) =>
+              other.bead_id !== id &&
+              other.original_session_id === row.original_session_id &&
+              ['reserved', 'unknown', 'delivered', 'claiming'].includes(
+                other.state
+              )
+          )
+        ) {
+          return false;
+        }
+        const occupied = occupiedBeadIds(q);
+        occupied.delete(id);
+        return occupied.size < slotsOf(q);
+      },
+      async effect(id, facts, effect) {
+        const rig = facts.owner_root;
+        let commits = recordedLandingCommits(
+          facts.metadata?.exec_receipt,
+          facts.close_reason
+        );
+        if (!commits?.length && facts.metadata === undefined) {
+          const reader =
+            deps.toolRepairIO?.bdFor?.(rig) ?? createBdMetadata({ cwd: rig });
+          const confirmed = await reader.findIssue(id);
+          if (
+            confirmed?.id !== id ||
+            confirmed.status !== 'closed' ||
+            confirmed.close_reason !== facts.close_reason
+          ) {
+            return 'lookup_failed';
+          }
+          commits = recordedLandingCommits(
+            confirmed.metadata?.exec_receipt,
+            confirmed.close_reason
+          );
+        }
+        if (!commits?.length) {
+          return 'landing_missing';
+        }
+        /** @type {any} */
+        let queue = null;
+        if (effect === 'deployed') {
+          try {
+            queue =
+              rig === liveRoot
+                ? deps.store.snapshot(rig, { strict: true })
+                : JSON.parse(nodeFs.readFileSync(queueFilePath(rig), 'utf8'));
+          } catch (error) {
+            if (
+              /** @type {NodeJS.ErrnoException} */ (error).code !== 'ENOENT'
+            ) {
+              throw error;
+            }
+          }
+        }
+        const gap = await sessionLandingGap(rig, commits, queue, effect);
+        if (gap === null) {
+          return null;
+        }
+        if (gap === '원격 기준 브랜치에 없는 커밋') {
+          return 'not_landed';
+        }
+        if (gap === '배포 미확인') {
+          return 'not_deployed';
+        }
+        return gap === '배포 선언 없음'
+          ? 'deployment_missing'
+          : 'lookup_failed';
+      }
+    });
+
   /**
    * Read waiting attempts against one authoritative workspace-wide ready set.
    * This path only decides whether the ordinary pass should run; dispatch,
@@ -46126,6 +46321,11 @@ export function createScheduler(deps) {
           lane.entries.map((entry) => entry.bead_id)
       )
     ]);
+    for (const id of lanes) {
+      if (activeDirectWait(q, id)) {
+        lanes.delete(id);
+      }
+    }
     const active = activeBeadIdsFrom(q);
     const paused = leafPausedBeads(q);
     /** @type {Set<string>} */
@@ -46258,6 +46458,11 @@ export function createScheduler(deps) {
    * @returns {Promise<{ checked: number, returned: number }>}
    */
   async function rescanWaiting(workspace) {
+    if (deps.runHub) {
+      void checkDirectPrerequisites(workspace).catch(() =>
+        log('direct prerequisite scan unavailable')
+      );
+    }
     if (typeof deps.bd.readyBeadIds !== 'function') {
       return { checked: 0, returned: 0 };
     }
@@ -46670,6 +46875,10 @@ export function createScheduler(deps) {
       )
     ];
     for (const entry of entries) {
+      // A direct wait never launches from its seat, so its grace wakes nothing.
+      if (activeDirectWait(q, entry.bead_id)) {
+        continue;
+      }
       const left = graceRemainingMs(workspace, entry, at);
       if (left <= 0) {
         continue;
@@ -47517,6 +47726,7 @@ export function createScheduler(deps) {
         typeof record.parked_resumed_at === 'number' ||
         !STALE_PARK_REASONS.has(record.cause_detail?.awaiting_user) ||
         !waiting.has(record.bead_id) ||
+        activeDirectWait(q, record.bead_id) ||
         claimed.has(record.bead_id)
       ) {
         continue;
@@ -47763,6 +47973,9 @@ export function createScheduler(deps) {
         candidate_index += 1
       ) {
         const entry = lane.entries[candidate_index];
+        if (activeDirectWait(q, entry.bead_id)) {
+          continue;
+        }
         if (
           (targets !== null && !targets.has(entry.bead_id)) ||
           !isStartNowEntry(workspace, entry, at)
@@ -47847,7 +48060,8 @@ export function createScheduler(deps) {
     const candidates = q.queue
       .filter(
         (/** @type {{ bead_id: string, added_at?: number }} */ entry) =>
-          !explicit_only || isStartNowEntry(workspace, entry, at)
+          !activeDirectWait(q, entry.bead_id) &&
+          (!explicit_only || isStartNowEntry(workspace, entry, at))
       )
       .map((/** @type {{ bead_id: string, added_at?: number }} */ entry) => ({
         bead_id: entry.bead_id,
@@ -47857,7 +48071,11 @@ export function createScheduler(deps) {
       }));
     for (const lane of q.serial_lanes || []) {
       const entry = lane.entries[0];
-      if (!entry || (targets !== null && !targets.has(entry.bead_id))) {
+      if (
+        !entry ||
+        activeDirectWait(q, entry.bead_id) ||
+        (targets !== null && !targets.has(entry.bead_id))
+      ) {
         continue;
       }
       if (explicit_only && !explicit_serial.has(lane.id)) {
@@ -48070,6 +48288,7 @@ export function createScheduler(deps) {
     const to_launch = to_dispatch.filter(
       (d) =>
         live_queue.has(d.bead_id) &&
+        !activeDirectWait(live_snapshot, d.bead_id) &&
         !launchHeld(d.bead_id) &&
         !claimed.has(d.bead_id) &&
         !live_active.has(d.bead_id)
@@ -50034,6 +50253,9 @@ export function createScheduler(deps) {
    * @returns {Promise<{ ok: true, attempt_id: string }|{ ok: false, reason: string }>}
    */
   async function forceStart(workspace, bead_id, force_request) {
+    if (activeDirectWait(deps.store.snapshot(workspace), bead_id)) {
+      return { ok: false, reason: 'session_owned' };
+    }
     if (launchHeld(bead_id)) {
       return { ok: false, reason: 'other_operation' };
     }
@@ -50122,6 +50344,9 @@ export function createScheduler(deps) {
   async function forceResume(workspace, attempt_id, force_request, stop_id) {
     const queue = deps.store.snapshot(workspace);
     const attempt = queue.attempts?.[attempt_id];
+    if (attempt && activeDirectWait(queue, attempt.bead_id)) {
+      return { ok: false, reason: 'session_owned' };
+    }
     if (!stop_id) {
       const covered = coveredQuickfix(
         workspace,
@@ -50417,6 +50642,8 @@ export function createScheduler(deps) {
     recoverControls,
     onIssuesChanged,
     rescanWaiting,
+    directPrerequisite,
+    checkDirectPrerequisites,
     reopenDisabledSpecs,
     reconcile,
     pollVerification,

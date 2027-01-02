@@ -151,10 +151,16 @@ function canSeat(queue, lane, ids, waits) {
  * @param {Queue} queue
  * @param {string[]} ids
  * @param {{lane?:string,index?:number,expected_revision:number,placement_strategy?:PlacementStrategy,waits?:{blocker:string,blockee:string}[]}} input
+ * @param {ReturnType<typeof import('./queue-store.js').createQueueStore>} [store]
  * @returns {{error:string,conflict:boolean}|{lane:string,index:number,positions:Position[]}}
  */
-export function registrationSeats(workspace, queue, ids, input) {
-  const store = getWorkerRuntime().queueStore;
+export function registrationSeats(
+  workspace,
+  queue,
+  ids,
+  input,
+  store = getWorkerRuntime().queueStore
+) {
   const keys = ids.flatMap(targetKeys);
   if (input.placement_strategy !== undefined) {
     keys.push('placement_strategy');

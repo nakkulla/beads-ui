@@ -188,6 +188,27 @@ consumer omits the chip and sorts the row last (fail-quiet).
   carry no such key and compare as `''`, except an item that belongs to a plan
   group (below), whose `plan_group` fingerprint is appended.
 
+### Direct session prerequisite waits (UI-gocc)
+
+`GET /api/worker/queue?root_dir=…` advertises
+`direct_prerequisite: { version: 1 }`.
+`POST /api/worker/queue/direct-prerequisite` accepts a wait-only request with
+`operation` set to `register`, `status`, `cancel` or `claim`. The required
+fields and outcomes for each operation follow
+`direct_prerequisite.worker.requests` in dotfiles
+`docs/contracts/workflow-state.yaml`. Registration reserves a waiting position
+without starting a Worker attempt.
+
+The queue response and both subscription channels carry `direct_prerequisites`,
+an array of
+`{ bead_id, position: { lane, index }, state, prerequisite_reasons: [{ bead_id, code }] }`.
+Each entry describes an existing parallel or serial waiting row. A patch
+replaces the whole array. Withdrawal or confirmed takeover removes the entry. If
+a PR for the same issue overlaps a direct wait, both tabs show only the waiting
+row and retain the PR in the patch baseline. The public projection omits session
+IDs, rounds, reservation and request IDs, evidence paths and contents, accounts,
+Telegram topics and screen or input text.
+
 ### Shared specifications and optional plans (UI-q8h7)
 
 `GET /api/worker/queue?root_dir=…` returns `shared_spec_version: 1`. A session

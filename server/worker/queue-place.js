@@ -44,6 +44,7 @@ import {
   registrationRefusal,
   registrationSeats
 } from './queue-registration.js';
+import { activeDirectWait } from './queue-store.js';
 import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
 import { getWorkerRuntime } from './runtime.js';
 import { matchesSharedRequest, sharedMarked } from './shared-design.js';
@@ -792,7 +793,10 @@ export async function placeBeadInQueue(
       expected_revision: queue.revision
     };
   }
-  if (submitted) {
+  if (
+    submitted &&
+    !activeDirectWait(queueStore().snapshot(workspace_key), bead_id)
+  ) {
     const store = queueStore();
     const queue = store.snapshot(workspace_key);
     const prior = queue.followup_requests[bead_id];

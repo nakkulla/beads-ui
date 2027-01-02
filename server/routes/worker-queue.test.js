@@ -85,6 +85,7 @@ const {
   __setExternalWaitRunForTest
 } = await import('../worker/runtime.js');
 const { queueFilePath } = await import('../worker/state-paths.js');
+const { createScheduler } = await import('../worker/scheduler.js');
 const { setConnWorkspace } = await import('../ws/context.js');
 const {
   __refreshWorkerAccountCatalogForTest,
@@ -416,6 +417,122 @@ async function getQueue(query) {
     cache_control: response.headers.get('cache-control')
   };
 }
+
+test('W1 advertises v1 and returns only the public waiting position', async () => {
+  const store = getWorkerRuntime().queueStore;
+  store.registerDirectPrerequisite(
+    workspace,
+    store.snapshot(workspace).revision,
+    {
+      bead_id: 'UI-wait',
+      request_id: 'private-token',
+      round: 1,
+      agent: 'agy',
+      original_session_id: '019f0327-4d2d-7f20-9c49-bda55c63e03c',
+      evidence: { path: '/private/item', sha256: '0'.repeat(64) },
+      prerequisites: [
+        { root_dir: workspace, bead_id: 'UI-before', effect: 'closed' }
+      ]
+    },
+    { lane: 'parallel', index: 0 }
+  );
+
+  const { body } = await getQueue('root_dir=' + encodeURIComponent(workspace));
+
+  expect(body.direct_prerequisite).toEqual({ version: 1 });
+  expect(body.direct_prerequisites).toEqual([
+    {
+      bead_id: 'UI-wait',
+      position: { lane: 'parallel', index: 0 },
+      state: 'waiting',
+      prerequisite_reasons: []
+    }
+  ]);
+  expect(JSON.stringify(body)).not.toContain('private-token');
+});
+
+test('W1/W6 refuses a different request without exposing or consuming a delivery', async () => {
+  const store = getWorkerRuntime().queueStore;
+  const scheduler = createScheduler(/** @type {any} */ ({ store, bd: {} }));
+  __registerWorkerAttachmentForTest(
+    workspace,
+    /** @type {any} */ ({ scheduler })
+  );
+  const key = {
+    root_dir: workspace,
+    version: 1,
+    round: 2,
+    bead_id: 'UI-1',
+    operation: 'status'
+  };
+  const saved = store.registerDirectPrerequisite(
+    workspace,
+    store.snapshot(workspace).revision,
+    {
+      bead_id: key.bead_id,
+      round: 2,
+      request_id: 'owner',
+      agent: 'codex',
+      original_session_id: '019f0327-4d2d-7f20-9c49-bda55c63e03c',
+      evidence: { path: '/private/item', sha256: '0'.repeat(64) },
+      prerequisites: [
+        { root_dir: workspace, bead_id: 'UI-2', effect: 'closed' }
+      ]
+    },
+    { lane: 'parallel', index: 0 }
+  );
+  store.updateDirectPrerequisite(
+    workspace,
+    saved.queue.direct_prerequisites[key.bead_id],
+    { state: 'delivered', slot: true, reservation_id: 'private-reservation' }
+  );
+  const post = async (/** @type {string} */ request_id) =>
+    (
+      await fetch(base_url + '/api/worker/queue/direct-prerequisite', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...key, request_id })
+      })
+    ).json();
+
+  const stale = await post('stale');
+  const current = await post('owner');
+
+  expect(stale.outcome).toBe('conflict');
+  expect(stale).not.toHaveProperty('position');
+  expect(stale).not.toHaveProperty('state');
+  expect(current).toMatchObject({
+    outcome: 'matched',
+    state: 'delivered',
+    position: { lane: 'parallel', index: 0 }
+  });
+  expect(JSON.stringify(current)).not.toContain('private-reservation');
+});
+
+test.each(['unknown', 'register', 'claim', 'cancel'])(
+  'W1 rejects malformed %s requests before touching the queue',
+  async (operation) => {
+    const body = {
+      operation,
+      root_dir: workspace,
+      version: 1,
+      round: 1,
+      request_id: 'abc',
+      bead_id: 'UI-1'
+    };
+
+    const response = await fetch(
+      base_url + '/api/worker/queue/direct-prerequisite',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      }
+    );
+
+    expect(response.status).toBe(400);
+  }
+);
 
 test('reads a Worker-owned opening without treating a copied session as an opening', async () => {
   const store = getWorkerRuntime().queueStore;
@@ -1039,6 +1156,8 @@ test('keeps the existing GET keys alongside pending repository operations', asyn
   expect(Object.keys(body).sort()).toEqual([
     'attempts',
     'auto_position',
+    'direct_prerequisite',
+    'direct_prerequisites',
     'lanes',
     'ok',
     'pr_wait',
