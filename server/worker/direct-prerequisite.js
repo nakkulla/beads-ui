@@ -693,6 +693,20 @@ export function createDirectPrerequisites(deps, hooks) {
     return 'cancelled';
   }
 
+  /**
+   * A hold that was undone between two scans still ends the round. The history
+   * read is slow, so an unchanged issue is not read twice.
+   *
+   * @param {DirectWait} row
+   * @param {Payload} issue
+   */
+  async function heldMeanwhile(row, issue) {
+    return (
+      (!issue.updated_at || row.hold_checked !== issue.updated_at) &&
+      (await bd.heldSinceRelease?.(row.bead_id)) === true
+    );
+  }
+
   /** @param {string} root
    * @param {DirectWait} row
    * @param {Payload} body */
@@ -780,7 +794,8 @@ export function createDirectPrerequisites(deps, hooks) {
       held(current) ||
       current.status !== 'open' ||
       !owns(current, row.agent, row.original_session_id) ||
-      store.humanWaitBlocked(root, id)
+      store.humanWaitBlocked(root, id) ||
+      (await heldMeanwhile(row, current))
     ) {
       await cancel(root, row);
       return 'refused';
@@ -1208,6 +1223,27 @@ export function createDirectPrerequisites(deps, hooks) {
     ) {
       return;
     }
+    const settled = snapshot(root);
+    const checked = settled.direct_prerequisites[id];
+    if (!hooks.available(root, settled, checked)) {
+      return;
+    }
+    try {
+      if (await heldMeanwhile(checked, issue)) {
+        await cancel(root, checked);
+        return;
+      }
+    } catch {
+      lookupFailed(root, checked, { lookup_failed_at: row.lookup_failed_at });
+      return;
+    }
+    if (
+      issue.updated_at &&
+      checked.hold_checked !== issue.updated_at &&
+      !update(root, checked, { hold_checked: issue.updated_at })
+    ) {
+      return;
+    }
     const q = snapshot(root);
     const ready = q.direct_prerequisites[id];
     if (!hooks.available(root, q, ready)) {
@@ -1251,6 +1287,10 @@ export function createDirectPrerequisites(deps, hooks) {
       return;
     }
     try {
+      if (await heldMeanwhile(reserved, current)) {
+        await cancel(root, reserved);
+        return;
+      }
       if (
         !isDeepStrictEqual(
           blocks(id, current.dependencies),

@@ -134,6 +134,7 @@ export async function closeAfterLanding(bd, bead_id, kind, sha) {
  *   closeForced: (bead_id: string, reason: string) => Promise<void>,
  *   ensureWorkerClaim: (bead_id:string, actor:string,current?:()=>boolean,expected?:{updated_at:string}) => Promise<{claimed:true}|{claimed:false,reason:string}>,
  *   proveLegacyClaim: (id:string,actor:string,updated_at:string,start:number,end:number) => Promise<boolean>,
+ *   heldSinceRelease: (id:string) => Promise<boolean>,
  *   releaseWorkerClaim: (bead_id:string, actor:string,current?:()=>boolean) => Promise<'released'|'not_held'|'unknown'>,
  *   readStatus: (bead_id: string) => Promise<string|null>,
  *   readIssue: (bead_id: string) => Promise<Record<string, any>>,
@@ -255,6 +256,26 @@ export function createBdMetadata(deps = {}) {
         }
       }
       return false;
+    },
+    /**
+     * Whether the issue was deferred, blocked or closed after its session last
+     * released it. `bd show` no longer tells once the hold has been undone.
+     *
+     * @param {string} id
+     * @returns {Promise<boolean>}
+     */
+    async heldSinceRelease(id) {
+      const result = await runJson('history', ['history', id, '--json'], {
+        ...opts,
+        expected_id: id
+      });
+      if (!result.ok || !Array.isArray(result.data)) {
+        throw new Error('issue history unavailable');
+      }
+      const last = result.data.find(
+        ({ Issue: issue }) => issue.status !== 'open'
+      );
+      return last !== undefined && last.Issue.status !== 'in_progress';
     },
     /**
      * The CLI claims an unassigned issue atomically. Only its own actor can

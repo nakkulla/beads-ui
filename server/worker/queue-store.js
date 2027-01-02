@@ -10433,7 +10433,8 @@ function activeBeadIds(q, facts = laneHoldFacts(q)) {
  *   slot:boolean, reasons:Array<{bead_id:string,code:string}>, notified:string[],
  *   hub_cancel_pending:boolean, recovered:boolean, released?:boolean, held_lane?:string|null,
  *   delivered_at?:number, settled_at?:number, sent_at?:number, blocked?:boolean,
- *   handoff_freeze?:string, claiming_at?:number, lookup_failed_at?:number|null
+ *   handoff_freeze?:string, claiming_at?:number, lookup_failed_at?:number|null,
+ *   hold_checked?:string
  * }} DirectWait
  */
 

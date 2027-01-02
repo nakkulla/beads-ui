@@ -1450,6 +1450,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  *   readIssue?: (bead_id: string) => Promise<Record<string, any>>,
  *   findIssue?: (bead_id: string) => Promise<Record<string, any>|null>,
  *   listDeps?: (id:string)=>Promise<Record<string,any>[]>,
+ *   heldSinceRelease?: (id:string)=>Promise<boolean>,
  *   addDep?: (from_id: string, to_id: string, type: string) => Promise<void>,
  *   readyBeadIds?: () => Promise<Set<string>>
  * }} bd

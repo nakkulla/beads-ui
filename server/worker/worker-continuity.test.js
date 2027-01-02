@@ -129,6 +129,8 @@ function directFixture(agent = 'codex') {
     no_status: false,
     hold_on_reserve: false,
     unavailable: '',
+    undone_hold: false,
+    history_reads: 0,
     check_reply: /** @type {ReturnType<typeof hubReply>|null} */ (null),
     pause_resume: /** @type {ReturnType<typeof barrier>|null} */ (null)
   };
@@ -263,6 +265,10 @@ function directFixture(agent = 'codex') {
             return id === BEAD ? issue : target;
           },
           listDeps: async () => issue.dependencies,
+          heldSinceRelease: async () => {
+            context.history_reads++;
+            return context.undone_hold;
+          },
           readyBeadIds: async () => {
             throw new Error('offline');
           }
@@ -969,6 +975,45 @@ test.each(['claude', 'codex', 'agy'])(
     expect(restart.snapshot().attempts).toEqual({});
   }
 );
+
+test('W3 ends the round when a hold was undone before the scan saw it', async () => {
+  const env = directFixture();
+  await env.pause();
+  env.context.undone_hold = true;
+
+  await env.check();
+  env.context.undone_hold = false;
+  await env.check();
+
+  expect(env.calls).not.toContain('resume');
+  expect(env.snapshot().direct_prerequisites[BEAD].state).toBe('cancelled');
+  expect(env.row.state).toBe('cancelled');
+});
+
+test('W3 refuses a claim when a hold was undone after delivery', async () => {
+  const env = directFixture();
+  await env.pause();
+  await env.check();
+  env.context.undone_hold = true;
+
+  const result = await env.request(env.reserve());
+
+  expect(result.outcome).toBe('refused');
+  expect(env.row.state).toBe('cancelled');
+});
+
+test('W3 reads the history of an unchanged issue once across repeated wakes', async () => {
+  const env = directFixture();
+  Object.assign(env.issue, { updated_at: '2027-01-02T00:00:00Z' });
+  await env.pause();
+  env.context.code = 'busy';
+
+  await env.check();
+  await env.check();
+
+  expect(env.reservations).toHaveLength(2);
+  expect(env.context.history_reads).toBe(1);
+});
 
 test('W3 refuses a delivered reservation after a user hold and never revives it', async () => {
   const env = directFixture();
