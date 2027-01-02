@@ -541,16 +541,33 @@ export function createWindowRequests({
       (/** @type {any} */ e) => e.id === seat.event_id
     );
     if (
-      event?.attempt_id === seat.attempt_id &&
-      event.window_id === seat.window_id &&
-      event.reply_channel === 'discord' &&
-      event.reply_receipt === seat.click_id &&
-      isDeepStrictEqual(event.reply_decision, seat.decision) &&
-      (event.reply === 'refused' ||
-        (event.reply === 'accepted' &&
-          event.reply_effect === seat.decision.choice))
+      event?.attempt_id !== seat.attempt_id ||
+      event.window_id !== seat.window_id ||
+      !present(event.reply_receipt)
+    ) {
+      return;
+    }
+    // The hub can replace a receipt only after refusing the previous reply.
+    if (
+      event.reply_receipt !== seat.click_id ||
+      (event.reply_channel === 'discord' &&
+        isDeepStrictEqual(event.reply_decision, seat.decision) &&
+        (event.reply === 'refused' ||
+          (event.reply === 'accepted' &&
+            event.reply_effect === seat.decision.choice)))
     ) {
       releaseDialog(seat);
+    }
+  }
+  /** @param {string} attempt_id */
+  async function refreshDialog(attempt_id) {
+    const seat = privateRecord(seatFile(attempt_id));
+    if (seat) {
+      const status = await hub('delivery-status', {
+        root_dir,
+        id: seat.event_id
+      });
+      reconcileDialog(seat, status);
     }
   }
   /** @param {any} query
@@ -2223,24 +2240,13 @@ export function createWindowRequests({
     }
     const item = await journalText(request);
     const entry = recordFor(request);
-    // The hub can bind the opening and then see cancellation before asking
-    // for a send ticket. Only a final non-input result can retire that hold.
-    const retiredOpening =
-      entry?.opening &&
-      entry.link.session_id === null &&
-      !entry.input &&
+    // The hub can rebind an opening or a limit recovery before requesting
+    // a send ticket. The original hold still identifies a definite non-input.
+    const never_sent =
+      !entry?.input &&
       item.state === 'refused' &&
       item.cursor == null &&
-      !item.send_id &&
-      item.kind === 'instruction' &&
-      item.attempt_id === entry.link.attempt_id &&
-      item.window_id === entry.link.window_id &&
-      item.agent === entry.link.agent &&
-      item.target &&
-      isDeepStrictEqual(
-        entry.opening,
-        pick(item.target, Object.keys(entry.opening))
-      );
+      !item.send_id;
     if (
       !entry ||
       entry.reservation !== token ||
@@ -2250,7 +2256,7 @@ export function createWindowRequests({
         ? item.state !== 'refused' ||
           !['unlinked', 'target_changed'].includes(item.reason)
         : item.state !== result) ||
-      (!retiredOpening &&
+      (!never_sent &&
         (!isDeepStrictEqual(pick(item, CONNECTION), entry.link) ||
           windowDigest(item.target) !== entry.target)) ||
       (entry.input && entry.input.id !== item.send_id) ||
@@ -2864,9 +2870,10 @@ export function createWindowRequests({
       held_control: original?.held_control ?? null
     });
     if (
-      original &&
-      result.status === 'done' &&
-      (request.decision || result.closed_by === 'user')
+      (request.decision && result.status === 'refused') ||
+      (original &&
+        result.status === 'done' &&
+        (request.decision || result.closed_by === 'user'))
     ) {
       const seat = privateRecord(seatFile(request.attempt_id));
       if (
@@ -3044,13 +3051,14 @@ export function createWindowRequests({
     permittedChild,
     textHeld,
     answerHeld,
+    refreshDialog,
     textStatus,
     admit,
     dialogStatus,
     admitDialog,
     /** @param {any} row */
     observedText(row) {
-      if (!row.active || row.state !== 'idle') {
+      if (!row.active || !['idle', 'limited'].includes(row.state)) {
         return;
       }
       for (const file of textFiles(row.bead_id)) {

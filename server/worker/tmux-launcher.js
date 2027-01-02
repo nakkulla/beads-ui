@@ -1872,6 +1872,19 @@ export function createTmuxLauncher(deps = {}) {
     return herdrRequest('fork.window.capabilities', {});
   }
 
+  /**
+   * @param {string} pane_id
+   * @param {string} attempt_id
+   */
+  async function markAttempt(pane_id, attempt_id) {
+    const reply = await herdrRequest('pane.report_metadata', {
+      pane_id,
+      source: 'beads-ui',
+      tokens: { [ATTEMPT_PANE_MARKER.slice(1)]: attempt_id }
+    });
+    return reply.ok;
+  }
+
   /** @param {string} pane */
   async function dialogTarget(pane) {
     const reply = await herdrRequest('fork.window.read', {
@@ -1953,6 +1966,7 @@ export function createTmuxLauncher(deps = {}) {
     listPanesExtended,
     paneAlive,
     herdrWindowCapabilities,
+    markAttempt,
     dialogTarget,
     herdrWindowRead,
     herdrWindowClosePane,

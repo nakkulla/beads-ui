@@ -219,6 +219,29 @@ describe('conditional Herdr window transport', () => {
     return createTmuxLauncher();
   }
 
+  test('W5 marks the requested pane with its Worker attempt', async () => {
+    const requests = /** @type {any[]} */ ([]);
+    const launcher = await windowSocket((socket, request) => {
+      requests.push(request);
+      socket.end(JSON.stringify({ id: request.id, result: {} }) + '\n');
+    });
+
+    const marked = await launcher.markAttempt('p', 'attempt-1');
+
+    expect(marked).toBe(true);
+    expect(requests).toEqual([
+      {
+        id: expect.any(String),
+        method: 'pane.report_metadata',
+        params: {
+          pane_id: 'p',
+          source: 'beads-ui',
+          tokens: { bdui_worker_attempt: 'attempt-1' }
+        }
+      }
+    ]);
+  });
+
   test('W6 reads only the foreground identity of the requested terminal', async () => {
     const launcher = await windowSocket((socket, request) => {
       socket.end(

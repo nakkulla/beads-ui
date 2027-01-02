@@ -67196,7 +67196,7 @@ console.log(JSON.stringify(record));
                     textHeld: options.textHeld,
                     pendingTexts: () =>
                       options.inputs?.filter((entry) => !entry.released) ?? [],
-                    textCurrent: () => true,
+                    textCurrent: (/** @type {any} */ entry) => !entry.released,
                     markText(
                       /** @type {any} */ entry,
                       /** @type {string} */ field
@@ -67501,9 +67501,10 @@ console.log(JSON.stringify(record));
         const settle = vi.fn(async (/** @type {any} */ input) => ({
           ok: await input.before_effect()
         }));
+        const quickfixLanding = { settle };
         const env = await rebootedWindow('retry', {
           gitRun,
-          quickfixLanding: { settle }
+          quickfixLanding
         });
         const { attempt_id, observed, store } = env;
         const route = direct ? 'quick_fix' : 'spec_backed';
@@ -67592,9 +67593,193 @@ console.log(JSON.stringify(record));
           history,
           observe,
           confirm,
+          quickfixLanding,
           settle
         };
       }
+
+      async function directText(deploys = true) {
+        const env = await publishedText(true);
+        const { repo } = env.current();
+        if (!repo) {
+          throw new Error('missing landing repository');
+        }
+        const removeCompleted = vi.fn(async () => ({
+          ok: true,
+          removed: true,
+          reason: null
+        }));
+        const ensureDeploy = vi.fn(async () => ({
+          ok: false,
+          code: 'repo_operation_failed'
+        }));
+        const readMetadata = vi.fn(
+          async (/** @type {string} */ _id, /** @type {string} */ key) =>
+            env.metadata[key] ?? null
+        );
+        const landing = createQuickfixLanding({
+          workspace: WS,
+          repo,
+          store: env.store,
+          now: () => env.clock.at,
+          bd: {
+            readIssue: (id) => env.bd.readIssue(id),
+            readStatus: async () => env.bd.statuses.S1,
+            setStatus: async (_id, status) => {
+              env.bd.statuses.S1 = status;
+            },
+            readMetadata
+          },
+          gitRun: async (args) => ({
+            code: args[1] === '--verify' ? 1 : 0,
+            stdout: args[0] === 'rev-parse' ? env.remote.base : '',
+            stderr: ''
+          }),
+          worktree: {
+            pathFor: () => '/wt/S1',
+            withTopologyLock: (_repo, fn) => fn(),
+            removeIfDiscardable: removeCompleted,
+            removeCompleted
+          },
+          repoOperations: {
+            hasConfig: async () => ({ ok: true, present: deploys }),
+            ensureDeploy
+          }
+        });
+        Object.assign(env.quickfixLanding, landing);
+        return { ...env, readMetadata, removeCompleted, ensureDeploy };
+      }
+
+      test('W3 settles a no-change close following restored input once', async () => {
+        const env = await directText();
+        const read = env.bd.readIssue;
+        env.bd.statuses.S1 = 'closed';
+        env.bd.readIssue = async (id) => ({
+          ...(await read(id)),
+          close_reason: 'no-delta: already applied',
+          closed_at: new Date(env.clock.at + 1).toISOString()
+        });
+
+        env.ended();
+        await env.pass();
+        await env.restart().reconcileInteractiveSessions(WS);
+
+        expect(env.removeCompleted).toHaveBeenCalledOnce();
+        expect(env.store.snapshot(WS).done).toMatchObject([{ bead_id: 'S1' }]);
+        expect(env.observed.inputs[0].released).toBe(true);
+      });
+
+      test('W3 frees a landed issue somebody else closed once its window is gone', async () => {
+        const env = await directText(false);
+        env.publish();
+        env.bd.statuses.S1 = 'closed';
+        env.ended();
+
+        await env.pass();
+
+        expect(env.removeCompleted).not.toHaveBeenCalled();
+        expect(env.observed.inputs[0].released).toBe(true);
+        expect(env.launcher.launch).toHaveBeenCalledOnce();
+      });
+
+      test('W3 finishes a landing whose issue closed before a restart', async () => {
+        const env = await directText(false);
+        env.publish();
+        env.ended();
+        const move = vi
+          .spyOn(env.store, 'moveToDone')
+          .mockReturnValueOnce(
+            /** @type {any} */ ({ ok: false, reason: 'busy' })
+          );
+
+        await env.pass();
+        const closed = env.bd.statuses.S1;
+        await env.restart().reconcileInteractiveSessions(WS);
+
+        expect(closed).toBe('closed');
+        expect(move).toHaveBeenCalledTimes(2);
+        expect(env.removeCompleted).toHaveBeenCalledOnce();
+        expect(env.store.snapshot(WS).done).toMatchObject([{ bead_id: 'S1' }]);
+        expect(env.store.snapshot(WS).lineages).toEqual([]);
+      });
+
+      test('W3 keeps the folder of a window a person wrote in until it closes', async () => {
+        const env = await directText(false);
+        env.publish();
+
+        await env.pass();
+        await env.pass();
+        const open = {
+          removed: env.removeCompleted.mock.calls.length,
+          done: env.store.snapshot(WS).done.length,
+          alerts: env.alerts().length
+        };
+        env.ended();
+        await env.pass();
+
+        expect(open).toEqual({ removed: 0, done: 0, alerts: 1 });
+        expect(env.removeCompleted).toHaveBeenCalledOnce();
+        expect(env.store.snapshot(WS).done).toMatchObject([{ bead_id: 'S1' }]);
+        expect(env.launcher.launch).toHaveBeenCalledOnce();
+      });
+
+      test('W3 preserves the ended failure and retry budget across two unbound landing checks', async () => {
+        const env = await directText();
+        env.publish();
+        env.readMetadata.mockRejectedValue(new Error('offline'));
+        const original = env.current();
+        const { lineages } = env.store.snapshot(WS);
+        env.clock.at += 300001;
+
+        await env.pass();
+        await env.restart().reconcileInteractiveSessions(WS);
+
+        expect(env.readMetadata).toHaveBeenCalledTimes(2);
+        expect(env.current()).toEqual(original);
+        expect(env.store.snapshot(WS).lineages).toEqual(lineages);
+        expect(env.observed.inputs[0]).toMatchObject({ notified: true });
+        expect(env.observed.inputs[0].released).not.toBe(true);
+      });
+
+      test('W3 hands a confirmed landing failure to deployment recovery only once', async () => {
+        const env = await directText();
+        env.publish();
+
+        await env.pass();
+        await env.restart().reconcileInteractiveSessions(WS);
+
+        expect(env.ensureDeploy).toHaveBeenCalledOnce();
+        expect(env.current()).toMatchObject({
+          cause: 'quickfix_landing_failed:repo_operation_failed',
+          quickfix_landing: { failed_step: 'repo_operations' }
+        });
+        expect(env.store.snapshot(WS).lineages).toEqual([]);
+        expect(env.observed.inputs[0].released).toBe(true);
+      });
+
+      test('W3 moves and announces a PR once for two messages with the same publication baseline', async () => {
+        const env = await publishedText(false);
+        const [first] = env.observed.inputs;
+        first.input.before.status = 'done';
+        first.hold.text = { message_id: '71' };
+        const second = structuredClone(first);
+        second.hold.text.message_id = '72';
+        second.input.at++;
+        env.observed.inputs.push(second);
+        env.publish();
+
+        await env.pass();
+        await env.restart().reconcileInteractiveSessions(WS);
+
+        expect(env.confirm).toHaveBeenCalledOnce();
+        expect(
+          env.pushes.filter(([kind]) => kind === 'prWaitEntered')
+        ).toHaveLength(1);
+        expect(env.observed.inputs.map((entry) => entry.released)).toEqual([
+          true,
+          true
+        ]);
+      });
 
       for (const direct of [false, true]) {
         const route = direct ? 'direct' : 'PR';

@@ -1839,8 +1839,12 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   the reply, so a click or a message it still holds that was never admitted is
   refused by that lookup for good. Only the hub applies the choice through the
   matching `answer` reservation. An unknown outcome holds the seat until
-  confirmed. A confirmed refusal frees it for a new click. Neither text nor a
-  stored instruction can exercise a button.
+  confirmed. A confirmed refusal frees it for another answer, including when the
+  hub already holds a replacement receipt for that event and window. Neither
+  text nor a stored instruction can exercise a button.
+- In a human session without continuity, the Worker adds the attempt marker only
+  after creating the control record. The runner's kernel start identifies its
+  process. The opening generation comes from the manifest when available.
 - For manual folder trust before session binding, `lookup` returns
   `phase: 'starting'`, null session and generation, and `startup_fingerprint`.
   Only an instruction can wait on that opening. The hub and Worker must verify
@@ -1849,7 +1853,10 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   without an attempt. The Worker returns the latest conversation, its control
   revision and any wait. A `hold` reservation protects the issue across restarts
   while observation, answers and explicit resume continue. Only unattempted
-  instructions may follow a verified limit recovery.
+  instructions may follow a verified limit recovery. A final refusal before
+  input retires the original hold even if the hub already rebound it. A turn
+  stopped at a limit can release a delivered instruction only after evidence
+  that the runner consumed it.
 - A Discord `session-reply` with `receipt` and `answer_kind` admits the first
   verified option or free answer. Read its status with just `root_dir`,
   `event_id`, `channel` and `receipt`. The hub owns input through a separate
@@ -1860,7 +1867,11 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
 - The private Worker record retains digests and receipt identities. Bodies and
   user IDs stay out of queue snapshots. Human input in a restored window
   prevents automatic closure. The existing publication checks must verify a new
-  result before it can retire a retry. Closing a window grants no new run.
+  result before it can retire a retry. Messages with the same publication
+  baseline on one attempt share that result. An unconfirmed landing preserves
+  the original failure and retry budget. A confirmed direct landing waits to
+  remove the folder until that window closes. Closing a window grants no new
+  run.
 - The hub uses `POST /api/worker/session-window/inspect` to check the current
   attempt, session, pane and control record without changing them. The same
   direct host and registered workspace checks apply to all four routes.

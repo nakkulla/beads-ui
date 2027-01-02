@@ -1351,6 +1351,11 @@ export function createWorkerDelivery(deps) {
     ) {
       return refused;
     }
+    try {
+      await windows.refreshDialog(attempt_id);
+    } catch {
+      return refused;
+    }
     if (data.question_state === 'closed_unanswered') {
       // The original question may have expired since the last observation.
       // Let the hub recover its call and choices before binding this receipt.

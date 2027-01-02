@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { workflowReferencePath } from './attempt-facts.js';
@@ -142,11 +143,10 @@ export function sessionQuiescent(current) {
  * answer here.
  *
  * @param {number[]} leader
- * @param {number} started - The runner's start in microseconds.
  * @param {string} agent
  * @returns {number[]|null}
  */
-export function runnerProcess(leader, started, agent) {
+export function runnerProcess(leader, agent) {
   try {
     const out = execFileSync('ps', ['-axo', 'pid=,ppid=,lstart=,comm='], {
       encoding: 'utf8',
@@ -154,6 +154,7 @@ export function runnerProcess(leader, started, agent) {
       timeout: 3000,
       maxBuffer: 8 * 1024 * 1024
     });
+    /** @type {{pid:number,ppid:number,at:number,name:string}[]} */
     const rows = [];
     for (const line of out.trim().split('\n')) {
       const match = /^\s*(\d+)\s+(\d+)\s+((?:\S+\s+){4}\S+)\s+(.+)$/.exec(line);
@@ -166,14 +167,39 @@ export function runnerProcess(leader, started, agent) {
         });
       }
     }
+    // A runner opened without a bootstrap leads the pane itself.
     const below = new Set([leader[0], ...descendantPids(leader[0], rows)]);
-    const found = rows.filter(
-      (row) =>
-        below.has(row.pid) &&
-        row.name === agent &&
-        row.at === Math.trunc(started / 1_000_000) * 1000
+    const candidates = rows.filter(
+      (row) => below.has(row.pid) && row.name === agent
     );
-    return found.length === 1 ? [found[0].pid, started] : null;
+    const nested = new Set(
+      candidates.flatMap((row) => descendantPids(row.pid, rows))
+    );
+    const roots = candidates.filter((row) => !nested.has(row.pid));
+    if (roots.length !== 1) {
+      return null;
+    }
+    const { pid, at } = roots[0];
+    const owner = JSON.parse(
+      execFileSync(
+        'python3',
+        [
+          '-IB',
+          path.join(import.meta.dirname, 'macos-resources.py'),
+          '--identity',
+          String(pid)
+        ],
+        { encoding: 'utf8', timeout: 2500, stdio: ['ignore', 'pipe', 'ignore'] }
+      )
+    );
+    return Array.isArray(owner) &&
+      owner.length === 2 &&
+      owner[0] === pid &&
+      Number.isSafeInteger(owner[1]) &&
+      owner[1] > 0 &&
+      at === Math.trunc(owner[1] / 1_000_000) * 1000
+      ? owner
+      : null;
   } catch {
     return null;
   }
@@ -498,7 +524,7 @@ function acceptsHandoff(row, handoff) {
  * for a stored Telegram answer. `dialogKinds` names the requests the hub and
  * the Worker both let a button decide. Without one no record is prepared.
  *
- * @param {{root_dir:string,store:ReturnType<typeof import('./queue-store.js').createQueueStore>,hub:WorkerHub,windows?:ReturnType<typeof import('./window-request.js').createWindowRequests>,onlyCompacted?:(attempt:any,from:number,to:number)=>boolean,authorize:(attempt:any)=>Promise<boolean|string>,recoveryReady?:(attempt:any,wait:string)=>Promise<boolean>,consumeDecision?:(attempt:any)=>Promise<boolean>,canRun?:(attempt:any)=>boolean,canAnswer?:(attempt:any)=>boolean,reservation?:(decision:any)=>Promise<'accepted'|'ended'|'unknown'>,changed?:()=>void,quiescent?:(current:any,attempt:any)=>boolean,dialogKinds?:(agent:string)=>Promise<string[]>,runner?:typeof runnerProcess}} deps
+ * @param {{root_dir:string,store:ReturnType<typeof import('./queue-store.js').createQueueStore>,hub:WorkerHub,windows?:ReturnType<typeof import('./window-request.js').createWindowRequests>,onlyCompacted?:(attempt:any,from:number,to:number)=>boolean,authorize:(attempt:any)=>Promise<boolean|string>,recoveryReady?:(attempt:any,wait:string)=>Promise<boolean>,consumeDecision?:(attempt:any)=>Promise<boolean>,canRun?:(attempt:any)=>boolean,canAnswer?:(attempt:any)=>boolean,reservation?:(decision:any)=>Promise<'accepted'|'ended'|'unknown'>,changed?:()=>void,quiescent?:(current:any,attempt:any)=>boolean,dialogKinds?:(agent:string)=>Promise<string[]>,runner?:typeof runnerProcess,markAttempt?:(pane:string,attempt_id:string)=>Promise<boolean>}} deps
  */
 export function createWorkerSession(deps) {
   const { root_dir, store, hub, windows } = deps;
@@ -1451,7 +1477,11 @@ export function createWorkerSession(deps) {
       row.phase = 'waiting';
       row.return_to = 'conversation';
     }
-    if (quiet && !row.paused && !row.request) {
+    if (
+      !row.paused &&
+      !row.request &&
+      (quiet || (current.state === 'limited' && !input.shared))
+    ) {
       windows?.observedText?.(row);
     }
     if (input.bind_question) {
@@ -2070,9 +2100,10 @@ export function createWorkerSession(deps) {
         live.socket !== target.socket ||
         live.terminal !== target.terminal ||
         live.agent !== record.provider ||
-        live.generation_source !== 'process_start' ||
+        !['process_start', 'manifest'].includes(live.generation_source) ||
         !Number.isSafeInteger(live.generation) ||
         live.generation < 1 ||
+        !deps.markAttempt ||
         opening.session_id !== session_id ||
         opening.generation !== live.generation ||
         !current()
@@ -2082,13 +2113,16 @@ export function createWorkerSession(deps) {
       // The pane is led by the bootstrap. The hub names the runner itself.
       const owner = (deps.runner ?? runnerProcess)(
         target.owner,
-        live.generation,
         record.provider
       );
-      if (!owner) {
+      if (
+        !owner ||
+        (live.generation_source === 'process_start' &&
+          owner[1] !== live.generation)
+      ) {
         return null;
       }
-      reserveHubRecord(dir, 'control.json', {
+      const control = {
         version: 1,
         root_dir,
         attempt_id: id,
@@ -2108,7 +2142,16 @@ export function createWorkerSession(deps) {
         question_id: null,
         authorized: false,
         owner_verified: false
-      });
+      };
+      // A marked pane requires a readable control record even for Telegram.
+      if (reserveHubRecord(dir, 'control.json', control)) {
+        const marked = await deps
+          .markAttempt(target.pane, id)
+          .catch(() => false);
+        if (!marked && isDeepStrictEqual(control, read())) {
+          fs.unlinkSync(path.join(dir, 'control.json'));
+        }
+      }
       return null;
     }
     if (

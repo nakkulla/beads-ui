@@ -2524,6 +2524,7 @@ export function createScheduler(deps) {
           store: deps.store,
           hub: delivery.hub,
           windows,
+          markAttempt: deps.interactiveLauncher?.markAttempt,
           async dialogKinds(agent) {
             const { worker_dialog_decision: dialogs } =
               delivery.state?.() === 'active'
@@ -14067,7 +14068,7 @@ export function createScheduler(deps) {
    * @param {string|null} prior
    * @param {string} target_base
    * @param {boolean} repo_known
-   * @param {{ job_retry?: boolean, automatic_retry?: boolean, confirmed_push?: import('./hub-delivery.js').ConfirmedPush, observe_current?: () => boolean, before_effect?: () => Promise<boolean> }} [options]
+   * @param {{ job_retry?: boolean, automatic_retry?: boolean, confirmed_push?: import('./hub-delivery.js').ConfirmedPush, observe_current?: () => boolean, before_effect?: () => Promise<boolean>, ended_attempt?: Attempt, keep_worktree?: () => boolean }} [options]
    * @returns {Promise<{ ok: true, pending?: true }|{ ok: false, reason: string, step?: string|null, detail?: any }>}
    */
   async function settleQuickfixLanding(
@@ -14148,6 +14149,13 @@ export function createScheduler(deps) {
       return { ok: false, reason: 'quickfix_landing_failed:repo_unknown' };
     }
     if (!deps.quickfixLanding) {
+      if (options.ended_attempt) {
+        return {
+          ok: false,
+          reason: 'quickfix_landing_unavailable',
+          step: null
+        };
+      }
       await failAttempt(
         workspace,
         attempt_id,
@@ -14168,6 +14176,12 @@ export function createScheduler(deps) {
         attempt_id,
         bead_id,
         target_base,
+        ...(options.ended_attempt
+          ? { ended_attempt: options.ended_attempt }
+          : {}),
+        ...(options.keep_worktree
+          ? { keep_worktree: options.keep_worktree }
+          : {}),
         ...(options.job_retry === true ? { job_retry: true } : {}),
         ...(options.automatic_retry ? { automatic_retry: true } : {}),
         ...(options.observe_current
@@ -14218,6 +14232,13 @@ export function createScheduler(deps) {
       typeof result.reason === 'string' && result.reason.length > 0
         ? result.reason
         : 'unknown';
+    if (
+      options.ended_attempt &&
+      (result.step == null ||
+        !deps.store.snapshot(workspace).attempts[attempt_id])
+    ) {
+      return { ok: false, reason, step: result.step ?? null };
+    }
     const condition_wait =
       reason === 'condition_wait'
         ? conditionWaitRecordOf(workspace, bead_id)
@@ -23378,9 +23399,20 @@ export function createScheduler(deps) {
       }
       const fresh = entries.slice(text_before?.count ?? 0);
       if (text_before && missing && !pins.foreign) {
+        // A direct landing closes its issue before the last step, and the same
+        // commit has to stay provable until that step is done. An issue closed
+        // by anyone else is no delivery of this attempt.
+        const landing =
+          deps.store.snapshot(workspace).attempts[attempt_id]?.quickfix_landing;
+        const closing =
+          issue.status === 'closed' &&
+          landing?.cursor === 'parent_close' &&
+          landing.head_sha?.toLowerCase() ===
+            reviewSha(issue.metadata?.impl_review);
         if (
-          issue.status !== 'resolved' ||
-          (attempt.quickfix_lane ? !!recorded_pr : !has_recorded_pr)
+          attempt.quickfix_lane
+            ? !!recorded_pr || !(issue.status === 'resolved' || closing)
+            : !has_recorded_pr
         ) {
           return null;
         }
@@ -26607,6 +26639,28 @@ export function createScheduler(deps) {
         notifyLifecycle('resultUnconfirmed', { bead_id, repo: attempt?.repo });
       }
     }
+    const releaseResult = () => {
+      // Several messages can precede the same publication. Leave later
+      // baselines and unconfirmed deliveries for their own observation.
+      for (const other of windows.pendingTexts()) {
+        if (
+          other.hold.bead_id === bead_id &&
+          other.link.attempt_id === attempt_id &&
+          other.input.before &&
+          [
+            'hub_initial_delivery',
+            'exec_receipt',
+            'anchor',
+            'issue_tip',
+            'base_tip'
+          ].every((key) =>
+            isDeepStrictEqual(other.input.before[key], before[key])
+          )
+        ) {
+          windows.markText(other, 'released');
+        }
+      }
+    };
     if (!current()) {
       return;
     }
@@ -26618,7 +26672,7 @@ export function createScheduler(deps) {
         queue().done.some((row) => row.bead_id === bead_id))
     ) {
       closeRetryLineage(workspace, bead_id);
-      windows.markText(entry, 'released');
+      releaseResult();
       return;
     }
     const targeted = !!(attempt.repo && attempt.target_base);
@@ -26668,6 +26722,12 @@ export function createScheduler(deps) {
           return;
         }
         if (evidence.kind === 'push' || evidence.kind === 'no_change') {
+          const window = rows?.find(
+            (row) =>
+              row.dead === '0' &&
+              (row.attempt_id === attempt_id || row.session_id === session_id)
+          );
+          let kept = false;
           const result = await settleQuickfixLanding(
             workspace,
             attempt_id,
@@ -26676,6 +26736,8 @@ export function createScheduler(deps) {
             attempt.target_base,
             true,
             {
+              ended_attempt: attempt,
+              keep_worktree: () => (kept = !rows || !!window),
               ...(evidence.kind === 'push'
                 ? {
                     confirmed_push: {
@@ -26691,7 +26753,18 @@ export function createScheduler(deps) {
                 current()
             }
           );
-          if (!result.ok || result.pending) {
+          if (!result.ok && result.step == null) {
+            unconfirmed();
+            return;
+          }
+          if (result.ok && result.pending) {
+            if (kept && window && windows.markText(entry, 'notified')) {
+              notifyLifecycle('restoredWindow', {
+                bead_id,
+                pane_id: window.pane,
+                reason: 'input_detected'
+              });
+            }
             return;
           }
         } else {
@@ -26743,7 +26816,7 @@ export function createScheduler(deps) {
         }
         closeRetryLineage(workspace, bead_id);
         deps.store.clearAttemptFailureResume(workspace, { bead_id });
-        windows.markText(entry, 'released');
+        releaseResult();
         notifyChanged(workspace);
         return;
       }

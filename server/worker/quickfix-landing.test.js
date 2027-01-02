@@ -11,8 +11,9 @@ import path from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createBeadTimeline } from './bead-timeline.js';
-import { createQueueStore } from './queue-store.js';
+import { createQueueStore, makeAttempt } from './queue-store.js';
 import { createQuickfixLanding } from './quickfix-landing.js';
+import { attemptRecordPath } from './state-paths.js';
 
 const WORKSPACE = '/tmp/example-workspace/quickfix';
 const REPO = '/tmp/example-workspace/quickfix';
@@ -2219,6 +2220,85 @@ test('settles a no-delta no-change close without deploying or writing status', a
   );
   expect(repoOperations.ensureDeploy).not.toHaveBeenCalled();
   expect(bd.setStatus).not.toHaveBeenCalled();
+});
+
+test.each([true, false])(
+  'W3 moves only the unchanged archived attempt after input (matching %s)',
+  async (matching) => {
+    const state = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-qf-archive-'));
+    temp_dirs.push(state);
+    process.env.XDG_STATE_HOME = state;
+    const store = createQueueStore();
+    const file = attemptRecordPath(WORKSPACE, BEAD, ATTEMPT);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const ended_attempt = makeAttempt({
+      attempt_id: ATTEMPT,
+      bead_id: BEAD,
+      transport: 'hub',
+      session_id: 'restored',
+      hub_phase: 'closed',
+      status: 'done'
+    });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        ...ended_attempt,
+        session_id: matching ? ended_attempt.session_id : 'different'
+      })
+    );
+    const { bd, gitRun, worktree } = makeLanding();
+    const quickfixLanded = vi.fn(async () => {});
+    const landing = createQuickfixLanding({
+      workspace: WORKSPACE,
+      repo: REPO,
+      store,
+      bd,
+      gitRun,
+      worktree,
+      repoOperations: null,
+      notifier: { quickfixLanded }
+    });
+
+    const result = await landing.settle({
+      attempt_id: ATTEMPT,
+      bead_id: BEAD,
+      target_base: 'main',
+      ended_attempt,
+      before_effect: async () => true
+    });
+
+    expect(result).toEqual(
+      matching ? { ok: true } : { ok: true, pending: true }
+    );
+    expect(store.snapshot(WORKSPACE).done.map((row) => row.bead_id)).toEqual(
+      matching ? [BEAD] : []
+    );
+    expect(quickfixLanded).toHaveBeenCalledTimes(matching ? 1 : 0);
+  }
+);
+
+test('W3 rechecks a no-change close before removing the restored worktree', async () => {
+  const { landing, worktree } = makeLanding({
+    status: 'closed',
+    closeReason: 'refuted: already covered'
+  });
+  const before_effect = vi.fn(async () => false).mockResolvedValueOnce(true);
+
+  const result = await landing.settle({
+    attempt_id: ATTEMPT,
+    bead_id: BEAD,
+    target_base: 'main',
+    before_effect,
+    ended_attempt: makeAttempt({
+      attempt_id: ATTEMPT,
+      bead_id: BEAD,
+      transport: 'hub',
+      hub_phase: 'closed'
+    })
+  });
+
+  expect(result).toEqual({ ok: true, pending: true });
+  expect(worktree.removeCompleted).not.toHaveBeenCalled();
 });
 
 test('rejects a no-delta close_reason without a space after the prefix', async () => {
