@@ -2524,6 +2524,13 @@ export function createScheduler(deps) {
           store: deps.store,
           hub: delivery.hub,
           windows,
+          async dialogKinds(agent) {
+            const { worker_dialog_decision: dialogs } =
+              delivery.state?.() === 'active'
+                ? ((await delivery.features?.()) ?? {})
+                : {};
+            return dialogs?.agents[agent] ?? [];
+          },
           quiescent: (current, attempt) =>
             !hasRunningHubChild(liveRoot, attempt) &&
             (deps.sessionQuiescent || sessionQuiescent)(current),
@@ -28280,6 +28287,54 @@ export function createScheduler(deps) {
       );
     }
     /**
+     * @param {import('./queue-store.js').InteractiveSession} record
+     * @param {string} [keep]
+     */
+    function clearManualTrust(record, keep) {
+      const id = record.attempt_id;
+      if (record.kind !== SESSION_LANE_KIND || !id || windowHeld(record)) {
+        return;
+      }
+      const dir = hubAttemptDirectory(workspace, id);
+      const row = readHubRecord(dir, 'control.json', id);
+      if (
+        row?.manual_trust &&
+        row.manual_trust !== keep &&
+        row.bead_id === record.bead_id &&
+        row.pane === record.pane_id &&
+        !row.request
+      ) {
+        delete row.manual_trust;
+        writeHubRecord(dir, 'control.json', row);
+      }
+    }
+    /**
+     * @param {string} key
+     * @param {import('./queue-store.js').InteractiveSession} record
+     * @param {string|null} fingerprint
+     */
+    async function observeDialog(key, record, fingerprint) {
+      if (
+        !liveSession ||
+        !launcher?.dialogTarget ||
+        !record.attempt_id ||
+        record.kind !== SESSION_LANE_KIND
+      ) {
+        return null;
+      }
+      return liveSession
+        .observeDialog(
+          record,
+          () => awaitingStart(key, record),
+          () => launcher.dialogTarget(record.pane_id),
+          fingerprint
+        )
+        .catch(() => {
+          log('dialog observation unavailable for %s', record.attempt_id);
+          return null;
+        });
+    }
+    /**
      * Observe one live interactive window that has not yet started (UI-ahzh
      * §3.2, every kind and runner since UI-e5cq §3.3). A seen start is the
      * pass and ends the observation for good. Otherwise the hub's read-only
@@ -28300,10 +28355,13 @@ export function createScheduler(deps) {
       }
       const seq_prefix = `${record.kind}:${record.launched_at}`;
       const event_prefix = startupEventPrefix(record.kind);
+      /** @type {string|null} */
+      let startup_event = null;
       // The two-minute wait carries one fixed fingerprint per window, so it
       // notifies once and no screen read clears it; only a start does.
       const unseen_fingerprint = `startup-unseen:${record.launched_at}`;
       const pass = () => {
+        clearManualTrust(record);
         const id_prefix = `interactive_session:${record.bead_id}:${seq_prefix}:`;
         const waited =
           record.startup_wait != null ||
@@ -28395,6 +28453,12 @@ export function createScheduler(deps) {
         if (notify && record.startup_wait?.notified_at === at) {
           notifyLifecycle('startupWait', {
             bead_id: record.bead_id,
+            ...(kind === 'trust'
+              ? {
+                  startup_fingerprint: fingerprint,
+                  ...(startup_event ? { startup_event } : {})
+                }
+              : {}),
             title: null,
             label,
             tmux_session: record.tmux_session,
@@ -28454,6 +28518,7 @@ export function createScheduler(deps) {
       // A codex window at its input box is not waiting, but only its
       // `@agent_session` is its start. An agy window's start is this read.
       if (read.started) {
+        clearManualTrust(record);
         if (record.provider === 'claude' || record.provider === 'agy') {
           pass();
         } else if (record.startup_wait != null) {
@@ -28462,6 +28527,10 @@ export function createScheduler(deps) {
         return;
       }
       const screen = read.screen;
+      clearManualTrust(
+        record,
+        screen?.dialog === 'trust' ? screen.fingerprint : undefined
+      );
       // No selection screen and an unclassified screen (the boot frame reads
       // the same) are not waits by themselves. A wait cleared in this pass
       // defers the two-minute rule to the next one.
@@ -28488,8 +28557,18 @@ export function createScheduler(deps) {
         record.provider === 'codex' &&
         screen.dialog === 'trust' &&
         record.codex_project_untrusted !== false;
+      const manual =
+        screen.dialog === 'trust' &&
+        record.kind === SESSION_LANE_KIND &&
+        record.attempt_id &&
+        readHubRecord(
+          hubAttemptDirectory(workspace, record.attempt_id),
+          'control.json',
+          record.attempt_id
+        )?.manual_trust === screen.fingerprint;
       if (
         screen.auto !== null &&
+        !manual &&
         !protected_trust &&
         !used.includes(screen.fingerprint) &&
         count < STARTUP_ADVANCE_CAP &&
@@ -28568,6 +28647,11 @@ export function createScheduler(deps) {
           }
           return;
         }
+        if (sent.reason === 'already_answered') {
+          clearManualTrust(record);
+          enterWait(kind, screen.fingerprint, now());
+          return;
+        }
         // An unconfirmed key is judged by the next pass's read; a moved
         // screen, a busy pane or a lost marker does nothing this pass.
         if (
@@ -28587,6 +28671,12 @@ export function createScheduler(deps) {
           return;
         }
       }
+      if (kind === 'trust' && !used.includes(screen.fingerprint)) {
+        startup_event = await observeDialog(key, record, screen.fingerprint);
+        if (!awaitingStart(key, record)) {
+          return;
+        }
+      }
       enterWait(kind, screen.fingerprint, now());
     }
     /**
@@ -28598,6 +28688,7 @@ export function createScheduler(deps) {
       if (!isCurrent(key, record)) {
         return;
       }
+      clearManualTrust(record);
       appendTimeline({
         bead_id: record.bead_id,
         kind: 'interactive_session',
@@ -30281,6 +30372,16 @@ export function createScheduler(deps) {
         record.kind === SESSION_LANE_KIND && record.attempt_id
           ? deps.store.snapshot(workspace).attempts[record.attempt_id]
           : null;
+      if (
+        owner &&
+        (owner.withdrawn ||
+          owner.hub_close_intent ||
+          owner.control ||
+          owner.hub_phase === 'closed' ||
+          record.settled_at !== null)
+      ) {
+        clearManualTrust(record);
+      }
       const pane_row =
         owner?.transport === 'hub'
           ? sessionLaneWindowRow(panes.session_lane, owner)
@@ -30610,6 +30711,27 @@ export function createScheduler(deps) {
       }
       if (record.settled_at === null) {
         if (record.kind === SESSION_LANE_KIND) {
+          if (
+            owner?.exec === 'session' &&
+            !owner.continuity &&
+            record.session_id
+          ) {
+            await observeDialog(key, record, null);
+          } else if (
+            owner?.continuity &&
+            record.startup_passed_at != null &&
+            record.session_id &&
+            record.attempt_id
+          ) {
+            const control = readHubRecord(
+              hubAttemptDirectory(workspace, record.attempt_id),
+              'control.json',
+              record.attempt_id
+            );
+            if (control?.trust_screen) {
+              await observeDialog(key, record, control.trust_screen);
+            }
+          }
           await processSessionLaneMessage(key, record);
         } else if (isOpenConversation(record)) {
           if (
@@ -34958,6 +35080,9 @@ export function createScheduler(deps) {
       outcome = await launcher.launch({
         marker: continuous ? ATTEMPT_PANE_MARKER : SESSION_LANE_PANE_MARKER,
         key: continuous ? attempt_id : bead_id,
+        ...(owned && !continuous && !automatic && !input.stream_job
+          ? { conversation_root: workspace }
+          : {}),
         ...(continuous
           ? {
               worker_control: {

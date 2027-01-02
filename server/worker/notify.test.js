@@ -3142,6 +3142,25 @@ describe('worker/notify startup screen the thread asks about (UI-r7q6)', () => {
     expect(posts).toMatchObject([{ to: 'worker', mention: false }]);
   });
 
+  test.each([
+    ['sent', 'current', false],
+    ['unknown', 'current', false],
+    ['failed', 'current', true],
+    ['sent', 'earlier', true]
+  ])(
+    'W6 checks the %s trust card against the %s screen',
+    async (discord, worker_startup, mention) => {
+      const { notifier, posts } = screenNotifier(async () => ({
+        ok: true,
+        events: [{ ...TRUST, discord, worker_startup }, OPENED]
+      }));
+
+      await notifier.startupWait({ ...SCREEN, startup_fingerprint: 'current' });
+
+      expect(posts).toMatchObject([{ mention }]);
+    }
+  );
+
   test('matches a started session through its own terminal', async () => {
     const { notifier, posts } = screenNotifier(async (operation) =>
       operation === 'inspect'

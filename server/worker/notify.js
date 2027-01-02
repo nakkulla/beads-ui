@@ -318,6 +318,8 @@ const HYGIENE_IDLE_CLOSE_PREFIX = 'no-delta: 자동 마감 — 실행 항목 없
 
 /**
  * @typedef {Object} StartupWaitInput
+ * @property {string} [startup_fingerprint]
+ * @property {string} [startup_event]
  * @property {string} bead_id
  * @property {string|null} [title]
  * @property {string} label
@@ -1949,7 +1951,11 @@ export function createNotifier(deps) {
         if (place) {
           lines.push(`대화 세션 창 ${place}`);
         }
-        lines.push('대화 세션 창에서 선택해야 시작됩니다');
+        lines.push(
+          !mention && input.startup_fingerprint
+            ? '이슈 스레드의 폴더 신뢰 요청에서 선택하세요'
+            : '대화 세션 창에서 선택해야 시작됩니다'
+        );
         const repo = repoLabel(input.repo);
         if (repo) {
           lines.push(`리포: ${repo}`);

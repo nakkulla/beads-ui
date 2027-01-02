@@ -223,7 +223,20 @@ test('W1 advertises only shared thread operations and preserves cutover on probe
         version: 1,
         agents: ['codex', 'codex', 'other'],
         kinds: ['answer', 'unknown']
+      },
+      worker_dialog_decision: {
+        version: 1,
+        agents: {
+          agy: ['plan', 'plan', 'bogus'],
+          codex: ['other'],
+          other: ['trust']
+        }
       }
+    })
+    .mockResolvedValueOnce({
+      ok: true,
+      protocol: 1,
+      worker_dialog_decision: { version: 1, agents: { claude: ['trust'] } }
     })
     .mockRejectedValueOnce(new Error('offline'));
   const workerDelivery = createWorkerDelivery({
@@ -244,12 +257,20 @@ test('W1 advertises only shared thread operations and preserves cutover on probe
 
   await get({ query: { root_dir: ROOT } }, res);
   await get({ query: { root_dir: ROOT } }, res);
+  await get({ query: { root_dir: ROOT } }, res);
 
   expect(res.json.mock.calls).toEqual([
     [
       {
         ...owner.getCutover(),
+        worker_dialog_decision: { version: 1, agents: { agy: ['plan'] } },
         worker_thread_text: { version: 1, agents: ['codex'], kinds: ['answer'] }
+      }
+    ],
+    [
+      {
+        ...owner.getCutover(),
+        worker_dialog_decision: { version: 1, agents: { claude: ['trust'] } }
       }
     ],
     [owner.getCutover()]

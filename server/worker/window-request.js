@@ -101,6 +101,11 @@ const CONNECTION = [
 ];
 const TEXT_FIELDS = ['message_id', 'sha256', 'kind', 'seq'];
 const TEXT_KINDS = ['instruction', 'answer', 'late_answer'];
+const DIALOG_CHOICES = new Map([
+  ['permission', ['allow_once', 'deny']],
+  ['plan', ['approve', 'deny', 'revise']],
+  ['trust', ['trust', 'restricted', 'exit']]
+]);
 /** The hub gives up on a whole reservation after ten seconds. */
 const LIVE_BASELINE_MS = 3000;
 
@@ -124,6 +129,62 @@ function pick(value, keys) {
 function signed(request) {
   const { binding, ...facts } = request;
   return binding === windowDigest(facts);
+}
+
+/** @param {any} value
+ * @param {string[]} keys
+ */
+function exactKeys(value, keys) {
+  return (
+    !!value &&
+    typeof value === 'object' &&
+    Object.keys(value).length === keys.length &&
+    keys.every((k) => Object.hasOwn(value, k))
+  );
+}
+
+/** @param {any} decision */
+function validDecision(decision) {
+  return (
+    exactKeys(decision, ['click_id', 'kind', 'fingerprint', 'choice']) &&
+    discordId(decision.click_id) &&
+    present(decision.fingerprint) &&
+    HEX.test(decision.fingerprint) &&
+    DIALOG_CHOICES.get(decision.kind)?.includes(decision.choice) === true
+  );
+}
+
+/** @param {any} request */
+function dialogRequest(request) {
+  return (
+    request.operation === 'answer' &&
+    validDecision(request.decision) &&
+    (request.session_id !== null || request.decision.kind === 'trust') &&
+    request.inactive === false &&
+    request.receipt === request.decision.click_id &&
+    exactKeys(request, [
+      'version',
+      'source',
+      'operation',
+      'decision',
+      'receipt',
+      'binding',
+      'workspace_id',
+      'attempt_id',
+      'bead_id',
+      'session_id',
+      'request_id',
+      'target',
+      'owner',
+      'control',
+      'fingerprint',
+      'expires',
+      'revision',
+      'inactive'
+    ]) &&
+    exactKeys(request.target, [...TARGET, 'pgid']) &&
+    signed(request)
+  );
 }
 
 /** @param {any} request */
@@ -175,17 +236,17 @@ function textRequest(request) {
       (operation === 'lookup' && text.kind === null)) &&
     (operation !== 'hold' ||
       (request.request_id === windowDigest(['hold', text.message_id]) &&
-        [
-          request.attempt_id,
-          request.session_id,
-          request.window_id,
-          request.agent
-        ].every((v) => present(v) && TOKEN.test(v)) &&
-        /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(
-          request.session_id
+        [request.attempt_id, request.window_id, request.agent].every(
+          (v) => present(v) && TOKEN.test(v)
         ) &&
-        Number.isSafeInteger(request.generation) &&
-        request.generation > 0 &&
+        (request.session_id === null
+          ? request.generation === null && text.kind === 'instruction'
+          : present(request.session_id) &&
+            /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(
+              request.session_id
+            ) &&
+            Number.isSafeInteger(request.generation) &&
+            request.generation > 0) &&
         present(request.revision))) &&
     (operation !== 'send' ||
       (request.receipt === text.message_id &&
@@ -212,12 +273,20 @@ function answerProof(row) {
  */
 function valid(request, inspect) {
   const { owner, target } = request;
+  const dialog =
+    request.source === 'discord' && !inspect && dialogRequest(request);
   return (
     (request.source === 'discord'
-      ? !inspect && request.operation === 'send' && textRequest(request)
-      : !Object.hasOwn(request, 'text')) &&
+      ? dialog ||
+        (!inspect && request.operation === 'send' && textRequest(request))
+      : !Object.hasOwn(request, 'text') &&
+        !Object.hasOwn(request, 'decision')) &&
     request.version === 1 &&
-    [request.attempt_id, request.bead_id, request.session_id].every(
+    [
+      request.attempt_id,
+      request.bead_id,
+      ...(dialog && request.session_id === null ? [] : [request.session_id])
+    ].every(
       (id) => present(id) && TOKEN.test(id) && id !== '.' && id !== '..'
     ) &&
     ACTIONS.includes(request.operation) &&
@@ -315,6 +384,7 @@ function matches(record, subject) {
 function permitsAnswer(request, answer) {
   return (
     request.operation === 'answer' &&
+    !request.decision &&
     answer?.channel === 'telegram' &&
     request.receipt === answer.receipt
   );
@@ -364,6 +434,524 @@ export function createWindowRequests({
   /** @param {string} id */
   const controlOf = (id) =>
     readHubRecord(hubAttemptDirectory(root_dir, id), 'control.json', id);
+
+  // Admission and an input ticket are distinct. A receipt survives the
+  // attempt directory, including when the hub proves no key was written.
+  const dialogs = path.join(workspaceStateDir(root_dir), 'dialog-replies');
+  /** @param {string} id */
+  const seatFile = (id) => path.join(dialogs, windowDigest(id) + '.json');
+  /** @param {any} name */
+  const clickFile = ({ event_id, click_id }) =>
+    path.join(dialogs, 'receipts', windowDigest([event_id, click_id]));
+  /** @param {any} subject */
+  function dialogHeld(subject) {
+    return (
+      present(subject.attempt_id) &&
+      !!privateRecord(seatFile(subject.attempt_id))
+    );
+  }
+  /** @param {any} data */
+  function savedDialog({ event_id, click_id }) {
+    const named = (/** @type {any} */ row) =>
+      row?.event_id === event_id && row.click_id === click_id;
+    const saved = privateRecord(clickFile({ event_id, click_id }));
+    if (named(saved)) {
+      return saved;
+    }
+    // A crash can separate the exclusive claim from the receipt write.
+    for (const file of fs.existsSync(dialogs) ? fs.readdirSync(dialogs) : []) {
+      const seat =
+        file.endsWith('.json') && privateRecord(path.join(dialogs, file));
+      if (named(seat)) {
+        return seat;
+      }
+    }
+    return null;
+  }
+  /**
+   * The hub asks only after it lost the reply to this very click. One that was
+   * never admitted would stay unknown for good, so it is refused here, which
+   * also turns away the same click if it still arrives.
+   *
+   * @param {any} data
+   */
+  async function dialogStatus(data) {
+    const { root_dir: root, event_id, click_id, channel } = data;
+    if (
+      root !== root_dir ||
+      channel !== 'discord' ||
+      !present(event_id) ||
+      !discordId(click_id) ||
+      Object.keys(data).length !== 4
+    ) {
+      return null;
+    }
+    const name = { event_id, channel, click_id };
+    if (!savedDialog(data)) {
+      const status = await hub('delivery-status', { root_dir, id: event_id });
+      const event = status?.events?.find(
+        (/** @type {any} */ e) => e.id === event_id
+      );
+      if (!savedDialog(data)) {
+        if (
+          !currentBoundary(status) ||
+          event?.reply_channel !== channel ||
+          event.reply_receipt !== click_id ||
+          event.reply_decision?.click_id !== click_id ||
+          event.reply !== 'unknown'
+        ) {
+          return null;
+        }
+        savePrivate(clickFile(data), { ...name, accepted: false }, true);
+      }
+    }
+    return { ...name, accepted: savedDialog(data)?.accepted !== false };
+  }
+  /** @param {any} seat */
+  function releaseDialog(seat) {
+    const file = seatFile(seat.attempt_id);
+    if (isDeepStrictEqual(privateRecord(file), seat)) {
+      savePrivate(clickFile(seat), seat, true);
+      fs.unlinkSync(file);
+    }
+  }
+  /** @param {any} status */
+  function currentBoundary(status) {
+    const cut = boundary();
+    return (
+      cut?.version === 1 &&
+      cut.state === 'active' &&
+      cut.workspace_id === workspace_id &&
+      cut.root_dir === root_dir &&
+      status?.ok === true &&
+      status.version === 1 &&
+      status.mode === 'discord_only' &&
+      ['epoch', 'workspace_id', 'history_seq', 'hub_seq'].every(
+        (k) => status[k] === /** @type {any} */ (cut)[k]
+      )
+    );
+  }
+  /** @param {any} seat
+   * @param {any} status */
+  function reconcileDialog(seat, status) {
+    if (!seat || !currentBoundary(status)) {
+      return;
+    }
+    const event = status.events?.find(
+      (/** @type {any} */ e) => e.id === seat.event_id
+    );
+    if (
+      event?.attempt_id === seat.attempt_id &&
+      event.window_id === seat.window_id &&
+      event.reply_channel === 'discord' &&
+      event.reply_receipt === seat.click_id &&
+      isDeepStrictEqual(event.reply_decision, seat.decision) &&
+      (event.reply === 'refused' ||
+        (event.reply === 'accepted' &&
+          event.reply_effect === seat.decision.choice))
+    ) {
+      releaseDialog(seat);
+    }
+  }
+  /** @param {any} query
+   * @param {any} journal
+   * @param {boolean} [own] */
+  function currentDialog(query, journal, own = false) {
+    const now = currentText({ ...query, operation: 'dialog' }, own);
+    const { row, attempt, link } = now;
+    const { kind, event_id } = query;
+    if (
+      !row ||
+      !row.active ||
+      !isDeepStrictEqual(link, pick(query, CONNECTION)) ||
+      !['running', 'paused'].includes(attempt.status) ||
+      (attempt.continuity && attempt.hub_phase !== 'live') ||
+      row.pane !== attempt.interactive?.pane_id ||
+      !present(row.terminal) ||
+      !Array.isArray(row.owner) ||
+      row.owner.length !== 2 ||
+      !row.owner.every(
+        (/** @type {any} */ n) => Number.isSafeInteger(n) && n > 0
+      ) ||
+      ![
+        'conversation',
+        'work',
+        'waiting',
+        'paused',
+        'pausing',
+        'starting',
+        'resuming'
+      ].includes(row.phase) ||
+      (!attempt.continuity &&
+        !['conversation', 'paused', 'pausing'].includes(row.phase)) ||
+      !journal ||
+      journal.id !== event_id ||
+      journal.answer !== 'waiting' ||
+      journal.reply_thread_text ||
+      (journal.question_state ?? 'open') !== 'open' ||
+      journal.delivery_mode !== 'discord_only' ||
+      journal.worker?.root_dir !== root_dir ||
+      journal.worker.bead_id !== query.bead_id ||
+      journal.worker.attempt_id !== link.attempt_id ||
+      (journal.worker.workspace_id &&
+        journal.worker.workspace_id !== workspace_id) ||
+      journal.worker.failure ||
+      journal.worker.role === 'resolve' ||
+      journal.source?.agent !== link.agent ||
+      !!journal.source.continuity !== !!attempt.continuity ||
+      (journal.source.terminal && journal.source.terminal !== row.terminal) ||
+      (journal.source.pane_id && journal.source.pane_id !== row.pane) ||
+      (journal.source.cwd &&
+        realFolder(journal.source.cwd) !== realFolder(row.worktree)) ||
+      !['window_id', 'session_id', 'generation'].every(
+        (k) => journal[k] === link[k]
+      ) ||
+      (journal.kind !== kind &&
+        !(
+          kind === 'plan' &&
+          journal.kind === 'question' &&
+          link.agent !== 'claude'
+        )) ||
+      !present(journal.key) ||
+      !present(journal.worker.action_key)
+    ) {
+      return null;
+    }
+    if (now.starting) {
+      if (
+        kind !== 'trust' ||
+        row.question_id ||
+        (journal.source.launch_owner &&
+          !isDeepStrictEqual(journal.source.launch_owner, row.launch_owner)) ||
+        journal.worker_startup !== row.manual_trust ||
+        journal.key !== 'startup:' + row.manual_trust
+      ) {
+        return null;
+      }
+    } else if (kind === 'plan') {
+      if (
+        (attempt.continuity || row.question_id) &&
+        (row.question_id !== journal.key ||
+          row.event_id !== event_id ||
+          !present(row.fingerprint) ||
+          row.fingerprint !== journal.worker_fingerprint ||
+          row.turn !== journal.turn ||
+          row.question_state !== 'open')
+      ) {
+        return null;
+      }
+    } else if (
+      row.question_id ||
+      journal.worker_startup ||
+      (journal.turn && row.turn && journal.turn !== row.turn) ||
+      (kind === 'trust' &&
+        journal.key !== link.session_id + ':trust' &&
+        !journal.key.startsWith('screen:')) ||
+      (kind === 'permission' &&
+        attempt.continuity &&
+        (row.permission?.event_id !== event_id ||
+          row.permission.key !== journal.key ||
+          (journal.worker_fingerprint &&
+            row.permission.fingerprint !== journal.worker_fingerprint)))
+    ) {
+      return null;
+    }
+    if (attempt.status === 'paused' || row.paused) {
+      now.wait = 'paused';
+    }
+    now.busy = !!(
+      now.busy ||
+      closing(now) ||
+      row.decision ||
+      row.queued_decision ||
+      row.answered ||
+      row.pending_resume ||
+      (row.phase === 'work' &&
+        (row.authorized !== true || row.owner_verified !== true || !row.slot))
+    );
+    return now;
+  }
+  /** @param {any} query */
+  async function inspectDialog(query) {
+    const refused = { state: 'refused' };
+    if (
+      query.version !== 1 ||
+      query.source !== 'discord' ||
+      !DIALOG_CHOICES.has(query.kind) ||
+      !exactKeys(query, [
+        'version',
+        'source',
+        'workspace_id',
+        'bead_id',
+        'event_id',
+        'operation',
+        'kind',
+        'binding',
+        ...CONNECTION
+      ]) ||
+      ![query.event_id, query.bead_id, query.attempt_id].every(
+        (v) => present(v) && TOKEN.test(v) && !['.', '..'].includes(v)
+      ) ||
+      !signed(query) ||
+      (await ownerRefusal(query.bead_id))
+    ) {
+      return refused;
+    }
+    const seat = privateRecord(seatFile(query.attempt_id));
+    const [source, status] = await Promise.all([
+      hub('get', { id: query.event_id }),
+      seat ? hub('delivery-status', { root_dir, id: seat.event_id }) : null
+    ]);
+    reconcileDialog(seat, status);
+    const now = source?.ok && currentDialog(query, source.event);
+    if (!now) {
+      return refused;
+    }
+    return {
+      state: 'active',
+      workspace_id,
+      bead_id: query.bead_id,
+      event_id: query.event_id,
+      ...now.link,
+      phase: now.phase,
+      revision: now.revision,
+      wait: now.wait,
+      busy: now.busy || answerHeld(query)
+    };
+  }
+  /** @param {any} data
+   * @param {any} proof */
+  function choicesMatch(data, proof) {
+    const { decision, reason } = data;
+    const choices = proof.choices;
+    const allowed = DIALOG_CHOICES.get(decision.kind);
+    if (
+      !allowed ||
+      !Array.isArray(choices) ||
+      !choices.length ||
+      !choices.every(
+        (c) =>
+          allowed.includes(c?.id) &&
+          c.effect === c.id &&
+          present(c.label) &&
+          typeof c.takes_text === 'boolean' &&
+          (!c.takes_text || (data.agent === 'claude' && c.id === 'revise'))
+      ) ||
+      new Set(choices.map((c) => c.id)).size !== choices.length
+    ) {
+      return false;
+    }
+    const choice = choices.find((c) => c.id === decision.choice);
+    if (!choice) {
+      return false;
+    }
+    return choice.takes_text
+      ? present(reason) &&
+          Buffer.byteLength(reason) <= 1010 &&
+          !/[\p{C}\p{Zl}\p{Zp}]/u.test(reason) &&
+          proof.reason_sha256 ===
+            createHash('sha256').update(reason).digest('hex')
+      : !Object.hasOwn(data, 'reason') &&
+          !Object.hasOwn(proof, 'reason_sha256');
+  }
+  /** @param {any} data */
+  async function dialogEvidence(data) {
+    const id = data.event_id;
+    const [source, status] = await Promise.all([
+      hub('get', { id }),
+      hub('delivery-status', { root_dir, id })
+    ]);
+    const event = status?.events?.find((/** @type {any} */ e) => e.id === id);
+    const journal = source?.event;
+    if (!source?.ok || !currentBoundary(status) || !event || !journal) {
+      return null;
+    }
+    return { status, event, journal };
+  }
+  /** @param {any} data
+   * @param {any} evidence
+   * @param {any} [request] */
+  function confirmedDialog(data, evidence, request) {
+    if (!evidence) {
+      return false;
+    }
+    const { status, event, journal } = evidence;
+    const { decision, agent } = data;
+    const proof = event.reply_proof;
+    const now = currentDialog(
+      { ...data, kind: decision.kind },
+      journal,
+      !!request
+    );
+    if (
+      !now ||
+      !currentBoundary(status) ||
+      !proof ||
+      !isDeepStrictEqual(proof, journal.reply_proof)
+    ) {
+      return false;
+    }
+    const { row, link } = now;
+    if (
+      now.wait ||
+      now.busy ||
+      event.reply_current !== true ||
+      event.question_state !== 'open' ||
+      event.thread_state !== 'linked' ||
+      String(event.guild_id) !== proof.guild_id ||
+      event.bead_id !== data.bead_id ||
+      event.attempt_id !== link.attempt_id ||
+      event.action_key !== journal.worker.action_key ||
+      event.kind !== journal.kind ||
+      ![event, journal].every(
+        (e) =>
+          e.delivery_mode === 'discord_only' &&
+          e.reply === 'unknown' &&
+          e.answer === 'waiting' &&
+          e.reply_channel === 'discord' &&
+          e.reply_id === decision.click_id &&
+          e.reply_receipt === decision.click_id &&
+          discordId(e.reply_user_id) &&
+          e.reply_user_id === event.reply_user_id &&
+          e.discord === 'sent' &&
+          e.key === journal.key &&
+          String(e.discord_id) === proof.message_id &&
+          String(e.thread_id) === proof.thread_id &&
+          isDeepStrictEqual(e.reply_decision, decision) &&
+          ['session_id', 'generation', 'window_id'].every(
+            (k) => e[k] === link[k]
+          )
+      ) ||
+      (process.env.DISCORD_USER_ID &&
+        event.reply_user_id !== process.env.DISCORD_USER_ID) ||
+      proof.phase !== row.phase ||
+      proof.revision !== now.revision ||
+      proof.epoch !== status.epoch ||
+      proof.agent !== agent ||
+      proof.control !== windowDigest(row) ||
+      proof.round !== (row.round ?? null) ||
+      (now.starting
+        ? proof.turn !== null
+        : !present(proof.turn) ||
+          (journal.turn && journal.turn !== proof.turn) ||
+          (now.attempt.continuity && row.turn !== proof.turn)) ||
+      !present(proof.target) ||
+      !HEX.test(proof.target) ||
+      !present(proof.input_gen) ||
+      !/^\d+$/.test(proof.input_gen) ||
+      proof.window_request !== undefined ||
+      (now.starting
+        ? proof.file !== null ||
+          proof.cursor !== null ||
+          event.worker_startup !== row.manual_trust
+        : !Number.isSafeInteger(proof.cursor) ||
+          proof.cursor < 0 ||
+          !Array.isArray(proof.file) ||
+          proof.file.length !== 2 ||
+          !proof.file.every(Number.isSafeInteger))
+    ) {
+      return false;
+    }
+    if (request) {
+      return (
+        data.proof === windowDigest(proof) &&
+        request.revision === proof.revision &&
+        request.control === proof.control &&
+        request.target.input_gen === proof.input_gen &&
+        request.target.pane === row.pane &&
+        request.target.socket === row.socket &&
+        request.target.terminal === row.terminal &&
+        isDeepStrictEqual(request.owner, row.owner) &&
+        (!now.starting ||
+          (request.target.pgid === row.owner[0] &&
+            request.target.start === String(row.owner[1]) &&
+            proof.target ===
+              windowDigest({
+                ...request.target,
+                owner: row.owner,
+                folder: realFolder(row.worktree),
+                launch_owner: row.launch_owner
+              })))
+      );
+    }
+    return (
+      event.action_key === data.action_key &&
+      event.key === data.key &&
+      event.reply_user_id === data.user_id &&
+      ['guild_id', 'thread_id', 'message_id'].every(
+        (k) => proof[k] === data[k]
+      ) &&
+      choicesMatch(data, proof)
+    );
+  }
+
+  /** @param {any} data */
+  async function admitDialog(data) {
+    const { event_id, channel, decision, attempt_id } = data;
+    const name = { event_id, channel, click_id: decision?.click_id };
+    const refused = { ...name, accepted: false };
+    if (
+      channel !== 'discord' ||
+      data.root_dir !== root_dir ||
+      data.workspace_id !== workspace_id ||
+      !validDecision(decision) ||
+      ![event_id, attempt_id, data.bead_id].every(
+        (v) => present(v) && TOKEN.test(v)
+      ) ||
+      ![data.user_id, data.guild_id, data.thread_id, data.message_id].every(
+        discordId
+      ) ||
+      !exactKeys(data, [
+        'root_dir',
+        'channel',
+        'event_id',
+        'guild_id',
+        'thread_id',
+        'message_id',
+        'user_id',
+        'workspace_id',
+        'bead_id',
+        'decision',
+        'key',
+        'action_key',
+        ...CONNECTION,
+        ...(Object.hasOwn(data, 'reason') ? ['reason'] : [])
+      ])
+    ) {
+      return refused;
+    }
+    const digest = windowDigest(data);
+    const file = seatFile(attempt_id);
+    const prior = () => privateRecord(clickFile(name)) || privateRecord(file);
+    const known = prior();
+    if (known?.event_id === event_id && known.click_id === decision.click_id) {
+      return { ...name, accepted: known.digest === digest };
+    }
+    if (await ownerRefusal(data.bead_id)) {
+      return refused;
+    }
+    const evidence = await dialogEvidence(data);
+    const previous = prior();
+    if (previous) {
+      return { ...name, accepted: previous.digest === digest };
+    }
+    if (!confirmedDialog(data, evidence) || answerHeld(data) || blocked(data)) {
+      return refused;
+    }
+    const seat = {
+      ...name,
+      ...pick(data, CONNECTION),
+      bead_id: data.bead_id,
+      decision,
+      digest,
+      proof: windowDigest(evidence?.event.reply_proof)
+    };
+    if (!savePrivate(file, seat, true)) {
+      return refused;
+    }
+    savePrivate(clickFile(name), seat, true);
+    return { ...name, accepted: true };
+  }
 
   // A hold outlives the short pane operation. The file name identifies the
   // affected issue even if a crash or damage makes the contents unreadable.
@@ -460,6 +1048,7 @@ export function createWindowRequests({
   function movable(entry) {
     return (
       entry.hold.text.kind === 'instruction' &&
+      !!entry.link.session_id &&
       !entry.input &&
       !entry.result &&
       !entry.answer &&
@@ -532,6 +1121,9 @@ export function createWindowRequests({
   /** @param {any} subject */
   function answerHeld(subject) {
     try {
+      if (dialogHeld(subject)) {
+        return true;
+      }
       return records(subject.bead_id).some(
         (entry) =>
           entry.answer &&
@@ -588,9 +1180,10 @@ export function createWindowRequests({
     return null;
   }
   /** @param {any} request
+   * @param {boolean} [own]
    * @returns {any}
    */
-  function currentText(request) {
+  function currentText(request, own = false) {
     const { bead_id } = request;
     const queue = store.snapshot(root_dir);
     const all = store.readAttemptsForBead(root_dir, bead_id, true);
@@ -601,7 +1194,8 @@ export function createWindowRequests({
       return { state: 'refused' };
     }
     const { attempt_id: id, session_id } = attempt;
-    const entry = recordFor(request);
+    const dialog = request.operation === 'dialog';
+    const entry = dialog ? null : recordFor(request);
     const previous = entry?.link;
     if (previous && previous.attempt_id === id && limitStop(attempt)) {
       const children = all.filter(
@@ -640,11 +1234,13 @@ export function createWindowRequests({
         (s) =>
           s.settled_at === null &&
           s.attempt_id !== id &&
-          (s.bead_id === bead_id || s.session_id === session_id)
+          (s.bead_id === bead_id ||
+            (!!session_id && s.session_id === session_id))
       ) ||
       Object.values(queue.attempts).some(
         (a) =>
           a.bead_id !== bead_id &&
+          !!session_id &&
           a.session_id === session_id &&
           (hubWindowPending(a) || a.status === 'running')
       )
@@ -685,22 +1281,80 @@ export function createWindowRequests({
         revision: revisionOf(old, prior)
       };
     }
-    if (
-      !attempt.continuity ||
-      attempt.transport !== 'hub' ||
-      !present(session_id)
-    ) {
+    const conversation = dialog && !attempt.continuity;
+    if (!conversation && (!attempt.continuity || attempt.transport !== 'hub')) {
       return { state: 'superseded' };
     }
     const row = controlOf(id);
+    const starting =
+      row?.phase === 'starting' &&
+      row.session_id === null &&
+      row.generation === null;
+    if (
+      previous?.session_id === null &&
+      (attempt.hub_phase === 'closed' ||
+        attempt.hub_phase === 'refused' ||
+        attempt.hub_close_intent ||
+        row?.cancelled ||
+        row?.close_reason)
+    ) {
+      return { state: 'superseded' };
+    }
+    if (
+      starting &&
+      (!row.active ||
+        conversation ||
+        attempt.status !== 'running' ||
+        attempt.hub_phase !== 'live' ||
+        attempt.hub_close_intent ||
+        attempt.control ||
+        row.cancelled ||
+        row.close_reason ||
+        (row.startup_session_id &&
+          session_id &&
+          row.startup_session_id !== session_id))
+    ) {
+      return { state: 'superseded' };
+    }
+    if (
+      starting &&
+      (!present(row.manual_trust) || (session_id && !row.startup_session_id))
+    ) {
+      if (previous && previous.window_id === row.window_id) {
+        throw new Error('opening transition pending');
+      }
+      return { state: 'refused' };
+    }
+    if (!starting && !present(session_id)) {
+      return { state: 'superseded' };
+    }
+    if (conversation) {
+      const live = sessions.filter(
+        (s) =>
+          s.state === 'live' &&
+          s.settled_at === null &&
+          s.attempt_id === id &&
+          !s.shared_kind
+      );
+      if (
+        live.length !== 1 ||
+        live[0].session_id !== session_id ||
+        live[0].bead_id !== bead_id ||
+        live[0].provider !== attempt.runner ||
+        live[0].pane_id !== row?.pane ||
+        live[0].cwd !== row?.worktree
+      ) {
+        return { state: 'refused' };
+      }
+    }
     if (
       !row ||
       row.version !== 1 ||
       typeof row.active !== 'boolean' ||
       !present(row.phase) ||
       !present(row.window_id) ||
-      !Number.isSafeInteger(row.generation) ||
-      row.generation <= 0 ||
+      (!starting &&
+        (!Number.isSafeInteger(row.generation) || row.generation <= 0)) ||
       !present(row.worktree) ||
       !present(row.socket) ||
       !present(row.pane)
@@ -710,7 +1364,7 @@ export function createWindowRequests({
     if (
       row.root_dir !== root_dir ||
       row.bead_id !== bead_id ||
-      row.session_id !== session_id ||
+      (!starting && row.session_id !== session_id) ||
       row.agent !== attempt.runner ||
       !['claude', 'codex', 'agy'].includes(row.agent) ||
       row.cancelled ||
@@ -719,6 +1373,7 @@ export function createWindowRequests({
       return { state: 'superseded' };
     }
     const link = pick(row, CONNECTION);
+    const binding = !moving && previous?.session_id === null && !starting;
     if (
       !moving &&
       previous &&
@@ -741,6 +1396,24 @@ export function createWindowRequests({
         return { state: 'superseded' };
       }
       recovery = { id, from: previous, to: link };
+    } else if (binding) {
+      if (
+        !entry.opening ||
+        entry.input ||
+        entry.result ||
+        entry.hold.text.kind !== 'instruction' ||
+        !row.active ||
+        attempt.hub_phase !== 'live' ||
+        previous.window_id !== link.window_id ||
+        previous.agent !== link.agent ||
+        entry.folder !== row.worktree ||
+        !isDeepStrictEqual(entry.launch_owner, row.launch_owner) ||
+        entry.opening.pane !== row.pane ||
+        entry.opening.socket !== row.socket ||
+        entry.opening.terminal !== row.terminal
+      ) {
+        return { state: 'superseded' };
+      }
     } else if (previous && !isDeepStrictEqual(previous, link)) {
       return { state: 'superseded' };
     }
@@ -755,9 +1428,10 @@ export function createWindowRequests({
       operating(attempt) ||
       pending.has(id) ||
       row.request ||
+      (!dialog && dialogHeld(link)) ||
       (row.active &&
         (row.close_reason || ['closing', 'resuming'].includes(row.phase))) ||
-      taken(link) ||
+      (!own && taken(link)) ||
       attempt.hub_close_intent ||
       attempt.control
     );
@@ -770,6 +1444,8 @@ export function createWindowRequests({
       phase: row.phase,
       wait,
       busy,
+      starting,
+      binding,
       recovery
     };
   }
@@ -786,7 +1462,9 @@ export function createWindowRequests({
     if (reason) {
       throw new Error('thread owner unavailable');
     }
-    const found = await hub('inspect', { session_id: now.link.session_id });
+    const found = now.starting
+      ? null
+      : await hub('inspect', { session_id: now.link.session_id });
     const before = now;
     now = currentText(request);
     if (!now.row) {
@@ -805,6 +1483,9 @@ export function createWindowRequests({
       ...link,
       ...(recovery ? { recovery } : {})
     };
+    if (now.starting) {
+      return { ...result, startup_fingerprint: now.row.manual_trust };
+    }
     if (
       !found?.ok ||
       found.session_id !== link.session_id ||
@@ -895,6 +1576,12 @@ export function createWindowRequests({
           createHash('sha256').update(item.body).digest('hex') === item.sha256)
     );
   }
+  /** @param {string} folder */
+  function realFolder(folder) {
+    return fs.existsSync(folder)
+      ? fs.realpathSync(folder)
+      : path.resolve(folder);
+  }
   /** @param {any} row
    * @param {any} item */
   function targetMatches(row, item) {
@@ -907,17 +1594,24 @@ export function createWindowRequests({
     ) {
       return false;
     }
-    const real = (/** @type {string} */ folder) =>
-      fs.existsSync(folder) ? fs.realpathSync(folder) : path.resolve(folder);
     return (
       t.socket === row.socket &&
       t.socket === item.socket &&
       t.terminal === item.terminal &&
-      real(row.worktree) === real(t.folder) &&
-      present(t.transcript) &&
-      Array.isArray(t.file) &&
-      t.file.length === 2 &&
-      t.file.every(Number.isSafeInteger) &&
+      realFolder(row.worktree) === realFolder(t.folder) &&
+      (row.phase === 'starting'
+        ? item.kind === 'instruction' &&
+          !item.event_id &&
+          !item.question &&
+          t.terminal === row.terminal &&
+          isDeepStrictEqual(t.launch_owner, row.launch_owner) &&
+          t.pgid === row.owner?.[0] &&
+          t.start === String(row.owner?.[1]) &&
+          present(t.input_gen)
+        : present(t.transcript) &&
+          Array.isArray(t.file) &&
+          t.file.length === 2 &&
+          t.file.every(Number.isSafeInteger)) &&
       Array.isArray(t.owner) &&
       t.owner.length === 2 &&
       t.owner.every(
@@ -1027,29 +1721,34 @@ export function createWindowRequests({
       throw new Error('thread owner unavailable');
     }
     const cleared = await refusedClose(request);
-    const observed = await hub('inspect', { session_id: request.session_id });
+    const starting = request.session_id === null;
+    const observed = starting
+      ? null
+      : await hub('inspect', { session_id: request.session_id });
     const item = await journalText(request);
     const duplicate = recordFor(request);
     if (duplicate) {
       return heldResponse(duplicate, request, false);
     }
     const now = currentText(request);
-    if (!observed?.ok || observed.alive === 'unknown') {
+    if (!starting && (!observed?.ok || observed.alive === 'unknown')) {
       throw new Error('thread window unavailable');
     }
     if (
-      observed.session_id !== request.session_id ||
-      observed.alive !== 'alive' ||
-      (observed.generation != null &&
-        observed.generation !== request.generation) ||
-      (observed.agent && observed.agent !== request.agent) ||
-      (observed.pane_id && observed.pane_id !== item.target?.pane) ||
-      (observed.terminal && observed.terminal !== item.target?.terminal) ||
-      (observed.socket && observed.socket !== item.target?.socket)
+      !starting &&
+      (observed.session_id !== request.session_id ||
+        observed.alive !== 'alive' ||
+        (observed.generation != null &&
+          observed.generation !== request.generation) ||
+        (observed.agent && observed.agent !== request.agent) ||
+        (observed.pane_id && observed.pane_id !== item.target?.pane) ||
+        (observed.terminal && observed.terminal !== item.target?.terminal) ||
+        (observed.socket && observed.socket !== item.target?.socket))
     ) {
       return { state: 'refused' };
     }
     if (
+      !starting &&
       now.row &&
       !now.row.active &&
       observed.generation === request.generation
@@ -1091,6 +1790,19 @@ export function createWindowRequests({
       cleared,
       reservation: randomUUID(),
       link: now.link,
+      ...(starting
+        ? {
+            launch_owner: item.target.launch_owner,
+            opening: pick(item.target, [
+              'socket',
+              'run_id',
+              'pane',
+              'terminal',
+              'tab',
+              'folder'
+            ])
+          }
+        : {}),
       target: windowDigest(item.target),
       folder: now.row.worktree,
       opening_generation: now.row.generation,
@@ -1122,6 +1834,26 @@ export function createWindowRequests({
       return false;
     }
     const target = windowDigest(item.target);
+    if (now.binding) {
+      // The hub repins only after proving the opening's launch process and
+      // unique session. Never transfer a question or a prior input.
+      if (
+        !isDeepStrictEqual(
+          entry.opening,
+          pick(item.target, Object.keys(entry.opening))
+        ) ||
+        !isDeepStrictEqual(item.recoveries, []) ||
+        item.kind !== 'instruction' ||
+        item.target.terminal !== now.row.terminal ||
+        item.target.opening_generation !== now.row.generation
+      ) {
+        return false;
+      }
+      entry.link = now.link;
+      entry.opening_generation = now.row.generation;
+      entry.target = target;
+      saveText(entry);
+    }
     if (now.recovery) {
       const ids = [...entry.recoveries, now.recovery.id];
       if (
@@ -1141,10 +1873,14 @@ export function createWindowRequests({
       isDeepStrictEqual(entry.recoveries, item.recoveries)
     );
   }
-  /** @param {any} data
-   * @returns {Record<string,any>|null}
+  /**
+   * As with a click, the hub asks only after it lost the reply. An answer that
+   * was never admitted is refused for good instead of staying unknown.
+   *
+   * @param {any} data
+   * @returns {Promise<Record<string,any>|null>}
    */
-  function textStatus(data) {
+  async function textStatus(data) {
     if (
       data.root_dir !== root_dir ||
       !discordId(data.receipt) ||
@@ -1157,16 +1893,36 @@ export function createWindowRequests({
     const file = textFiles().find((name) =>
       name.endsWith('-' + data.receipt + '.json')
     );
-    const answer = file && readText(file)?.answer;
-    if (!answer || answer.event_id !== data.event_id) {
+    let entry = file && readText(file);
+    if (!file || !entry) {
       return null;
     }
-    return {
-      event_id: data.event_id,
-      channel: 'discord',
-      receipt: data.receipt,
-      accepted: true
-    };
+    if (!entry.answer && !entry.declined) {
+      const item = await journalText(entry.hold);
+      entry = readText(file);
+      if (!entry) {
+        return null;
+      }
+      if (!entry.answer && !entry.declined) {
+        if (
+          item.admission !== 'checking' ||
+          item.event_id !== data.event_id ||
+          !matchesText(entry.hold, item, entry)
+        ) {
+          return null;
+        }
+        entry.declined = data.event_id;
+        saveText(entry);
+      }
+    }
+    return (entry.answer?.event_id ?? entry.declined) === data.event_id
+      ? {
+          event_id: data.event_id,
+          channel: 'discord',
+          receipt: data.receipt,
+          accepted: !!entry.answer
+        }
+      : null;
   }
   /** @param {any} item */
   function receiptOf(item) {
@@ -1305,7 +2061,11 @@ export function createWindowRequests({
     }
     const file = textFile(bead_id, receipt);
     const initial = readText(file);
-    if (!initial || initial.hold.text.kind === 'instruction') {
+    if (
+      !initial ||
+      initial.declined ||
+      initial.hold.text.kind === 'instruction'
+    ) {
       return refused;
     }
     const digest = windowDigest(data);
@@ -1332,6 +2092,7 @@ export function createWindowRequests({
     if (
       !entry ||
       entry.result ||
+      entry.declined ||
       !sameDestination(entry, item, now) ||
       !questionMatches(item, question) ||
       answerHeld(data) ||
@@ -1462,6 +2223,24 @@ export function createWindowRequests({
     }
     const item = await journalText(request);
     const entry = recordFor(request);
+    // The hub can bind the opening and then see cancellation before asking
+    // for a send ticket. Only a final non-input result can retire that hold.
+    const retiredOpening =
+      entry?.opening &&
+      entry.link.session_id === null &&
+      !entry.input &&
+      item.state === 'refused' &&
+      item.cursor == null &&
+      !item.send_id &&
+      item.kind === 'instruction' &&
+      item.attempt_id === entry.link.attempt_id &&
+      item.window_id === entry.link.window_id &&
+      item.agent === entry.link.agent &&
+      item.target &&
+      isDeepStrictEqual(
+        entry.opening,
+        pick(item.target, Object.keys(entry.opening))
+      );
     if (
       !entry ||
       entry.reservation !== token ||
@@ -1471,8 +2250,9 @@ export function createWindowRequests({
         ? item.state !== 'refused' ||
           !['unlinked', 'target_changed'].includes(item.reason)
         : item.state !== result) ||
-      !isDeepStrictEqual(pick(item, CONNECTION), entry.link) ||
-      windowDigest(item.target) !== entry.target ||
+      (!retiredOpening &&
+        (!isDeepStrictEqual(pick(item, CONNECTION), entry.link) ||
+          windowDigest(item.target) !== entry.target)) ||
       (entry.input && entry.input.id !== item.send_id) ||
       (result === 'delivered' &&
         (!entry.input ||
@@ -1607,7 +2387,13 @@ export function createWindowRequests({
       !attempt ||
       attempt.attempt_id !== id ||
       attempt.bead_id !== bead_id ||
-      attempt.session_id !== session_id ||
+      (attempt.session_id !== session_id &&
+        !(
+          request.decision &&
+          session_id === null &&
+          row?.phase === 'starting' &&
+          row.startup_session_id === attempt.session_id
+        )) ||
       !row ||
       row.version !== 1 ||
       row.root_dir !== root_dir ||
@@ -1627,7 +2413,7 @@ export function createWindowRequests({
       Object.values(queue.attempts).some(
         (other) =>
           other.attempt_id !== id &&
-          (other.session_id === session_id ||
+          ((!!session_id && other.session_id === session_id) ||
             other.interactive?.pane_id === target.pane) &&
           (other.status === 'running' ||
             hubWindowPending(other) ||
@@ -1766,6 +2552,47 @@ export function createWindowRequests({
     return null;
   }
 
+  /** @param {any} request
+   * @param {any} seat
+   * @param {any} evidence */
+  function ownsDialog(request, seat, evidence) {
+    return (
+      !!seat &&
+      seat.bead_id === request.bead_id &&
+      seat.session_id === request.session_id &&
+      seat.attempt_id === request.attempt_id &&
+      isDeepStrictEqual(seat.decision, request.decision) &&
+      (!seat.request_id || seat.request_id === request.request_id) &&
+      isDeepStrictEqual(privateRecord(seatFile(request.attempt_id)), seat) &&
+      confirmedDialog(seat, evidence, request)
+    );
+  }
+  /** @param {any} request */
+  async function dialogTicket(request) {
+    const existing = known(request, true);
+    if (existing?.state !== 'reserved') {
+      return existing || { state: 'refused' };
+    }
+    const seat = privateRecord(seatFile(request.attempt_id));
+    if (!seat || (await ownerRefusal(request.bead_id))) {
+      return { state: 'refused' };
+    }
+    const [state, evidence] = await Promise.all([
+      readHub(request),
+      dialogEvidence(seat)
+    ]);
+    const current = known(request, true);
+    return state?.stage === 'reserved' &&
+      state.reservation === existing.reservation &&
+      current?.state === 'reserved' &&
+      current.quiescent &&
+      current.reservation === existing.reservation &&
+      !refusal(request, inspect(request)) &&
+      ownsDialog(request, seat, evidence)
+      ? current
+      : { state: 'refused' };
+  }
+
   /** @param {any} record */
   async function drain(record) {
     const { request, reservation } = record;
@@ -1835,7 +2662,9 @@ export function createWindowRequests({
   async function reserve(request) {
     const prior = known(request, false);
     if (prior) {
-      return prior;
+      return request.decision && prior.state === 'reserved'
+        ? dialogTicket(request)
+        : prior;
     }
     if (taken(request)) {
       return { state: 'busy' };
@@ -1847,8 +2676,7 @@ export function createWindowRequests({
     if (request.source === 'discord' && (await ownerRefusal(request.bead_id))) {
       return { state: 'refused' };
     }
-    const before =
-      request.source === 'discord' ? await publicationBefore(request) : null;
+    const before = request.text ? await publicationBefore(request) : null;
     if (request.source === 'discord' && request.inactive && !before) {
       const attempt = store.readAttempt(
         root_dir,
@@ -1860,8 +2688,10 @@ export function createWindowRequests({
       }
     }
     const state = await readHub(request);
-    const item =
-      request.source === 'discord' ? await journalText(request) : null;
+    const item = request.text ? await journalText(request) : null;
+    const seat = privateRecord(seatFile(request.attempt_id));
+    const evidence =
+      request.decision && seat ? await dialogEvidence(seat) : null;
     if (
       item &&
       item.kind !== 'instruction' &&
@@ -1872,7 +2702,9 @@ export function createWindowRequests({
     const observed = item ? await lateQuestion(item) : null;
     const duplicate = known(request, false);
     if (duplicate) {
-      return duplicate;
+      return request.decision && duplicate.state === 'reserved'
+        ? dialogTicket(request)
+        : duplicate;
     }
     if (state?.stage !== 'reserving') {
       return { state: 'refused' };
@@ -1888,7 +2720,25 @@ export function createWindowRequests({
     ) {
       return { state: 'busy' };
     }
-    if (!item && request.operation === 'answer' && answerHeld(request)) {
+    if (
+      request.decision &&
+      (seat?.request_id || !ownsDialog(request, seat, evidence))
+    ) {
+      return { state: 'refused' };
+    }
+    if (
+      !request.decision &&
+      request.operation === 'answer' &&
+      answerHeld(request)
+    ) {
+      return { state: 'busy' };
+    }
+    if (
+      !request.decision &&
+      dialogHeld(request) &&
+      !(request.source === 'user' && request.operation.startsWith('close-')) &&
+      !['screen', 'focus'].includes(request.operation)
+    ) {
       return { state: 'busy' };
     }
     const changed = refusal(request, inspect(request));
@@ -1918,6 +2768,12 @@ export function createWindowRequests({
     };
     if (!savePrivate(file, record, true)) {
       return { state: 'busy' };
+    }
+    if (request.decision) {
+      savePrivate(seatFile(request.attempt_id), {
+        ...seat,
+        request_id: request.request_id
+      });
     }
     const work = drain(record).finally(() =>
       draining.delete(record.reservation)
@@ -1965,7 +2821,7 @@ export function createWindowRequests({
       ) {
         return { state: 'refused' };
       }
-      if (result.status !== 'refused') {
+      if (request.text && result.status !== 'refused') {
         const entry = recordFor(request);
         if (
           !entry ||
@@ -2007,7 +2863,23 @@ export function createWindowRequests({
       reservation: original?.reservation ?? null,
       held_control: original?.held_control ?? null
     });
-    if (original && !request.inactive && request.source !== 'discord') {
+    if (
+      original &&
+      result.status === 'done' &&
+      (request.decision || result.closed_by === 'user')
+    ) {
+      const seat = privateRecord(seatFile(request.attempt_id));
+      if (
+        seat &&
+        (seat.request_id === request.request_id ||
+          (result.closed_by === 'user' &&
+            seat.session_id === request.session_id &&
+            seat.window_id === controlOf(request.attempt_id)?.window_id))
+      ) {
+        releaseDialog(seat);
+      }
+    }
+    if (original && !request.inactive && !request.text) {
       wake();
     }
     return { state: 'finished' };
@@ -2124,6 +2996,23 @@ export function createWindowRequests({
         await work;
       })
     );
+    if (fs.existsSync(dialogs)) {
+      await Promise.allSettled(
+        fs
+          .readdirSync(dialogs)
+          .filter((file) => file.endsWith('.json'))
+          .map(async (file) => {
+            const seat = privateRecord(path.join(dialogs, file));
+            if (seat && (!subject || matches(seat, subject))) {
+              const status = await hub('delivery-status', {
+                root_dir,
+                id: seat.event_id
+              });
+              reconcileDialog(seat, status);
+            }
+          })
+      );
+    }
   }
 
   /** @param {string} id */
@@ -2157,6 +3046,8 @@ export function createWindowRequests({
     answerHeld,
     textStatus,
     admit,
+    dialogStatus,
+    admitDialog,
     /** @param {any} row */
     observedText(row) {
       if (!row.active || row.state !== 'idle') {
@@ -2271,6 +3162,14 @@ export function createWindowRequests({
       const { result, reservation, ...original } = body;
       const request = action === 'finish' ? original : body;
       if (
+        inspect_only &&
+        root === root_dir &&
+        request.workspace_id === workspace_id &&
+        request.operation === 'dialog'
+      ) {
+        return { ...echo, request_id: null, ...(await inspectDialog(request)) };
+      }
+      if (
         root === root_dir &&
         request.workspace_id === workspace_id &&
         textRequest(request)
@@ -2325,7 +3224,9 @@ export function createWindowRequests({
       }
       const response =
         action === 'status'
-          ? known(request, true) || { state: 'refused' }
+          ? request.decision
+            ? await dialogTicket(request)
+            : known(request, true) || { state: 'refused' }
           : action === 'reserve'
             ? await reserve(request)
             : await finish(request, result, reservation);

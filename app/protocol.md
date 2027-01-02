@@ -1826,6 +1826,25 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   probe omits this extension. The hub checks the active continuity boundary
   before using it. See the hub's `docs/contracts/session-hub-v1.md` for the wire
   format.
+- The same cutover independently advertises `worker_dialog_decision` version 1
+  per agent and kind (`permission`, `plan`, `trust`). A signed
+  `operation: 'dialog'` inspection checks the current event and opening,
+  returning the phase, control revision, busy flag and wait. A paused window
+  cannot queue a button press.
+- A Discord `session-reply` with `decision` names a click, kind, fingerprint and
+  choice. The Worker verifies the hub's first reply, user, post and proof
+  against the current attempt. It checks a required reason by digest and keeps
+  only the receipt and comparison data. Query the admission with `root_dir`,
+  `event_id`, `channel=discord` and `click_id`. The hub asks only after losing
+  the reply, so a click or a message it still holds that was never admitted is
+  refused by that lookup for good. Only the hub applies the choice through the
+  matching `answer` reservation. An unknown outcome holds the seat until
+  confirmed. A confirmed refusal frees it for a new click. Neither text nor a
+  stored instruction can exercise a button.
+- For manual folder trust before session binding, `lookup` returns
+  `phase: 'starting'`, null session and generation, and `startup_fingerprint`.
+  Only an instruction can wait on that opening. The hub and Worker must verify
+  its binding to one session before the first send.
 - For Discord thread text, `session-window/inspect` takes `operation: 'lookup'`
   without an attempt. The Worker returns the latest conversation, its control
   revision and any wait. A `hold` reservation protects the issue across restarts

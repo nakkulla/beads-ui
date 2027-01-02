@@ -408,7 +408,7 @@ function threadFixture(
           ok: true,
           event: {
             ...event,
-            turn: 't1',
+            turn: row.turn,
             worker: {
               root_dir: ROOT,
               attempt_id: ID,
@@ -416,7 +416,7 @@ function threadFixture(
               action_key: 'action'
             },
             worker_fingerprint: question.fingerprint,
-            reply_thread_text: true,
+            reply_thread_text: !Object.hasOwn(event, 'reply_decision'),
             offset: 23,
             source: { continuity: true, agent: 'codex' }
           }
@@ -481,6 +481,9 @@ function threadFixture(
     ledger.hold = signedText({
       ...meta,
       ...link,
+      ...(now.phase === 'starting'
+        ? { session_id: null, generation: null }
+        : {}),
       operation: 'hold',
       revision: now.revision || 'missing',
       request_id: windowDigest(['hold', '71'])
@@ -564,7 +567,7 @@ test.each(['answer', 'late_answer'])(
 
     const answer = await w.active.service.reply(w.reply);
     w.restart();
-    const status = w.active.service.replyStatus({
+    const status = await w.active.service.receiptStatus({
       root_dir: ROOT,
       event_id: 'event',
       channel: 'discord',
@@ -1022,15 +1025,754 @@ test('W4 keeps a refused receipt after releasing only its issue', async () => {
   expect(w.active.store.launchBlocked(ROOT, BEAD)).toBe(false);
 });
 
+/** @param {boolean} [starting] */
+async function dialogFixture(starting = false) {
+  const w = threadFixture();
+  const row = w.row;
+  const fp = 'd'.repeat(64);
+  Object.assign(
+    row,
+    starting
+      ? {
+          phase: 'starting',
+          session_id: null,
+          generation: null,
+          manual_trust: fp,
+          launch_owner: [41, 76],
+          turn: null
+        }
+      : {
+          phase: 'work',
+          permission: {
+            event_id: 'event',
+            key: 'call',
+            fingerprint: 'a'.repeat(64)
+          }
+        }
+  );
+  writeHubRecord(w.dir, 'control.json', row);
+  if (starting) {
+    w.active.store.updateAttempt(ROOT, {
+      attempt_id: ID,
+      patch: { session_id: null }
+    });
+  }
+  const link = {
+    attempt_id: ID,
+    session_id: row.session_id,
+    agent: 'codex',
+    generation: row.generation,
+    window_id: 'window'
+  };
+  const kind = starting ? 'trust' : 'permission';
+  const decision = {
+    kind,
+    click_id: '100',
+    choice: starting ? 'trust' : 'allow_once',
+    fingerprint: fp
+  };
+  const query = {
+    version: 1,
+    workspace_id: workspaceSlug(ROOT),
+    bead_id: BEAD,
+    source: 'discord',
+    operation: 'dialog',
+    event_id: 'event',
+    kind,
+    ...link
+  };
+  const data = /** @type {any} */ ({
+    root_dir: ROOT,
+    channel: 'discord',
+    workspace_id: query.workspace_id,
+    bead_id: BEAD,
+    event_id: 'event',
+    ...link,
+    guild_id: '1',
+    thread_id: '77',
+    message_id: '42',
+    user_id: w.reply.user_id,
+    key: starting ? 'startup:' + fp : 'call',
+    action_key: 'action',
+    decision
+  });
+  const event = /** @type {any} */ (w.event);
+  Object.assign(event, link, {
+    kind,
+    key: data.key,
+    discord: 'sent',
+    discord_id: '42',
+    reply_id: '100',
+    reply_receipt: '100',
+    reply_decision: structuredClone(decision),
+    thread_state: 'linked',
+    ...(starting ? { worker_startup: fp } : {})
+  });
+  const inspect = () => w.call('inspect', signedText(query));
+  const now = await inspect();
+  const target = /** @type {any} */ (windowTarget(row, 'answer'));
+  delete target.root_dir;
+  delete target.binding;
+  Object.assign(target.target, {
+    terminal: row.terminal,
+    pgid: 42,
+    start: '77'
+  });
+  const req = signedText({
+    ...target,
+    session_id: row.session_id,
+    owner: row.owner,
+    decision,
+    receipt: '100',
+    request_id: 'f'.repeat(64),
+    fingerprint: fp,
+    source: 'discord',
+    revision: now.revision,
+    inactive: false,
+    expires: Date.now() / 1000 + 30
+  });
+  w.window_request.request = req;
+  event.reply_proof = {
+    guild_id: '1',
+    thread_id: '77',
+    message_id: '42',
+    epoch: 'epoch',
+    phase: row.phase,
+    revision: now.revision,
+    turn: row.turn,
+    round: 1,
+    agent: 'codex',
+    choices: [decision.choice, starting ? 'exit' : 'deny'].map((id) => ({
+      id,
+      effect: id,
+      label: id,
+      takes_text: false
+    })),
+    target: starting
+      ? windowDigest({
+          ...req.target,
+          owner: row.owner,
+          launch_owner: row.launch_owner,
+          folder: row.worktree
+        })
+      : fp,
+    input_gen: '3',
+    cursor: starting ? null : 80,
+    file: starting ? null : [1, 2],
+    control: windowDigest(row)
+  };
+  return { w, now, data, event, req, inspect, query };
+}
+
+test('W5 admits one work permission click across competing decisions and restart', async () => {
+  const { w, data, now, req } = await dialogFixture();
+  const other = {
+    ...data,
+    decision: { ...data.decision, click_id: '101', choice: 'deny' }
+  };
+  const status = {
+    root_dir: ROOT,
+    event_id: 'event',
+    channel: 'discord',
+    click_id: '100'
+  };
+  const accepted = {
+    event_id: 'event',
+    channel: 'discord',
+    click_id: '100',
+    accepted: true
+  };
+
+  const answers = await Promise.all([
+    w.active.service.reply(data),
+    w.active.service.reply(other)
+  ]);
+  w.restart();
+  const duplicate = await w.active.service.reply(data);
+  const held = await w.call('reserve', req);
+  Object.assign(w.window_request, {
+    stage: 'reserved',
+    reservation: held.reservation
+  });
+
+  expect(now).toMatchObject({
+    state: 'active',
+    phase: 'work',
+    wait: null,
+    busy: false,
+    request_id: null
+  });
+  expect(answers).toEqual([
+    accepted,
+    { ...accepted, click_id: '101', accepted: false }
+  ]);
+  expect(duplicate).toEqual(accepted);
+  expect(await w.active.service.receiptStatus(status)).toEqual(accepted);
+  expect(held.state).toBe('reserved');
+  expect((await w.call('status', req)).reservation).toBe(held.reservation);
+  expect(w.base.inspect()).toEqual(w.row);
+  expect(w.base.operations).toEqual([]);
+});
+
+test.each([
+  'user_id',
+  'guild_id',
+  'message_id',
+  'generation',
+  'fingerprint',
+  'choice',
+  'control',
+  'input_gen'
+])(
+  'W5 rejects a changed %s and leaves the real click available',
+  async (field) => {
+    const { w, data, event, req } = await dialogFixture();
+    const bad = structuredClone(data);
+    if (field === 'fingerprint' || field === 'choice') {
+      bad.decision[field] = field === 'choice' ? 'deny' : 'e'.repeat(64);
+    } else if (field === 'control' || field === 'input_gen') {
+      event.reply_proof[field] = field === 'control' ? 'e'.repeat(64) : null;
+    } else {
+      bad[field] = field === 'generation' ? 72 : '99';
+    }
+
+    const denied = await w.active.service.reply(bad);
+    Object.assign(event.reply_proof, { control: req.control, input_gen: '3' });
+    const genuine = await w.active.service.reply(data);
+
+    expect(denied?.accepted).toBe(false);
+    expect(genuine?.accepted).toBe(true);
+  }
+);
+
+test('W5 refuses a label, a stale button and a paused decision without queuing any answer', async () => {
+  const { w, inspect, data, query } = await dialogFixture();
+  writeHubRecord(w.dir, 'control.json', {
+    ...w.row,
+    phase: 'paused',
+    paused: true
+  });
+
+  const paused = await inspect();
+  const stale = await w.call(
+    'inspect',
+    signedText({ ...query, generation: 70 })
+  );
+  const results = await Promise.all([
+    w.active.service.reply(data),
+    w.active.service.reply({ ...data, text: 'allow_once' }),
+    w.active.service.reply({ ...data, channel: 'telegram' })
+  ]);
+
+  expect(paused.wait).toBe('paused');
+  expect(stale.state).toBe('refused');
+  expect(results.every((result) => result?.accepted === false)).toBe(true);
+  expect(w.base.inspect().decision).toBeUndefined();
+});
+
+test('W5 keeps an uncertain seat until the hub confirms non-input, then admits a fresh click', async () => {
+  const { w, inspect, data, event } = await dialogFixture();
+  await w.active.service.reply(data);
+  w.restart();
+
+  const busy = await inspect();
+  event.reply = 'refused';
+  const free = await inspect();
+  const decision = { ...data.decision, choice: 'deny', click_id: '101' };
+  Object.assign(event, {
+    reply: 'unknown',
+    reply_decision: decision,
+    reply_id: '101',
+    reply_receipt: '101'
+  });
+  const second = await w.active.service.reply({ ...data, decision });
+
+  expect([busy.busy, free.busy, second?.accepted]).toEqual([true, false, true]);
+});
+
+test('W5 admits the current human conversation only while its matching pane is live', async () => {
+  const { w, inspect, data } = await dialogFixture();
+  const { store } = w.active;
+  const record = /** @type {any} */ ({
+    kind: 'session_lane',
+    source: 'attempt',
+    provider: 'codex',
+    attempt_id: ID,
+    bead_id: BEAD,
+    session_id: SID,
+    state: 'live',
+    pane_id: 'pane',
+    cwd: w.row.worktree,
+    tmux_session: 's',
+    tmux_window: BEAD,
+    launched_at: 10
+  });
+  store.updateAttempt(ROOT, {
+    attempt_id: ID,
+    patch: { continuity: undefined, exec: 'session' }
+  });
+  store.recordInteractiveSession(ROOT, record);
+  Object.assign(w.row, {
+    phase: 'conversation',
+    slot: null,
+    authorized: false
+  });
+  writeHubRecord(w.dir, 'control.json', w.row);
+  const fallback = w.hub.getMockImplementation();
+  w.hub.mockImplementation(async (op, body) => {
+    const result = /** @type {any} */ (await fallback?.(op, body));
+    if (op === 'get') {
+      result.event.source.continuity = false;
+    }
+    return result;
+  });
+
+  const active = await inspect();
+  store.updateInteractiveSession(ROOT, BEAD + ':session_lane', {
+    settled_at: 15
+  });
+  const stale = await inspect();
+
+  expect(active).toMatchObject({
+    state: 'active',
+    session_id: data.session_id,
+    phase: 'conversation'
+  });
+  expect(stale.state).toBe('refused');
+});
+
+test.each(['lost', 'late'])(
+  'W5 refuses a %s click for good once the hub asks about it',
+  async (arrival) => {
+    const { w, data } = await dialogFixture();
+    const status = {
+      root_dir: ROOT,
+      event_id: 'event',
+      channel: 'discord',
+      click_id: '100'
+    };
+    const refused = {
+      event_id: 'event',
+      channel: 'discord',
+      click_id: '100',
+      accepted: false
+    };
+
+    const asked = await w.active.service.receiptStatus(status);
+    w.restart();
+    const again =
+      arrival === 'late'
+        ? await w.active.service.reply(data)
+        : await w.active.service.receiptStatus(status);
+
+    expect([asked, again]).toEqual([refused, refused]);
+  }
+);
+
+test('W5 knows nothing of a click the hub does not hold', async () => {
+  const { w } = await dialogFixture();
+
+  const status = await w.active.service.receiptStatus({
+    root_dir: ROOT,
+    event_id: 'event',
+    channel: 'discord',
+    click_id: '101'
+  });
+
+  expect(status).toBeNull();
+});
+
+test('W4 refuses an answer for good once the hub asks about its lost admission', async () => {
+  const w = threadFixture('answer');
+  await w.hold();
+
+  const status = await w.active.service.receiptStatus({
+    root_dir: ROOT,
+    event_id: 'event',
+    channel: 'discord',
+    receipt: '71'
+  });
+  w.restart();
+  const late = await w.active.service.reply(w.reply);
+
+  expect(status).toMatchObject({ receipt: '71', accepted: false });
+  expect(late).toMatchObject({ receipt: '71', accepted: false });
+});
+
+/** @param {string[]} kinds
+ * @param {number[]|null} owner
+ */
+function humanWindow(kinds, owner) {
+  const w = fixture('claude', true);
+  w.store.updateAttempt(ROOT, {
+    attempt_id: ID,
+    patch: { continuity: undefined, exec: 'session' }
+  });
+  const dir = hubAttemptDirectory(ROOT, ID);
+  const cwd = w.inspect().worktree;
+  fs.rmSync(path.join(dir, 'control.json'));
+  const place = { pane_id: 'pane', terminal: 'tty' };
+  const hub = async (/** @type {string} */ op) => {
+    if (op === 'find') {
+      return { ok: true, window_id: 'opening' };
+    }
+    if (op === 'lookup') {
+      return {
+        ok: true,
+        event: {
+          window_id: 'opening',
+          kind: 'opened',
+          session_id: SID,
+          generation: 77,
+          worker: { root_dir: ROOT, bead_id: BEAD, attempt_id: ID },
+          source: { agent: 'claude', cwd, ...place }
+        }
+      };
+    }
+    return {
+      ok: true,
+      session_id: SID,
+      alive: 'alive',
+      agent: 'claude',
+      socket: 'socket',
+      generation: 77,
+      generation_source: 'process_start',
+      ...place
+    };
+  };
+  const session = sessions.createWorkerSession({
+    root_dir: ROOT,
+    store: w.store,
+    hub,
+    authorize: w.authorize,
+    dialogKinds: async () => kinds,
+    runner: () => owner
+  });
+  return {
+    record: () => readHubRecord(dir, 'control.json', ID),
+    observe: () =>
+      session.observeDialog(
+        /** @type {any} */ ({
+          kind: 'session_lane',
+          provider: 'claude',
+          attempt_id: ID,
+          bead_id: BEAD,
+          session_id: SID,
+          cwd,
+          pane_id: 'pane'
+        }),
+        () => true,
+        async () => ({
+          pane: 'pane',
+          socket: 'socket',
+          terminal: 'tty',
+          owner: [41, 70]
+        }),
+        null
+      )
+  };
+}
+
+test('W5 records the runner of a human conversation, not the bootstrap that leads its pane', async () => {
+  const w = humanWindow(['permission'], [42, 77]);
+
+  await w.observe();
+
+  expect(w.record()).toMatchObject({
+    phase: 'conversation',
+    owner: [42, 77],
+    generation: 77,
+    window_id: 'opening',
+    authorized: false
+  });
+});
+
+test.each([
+  ['buttons are unsupported', [], [42, 77]],
+  ['its runner is unclear', ['permission'], null]
+])(
+  'W5 leaves a human conversation without a record when %s',
+  async (_reason, kinds, owner) => {
+    const w = humanWindow(kinds, owner);
+
+    await w.observe();
+
+    expect(w.record()).toBeNull();
+  }
+);
+
+test('W6 leaves the opening untouched when folder trust has no button', async () => {
+  const w = fixture('codex');
+  const before = w.inspect();
+  const session = sessions.createWorkerSession({
+    root_dir: ROOT,
+    store: w.store,
+    hub: async () => {
+      throw new Error('unexpected operation');
+    },
+    authorize: w.authorize,
+    dialogKinds: async () => ['permission']
+  });
+
+  const event = await session.observeDialog(
+    /** @type {any} */ ({
+      kind: 'session_lane',
+      provider: 'codex',
+      attempt_id: ID,
+      bead_id: BEAD,
+      cwd: before.worktree,
+      pane_id: 'pane'
+    }),
+    () => true,
+    async () => null,
+    'fp'
+  );
+
+  expect(event).toBeNull();
+  expect(w.inspect()).toEqual(before);
+});
+
+test('W5 rejects a restored generation carrying an earlier permission', async () => {
+  const { w, query, data } = await dialogFixture();
+  writeHubRecord(w.dir, 'control.json', {
+    ...w.row,
+    generation: 72,
+    owner: [93, 1235]
+  });
+
+  const previous = await w.call('inspect', signedText(query));
+  const replay = await w.active.service.reply(data);
+
+  expect(previous.state).toBe('refused');
+  expect(replay?.accepted).toBe(false);
+});
+
+test('W6 binds trust to an opening with no invented session or question', async () => {
+  const { w, now, data, req } = await dialogFixture(true);
+
+  const response = await w.active.service.reply(data);
+  const held = await w.call('reserve', req);
+
+  expect(now).toMatchObject({
+    state: 'active',
+    phase: 'starting',
+    session_id: null,
+    generation: null
+  });
+  expect(response?.accepted).toBe(true);
+  expect(held.state).toBe('reserved');
+  expect(w.base.inspect().question_id).toBeFalsy();
+});
+
+test('W6 publishes the manual opening once per observation and drops trust when its foreground changes', async () => {
+  const w = fixture('codex');
+  const record = /** @type {any} */ ({
+    kind: 'session_lane',
+    provider: 'codex',
+    attempt_id: ID,
+    bead_id: BEAD,
+    cwd: w.inspect().worktree,
+    pane_id: 'pane'
+  });
+  const target = {
+    pane: 'pane',
+    socket: 'socket',
+    terminal: 'tty',
+    owner: [12, 34]
+  };
+  const opening = {
+    window_id: 'opening',
+    kind: 'opened',
+    session_id: null,
+    generation: null,
+    worker: { root_dir: ROOT, bead_id: BEAD, attempt_id: ID },
+    source: {
+      agent: 'codex',
+      pane_id: 'pane',
+      terminal: 'tty',
+      cwd: record.cwd,
+      continuity: true,
+      launch_owner: [10, 30]
+    }
+  };
+  const hub = vi.fn(
+    async (/** @type {string} */ op, /** @type {any} */ data) => {
+      if (op === 'find') {
+        return { ok: true, window_id: 'opening' };
+      }
+      if (op === 'lookup') {
+        return { ok: true, event: opening };
+      }
+      if (
+        op === 'observe' &&
+        data.opening_id === 'opening' &&
+        data.startup_fingerprint === 'fp'
+      ) {
+        return {
+          ok: true,
+          outcome: 'completed',
+          current: {
+            window_id: 'opening',
+            event_id: 'trust',
+            question_id: null,
+            dialog: 'trust',
+            fingerprint: 'fp'
+          }
+        };
+      }
+      throw new Error('unexpected operation');
+    }
+  );
+  const session = sessions.createWorkerSession({
+    root_dir: ROOT,
+    store: w.store,
+    hub,
+    authorize: w.authorize,
+    dialogKinds: async () => ['trust']
+  });
+  const observe = () =>
+    session.observeDialog(
+      record,
+      () => true,
+      async () => target,
+      'fp'
+    );
+
+  const event = await observe();
+  const before = w.inspect();
+  await observe();
+  const repeated = w.inspect();
+  target.owner = [13, 35];
+  const replaced = await observe();
+
+  expect(event).toBe('trust');
+  expect(before).toMatchObject({
+    phase: 'starting',
+    manual_trust: 'fp',
+    owner: [12, 34],
+    window_id: 'opening',
+    session_id: null,
+    generation: null,
+    question_id: null
+  });
+  expect(repeated).toEqual(before);
+  expect(replaced).toBeNull();
+  expect(w.inspect().manual_trust).toBeUndefined();
+});
+
+/** @param {ReturnType<typeof threadFixture>} w */
+async function startingInstruction(w) {
+  const target = w.ledger.target;
+  const row = {
+    ...w.row,
+    owner: target.owner,
+    terminal: target.terminal,
+    session_id: null,
+    generation: null,
+    launch_owner: [42, 77],
+    phase: 'starting',
+    manual_trust: 'fp',
+    question_id: null
+  };
+  writeHubRecord(w.dir, 'control.json', row);
+  w.active.store.updateAttempt(ROOT, {
+    attempt_id: ID,
+    patch: { session_id: null }
+  });
+  const opening = { ...target, launch_owner: row.launch_owner, input_gen: '3' };
+  delete opening.transcript;
+  delete opening.file;
+  delete opening.opening_generation;
+  Object.assign(w.ledger, {
+    target: opening,
+    session_id: null,
+    generation: null
+  });
+  const lookup = await w.lookup();
+  const held = await w.hold();
+  w.restart();
+  return { lookup, held, target, row };
+}
+
+test('W6 moves only a verified startup instruction onto the first session of the same opening', async () => {
+  const w = threadFixture();
+  const { held, target, row, lookup } = await startingInstruction(w);
+  w.active.store.updateAttempt(ROOT, {
+    attempt_id: ID,
+    patch: { session_id: SID }
+  });
+  writeHubRecord(w.dir, 'control.json', {
+    ...row,
+    manual_trust: null,
+    phase: 'conversation',
+    session_id: SID,
+    generation: 71
+  });
+
+  const early = await w.send();
+  Object.assign(w.ledger, { target, session_id: SID, generation: 71 });
+  const bound = await w.send();
+
+  expect(lookup).toMatchObject({
+    phase: 'starting',
+    startup_fingerprint: 'fp',
+    session_id: null,
+    generation: null
+  });
+  expect(held.state).toBe('reserved');
+  expect(early.state).toBe('refused');
+  expect(bound.state).toBe('reserved');
+});
+
+test('W6 retires a cancelled opening without sending its instruction', async () => {
+  const w = threadFixture();
+  const { row } = await startingInstruction(w);
+  writeHubRecord(w.dir, 'control.json', { ...row, cancelled: true });
+
+  const next = await w.lookup();
+  Object.assign(w.ledger, {
+    body: null,
+    state: 'refused',
+    reason: 'target_changed'
+  });
+  const finished = await w.finish('superseded');
+
+  expect(next.state).toBe('superseded');
+  expect(finished.state).toBe('finished');
+  expect(w.active.store.launchBlocked(ROOT, BEAD)).toBe(false);
+});
+
+test.each(['owner', 'worktree', 'manual_trust'])(
+  'W6 rejects trust after %s changes',
+  async (field) => {
+    const { w, data, now } = await dialogFixture(true);
+    writeHubRecord(w.dir, 'control.json', {
+      ...w.row,
+      [field]:
+        field === 'owner'
+          ? [43, 88]
+          : field === 'worktree'
+            ? '/different'
+            : null
+    });
+
+    const result = await w.active.service.reply(data);
+
+    expect(now.state).toBe('active');
+    expect(result?.accepted).toBe(false);
+  }
+);
+
 // Keep the provider's PTY driver, recordings, bridge and assertions. Only
 // replace its in-memory Worker transport with the candidate's HTTP routes.
-const C1_DRIVER = String.raw`
+const CONTINUITY_DRIVER = String.raw`
 import hashlib, json, os, sys, threading, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import pytest
 
-origin, release, repo, provider, worker_state = sys.argv[1:]
+origin, release, repo, provider, worker_state, suite = sys.argv[1:]
+dialog = suite == "C2"
 sys.path[:0] = [release, repo + "/tests/session_hub", repo + "/tests", repo + "/src/claude/scripts/discord-bridge", repo + "/src"]
 import shell.lib
 shell.lib.__path__.append(str(Path(repo) / "src/shell/lib"))
@@ -1046,9 +1788,16 @@ class Candidate:
 
     def pytest_collection_modifyitems(self, items):
         items[:] = [item for item in items if item.callspec.params["agent"] == provider]
-        phases = ("idle", "running", "open", "free", "closed", "terminal", "absent")
-        cases = {(item.callspec.params["phase"], item.callspec.params["reply_to_post"]) for item in items}
-        assert len(items) == 14 and cases == {(phase, reply) for phase in phases for reply in (True, False)}, (provider, cases)
+        if dialog:
+            cases = {(item.callspec.params["kind"], item.callspec.params["choice"]) for item in items}
+            expected = {("permission", choice) for choice in ("allow_once", "deny", "changed", "handled", "ended", "unknown", "unsupported")}
+            expected.update({("protected","approve"),("protected","deny")})
+            expected.update((kind, choice) for kind in ("trust","starting") for choice in ("trust","exit"))
+        else:
+            phases = ("idle", "running", "open", "free", "closed", "terminal", "absent")
+            cases = {(item.callspec.params["phase"], item.callspec.params["reply_to_post"]) for item in items}
+            expected = {(phase, reply) for phase in phases for reply in (True, False)}
+        assert len(items) == len(expected) and cases == expected, (provider, cases)
         self.expected = {item.nodeid for item in items}
 
     def pytest_runtest_logreport(self, report):
@@ -1060,7 +1809,9 @@ class Candidate:
     @pytest.fixture(autouse=True)
     def use_candidate(self, request, monkeypatch):
         import test_worker_continuity as fixture
-        phase = request.node.callspec.params["phase"]
+        params = request.node.callspec.params
+        phase = params["kind" if dialog else "phase"]
+        choice = params.get("choice")
         original = fixture.question_window
         def connected(j, *args, **kwargs):
             monkeypatch.setenv("XDG_STATE_HOME", worker_state)
@@ -1077,6 +1828,8 @@ class Candidate:
                 op, data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 if op == "capabilities":
                     result = api_v1.capabilities()
+                    if choice == "unsupported":
+                        result = dict(result, worker_dialog_decision=dict(version=1,agents={provider:["plan","trust"]}))
                 elif op == "inspect":
                     live = w.hub.mux._pane(w.pane.id)
                     result = dict(session_id=fixture.SID, agent=w.runtime, socket=w.hub.socket,
@@ -1094,27 +1847,45 @@ class Candidate:
         reads = ThreadingHTTPServer(("127.0.0.1",0), Reads)
         thread = threading.Thread(target=lambda: reads.serve_forever(poll_interval=.02), daemon=True)
         thread.start()
-        prior = fixture.TextWorker.request
+        cls = fixture.DialogWorker if dialog else fixture.TextWorker
+        prior = cls.request
         def route(worker, endpoint, **params):
             if not endpoint.startswith(("notice-owner/cutover","session-window/","session-reply")):
                 return prior(worker, endpoint, **params)
             if not active:
                 w = worker.w
                 active.append(w)
-                w.record.update(turn=w.live["turn"], choices=w.live["choices"],
-                                question_state="open" if w.record["question_id"] else None)
+                if not dialog:
+                    w.record.update(turn=w.live["turn"], choices=w.live["choices"],
+                                    question_state="open" if w.record["question_id"] else None)
+                elif phase == "starting":
+                    w.record.update(turn=None, launch_owner=w.record["owner"])
+                elif phase == "protected":
+                    w.record.update(turn=w.notice["turn"], question_state="open")
+                elif phase == "permission":
+                    w.record.update(permission=dict(event_id=w.notice["id"],key=w.notice["key"],
+                                                    fingerprint=w.notice.get("worker_fingerprint")))
                 w.save()
-                setup = dict(control=w.record,phase=phase,case=request.node.nodeid,port=reads.server_port,cut=w.j.worker_client.cut,
+                setup = dict(control=w.record,phase=phase,choice=choice,case=request.node.nodeid,port=reads.server_port,cut=w.j.worker_client.cut,
                              state=os.environ["XDG_STATE_HOME"])
                 with urllib.request.urlopen(origin + "/fixture",json.dumps(setup).encode(),timeout=5) as response:
                     assert response.status == 200
             client = object.__new__(worker_delivery.WorkerClient)
             client.origin,client.root = origin, str(active[0].root)
+            if dialog and phase == "starting" and worker.w.record.get("session_id") and not getattr(worker,"bound",False):
+                with urllib.request.urlopen(origin + "/bound",json.dumps(worker.w.record).encode(),timeout=5) as response:
+                    assert response.status == 200
+                worker.bound = True
             result = client.request(endpoint, **params)
+            if dialog and endpoint == "session-reply" and params.get("decision") and result.get("accepted"):
+                worker.decisions.append(params)
+            if dialog and phase == "protected" and endpoint == "session-window/finish" and params.get("decision") and params["result"]["status"] == "done":
+                worker.w.record.update(question_id=None,event_id=None,question_state=None,fingerprint=None,choices=[])
+                worker.w.save()
             if endpoint == "session-window/reserve" and params["operation"] == "send" and result["state"] == "reserved":
                 worker.sends.append(params["text"]["message_id"])
             return result
-        monkeypatch.setattr(fixture.TextWorker,"request",route)
+        monkeypatch.setattr(cls,"request",route)
         try:
             yield
             assert active
@@ -1124,14 +1895,16 @@ class Candidate:
             thread.join()
 
 plugin = Candidate()
-rc = pytest.main(["-v","-x","--tb=short","-p","no:cacheprovider",repo + "/tests/session_hub/test_telegram_control_herdr_live.py::test_c1_worker_thread_submission"],plugins=[plugin])
-assert rc == 0 and len(plugin.passed) == 14 and plugin.passed == plugin.expected, (provider, rc, plugin.expected - plugin.passed)
-print("C1 verified",provider,len(plugin.passed))
+case = "test_c2_worker_decision_and_waiting_instruction" if dialog else "test_c1_worker_thread_submission"
+rc = pytest.main(["-v","--tb=short","-p","no:cacheprovider",repo + "/tests/session_hub/test_telegram_control_herdr_live.py::"+case],plugins=[plugin])
+assert rc == 0 and len(plugin.passed) == (13 if dialog else 14) and plugin.passed == plugin.expected, (provider, rc, plugin.expected - plugin.passed)
+print(suite,"verified",provider,len(plugin.passed))
 `;
 
-test.skipIf(process.env.SESSION_HUB_LIVE_HERDR !== '1')(
-  'C1 submits through the installed hub and a disposable Herdr for all 42 provider cases',
-  async () => {
+test.skipIf(process.env.SESSION_HUB_LIVE_HERDR !== '1').each(['C1', 'C2'])(
+  '%s submits through the installed hub and a disposable Herdr for all provider cases',
+  async (suite) => {
+    const count = suite === 'C1' ? 14 : 13;
     const { default: express } = await import('express');
     const { execFile } = await import('node:child_process');
     const { promisify } = await import('node:util');
@@ -1147,15 +1920,17 @@ test.skipIf(process.env.SESSION_HUB_LIVE_HERDR !== '1')(
     // constant while the three sets of requests interleave.
     const worker_state = process.env.XDG_STATE_HOME || '';
     if (!worker_state) {
-      throw new Error('Missing isolated C1 state');
+      throw new Error('Missing isolated Worker state');
     }
     vi.stubEnv('DISCORD_USER_ID', '12');
 
     /** @param {string} runtime */
     async function runProvider(runtime) {
-      const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'thread-c1-'));
+      const sandbox = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'thread-' + suite + '-')
+      );
       const app = express();
-      /** @type {Map<string,{phase:string,name:string,store:ReturnType<typeof createQueueStore>,service:ReturnType<typeof deliveries.createWorkerDelivery>}>} */
+      /** @type {Map<string,{phase:string,choice:string,name:string,store:ReturnType<typeof createQueueStore>,service:ReturnType<typeof deliveries.createWorkerDelivery>}>} */
       const cases = new Map();
       app.use(express.json({ type: '*/*' }));
       app.post('/fixture', (req, res) => {
@@ -1220,7 +1995,29 @@ test.skipIf(process.env.SESSION_HUB_LIVE_HERDR !== '1')(
           root,
           /** @type {any} */ ({ workerDelivery: service, noticeOwner: owner })
         );
-        cases.set(root, { phase, name, store, service });
+        cases.set(root, {
+          phase,
+          name,
+          choice: req.body.choice,
+          store,
+          service
+        });
+        res.sendStatus(200);
+      });
+      app.post('/bound', (req, res) => {
+        const { root_dir, attempt_id, session_id } = req.body;
+        const entry = cases.get(root_dir);
+        if (
+          entry?.phase !== 'starting' ||
+          !session_id ||
+          !entry.store.updateAttempt(root_dir, {
+            attempt_id,
+            patch: { session_id }
+          }).ok
+        ) {
+          res.sendStatus(409);
+          return;
+        }
         res.sendStatus(200);
       });
       registerNoticeOwnerRoutes(app, {
@@ -1235,7 +2032,7 @@ test.skipIf(process.env.SESSION_HUB_LIVE_HERDR !== '1')(
         });
         const address = server.address();
         if (!address || typeof address === 'string') {
-          throw new Error('C1 worker address unavailable');
+          throw new Error('Worker address unavailable');
         }
         fs.mkdirSync(path.join(sandbox, '.local/bin'), { recursive: true });
         fs.symlinkSync(
@@ -1248,12 +2045,13 @@ test.skipIf(process.env.SESSION_HUB_LIVE_HERDR !== '1')(
           [
             '-B',
             '-c',
-            C1_DRIVER,
+            CONTINUITY_DRIVER,
             'http://127.0.0.1:' + address.port,
             release,
             provider,
             runtime,
-            worker_state
+            worker_state,
+            suite
           ],
           {
             cwd: sandbox,
@@ -1275,8 +2073,10 @@ test.skipIf(process.env.SESSION_HUB_LIVE_HERDR !== '1')(
           throw new Error([error.code, error.stdout, error.stderr].join('\n'));
         });
 
-        expect(result.stdout).toContain('C1 verified ' + runtime + ' 14');
-        expect(cases.size).toBe(14);
+        expect(result.stdout).toContain(
+          suite + ' verified ' + runtime + ' ' + count
+        );
+        expect(cases.size).toBe(count);
         for (const [root, entry] of cases) {
           const attempts = Object.values(entry.store.snapshot(root).attempts);
           expect(attempts, entry.name).toMatchObject([
@@ -1285,6 +2085,20 @@ test.skipIf(process.env.SESSION_HUB_LIVE_HERDR !== '1')(
               status: entry.phase === 'terminal' ? 'retry_wait' : 'running'
             }
           ]);
+          if (suite === 'C2') {
+            const delivered = ![
+              'ended',
+              'changed',
+              'handled',
+              'unknown',
+              'exit'
+            ].includes(entry.choice);
+            expect(
+              entry.service.windows.pendingTexts(),
+              entry.name
+            ).toHaveLength(delivered ? 1 : 0);
+            continue;
+          }
           expect(entry.service.windows.pendingTexts(), entry.name).toHaveLength(
             entry.phase === 'absent' ? 0 : 1
           );
@@ -1297,7 +2111,7 @@ test.skipIf(process.env.SESSION_HUB_LIVE_HERDR !== '1')(
         }
         return cases.size;
       } catch (error) {
-        throw new Error(runtime + ' C1 ' + String(error));
+        throw new Error(runtime + ' ' + suite + ' ' + String(error));
       } finally {
         server.closeAllConnections();
         server.close();
@@ -1319,7 +2133,7 @@ test.skipIf(process.env.SESSION_HUB_LIVE_HERDR !== '1')(
           (n, r) => n + (r.status === 'fulfilled' ? r.value : 0),
           0
         )
-      ).toBe(42);
+      ).toBe(3 * count);
     } finally {
       __resetWorkerAttachmentsForTest();
     }
@@ -2664,11 +3478,17 @@ test.each(['claude', 'codex', 'agy'])(
 
     expect(open).toMatchObject({
       ...working,
+      permission: {
+        key: PERMISSION_DIALOG.question_id,
+        event_id: PERMISSION_DIALOG.event_id,
+        fingerprint: PERMISSION_DIALOG.fingerprint
+      },
       // An idle row would let the scheduler settle the unfinished turn.
       state: 'running',
       commands_stopped: false
     });
     expect(inspect()).toMatchObject(working);
+    expect(inspect().permission).toBeUndefined();
     expect(operations).toEqual([]);
   }
 );

@@ -77916,9 +77916,16 @@ describe('worker window startup auto-advance (UI-e5cq)', () => {
     });
 
     await env.passAt(1000);
+    await env.passAt(1000 + 5 * MINUTE + 1);
 
     expect(env.launcher.startupAdvance).not.toHaveBeenCalled();
     expect(env.record().startup_wait?.kind).toBe('trust');
+    expect(env.pushesOf('startupWait')).toEqual([
+      [
+        'startupWait',
+        expect.objectContaining({ startup_fingerprint: 'fp-trust' })
+      ]
+    ]);
   });
 
   test('advances the trust screen of a codex window launched without an untrusted entry', async () => {

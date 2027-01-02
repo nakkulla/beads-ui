@@ -219,6 +219,34 @@ describe('conditional Herdr window transport', () => {
     return createTmuxLauncher();
   }
 
+  test('W6 reads only the foreground identity of the requested terminal', async () => {
+    const launcher = await windowSocket((socket, request) => {
+      socket.end(
+        JSON.stringify({
+          id: request.id,
+          result: {
+            code: 'applied',
+            action: 'inspect',
+            target: { pane_id: 'p', terminal_id: 'terminal' },
+            foreground: { pgid: 42, start: 77 },
+            text: 'private'
+          }
+        }) + '\n'
+      );
+    });
+
+    const target = await launcher.dialogTarget('p');
+    const replaced = await launcher.dialogTarget('other');
+
+    expect(target).toEqual({
+      pane: 'p',
+      socket: expect.any(String),
+      terminal: 'terminal',
+      owner: [42, 77]
+    });
+    expect(replaced).toBeNull();
+  });
+
   test('sends exactly one JSON request per conditional operation', async () => {
     /** @type {any[]} */
     const requests = [];

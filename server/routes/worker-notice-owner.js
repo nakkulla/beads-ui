@@ -120,7 +120,7 @@ export function registerNoticeOwnerRoutes(app, deps = {}) {
   });
 
   /**
-   * @param {'question'|'reply'|'replyStatus'|'freeze'|'prepare'|'inspect'|'reserve'|'status'|'finish'} action
+   * @param {'question'|'reply'|'receiptStatus'|'freeze'|'prepare'|'inspect'|'reserve'|'status'|'finish'} action
    * @returns {RequestHandler}
    */
   function sessionHandler(action) {
@@ -140,7 +140,7 @@ export function registerNoticeOwnerRoutes(app, deps = {}) {
             : action === 'freeze'
               ? { frozen: await service.freeze() }
               : action === 'reply' ||
-                  action === 'replyStatus' ||
+                  action === 'receiptStatus' ||
                   action === 'question'
                 ? await service[action](data)
                 : await service.windows.handle(action, data);
@@ -164,7 +164,7 @@ export function registerNoticeOwnerRoutes(app, deps = {}) {
   ])) {
     app.post('/api/worker/session-window/' + action, sessionHandler(action));
   }
-  app.get('/api/worker/session-reply/status', sessionHandler('replyStatus'));
+  app.get('/api/worker/session-reply/status', sessionHandler('receiptStatus'));
   app.post(BASE + '/rollback', sessionHandler('freeze'));
   app.post(BASE + '/prepare', sessionHandler('prepare'));
 }

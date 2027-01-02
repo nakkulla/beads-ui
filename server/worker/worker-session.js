@@ -5,7 +5,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { workflowReferencePath } from './attempt-facts.js';
 import {
   hubAttemptDirectory,
+  hubRecordAbsent,
   readHubRecord,
+  reserveHubRecord,
   writeHubRecord
 } from './hub-attempt.js';
 import { humanResumeOf, personResumesWait } from './wait-judgment.js';
@@ -135,6 +137,49 @@ export function sessionQuiescent(current) {
 }
 
 /**
+ * The runner itself, below the bootstrap that leads its pane. The hub compares
+ * it with the kernel, so a wrong pick is refused there. An unclear one is no
+ * answer here.
+ *
+ * @param {number[]} leader
+ * @param {number} started - The runner's start in microseconds.
+ * @param {string} agent
+ * @returns {number[]|null}
+ */
+export function runnerProcess(leader, started, agent) {
+  try {
+    const out = execFileSync('ps', ['-axo', 'pid=,ppid=,lstart=,comm='], {
+      encoding: 'utf8',
+      env: { ...process.env, LC_ALL: 'C' },
+      timeout: 3000,
+      maxBuffer: 8 * 1024 * 1024
+    });
+    const rows = [];
+    for (const line of out.trim().split('\n')) {
+      const match = /^\s*(\d+)\s+(\d+)\s+((?:\S+\s+){4}\S+)\s+(.+)$/.exec(line);
+      if (match) {
+        rows.push({
+          pid: Number(match[1]),
+          ppid: Number(match[2]),
+          at: Date.parse(match[3]),
+          name: path.basename(match[4].trim())
+        });
+      }
+    }
+    const below = new Set([leader[0], ...descendantPids(leader[0], rows)]);
+    const found = rows.filter(
+      (row) =>
+        below.has(row.pid) &&
+        row.name === agent &&
+        row.at === Math.trunc(started / 1_000_000) * 1000
+    );
+    return found.length === 1 ? [found[0].pid, started] : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Only this projection enters the queue. Choices, request ids, transcripts,
  * pending user decisions and permission text stay in the private control
  * record. `wait` repeats the public wait token that `reason` loses to a
@@ -169,17 +214,25 @@ function projection(row) {
 }
 
 /**
- * A tool permission dialog belongs to the running turn, not to the user: the
- * blocked command ends denied and the same turn goes on. Read as a question or
- * as an idle turn, it would take the work authority from a session that needs
- * no answer. Any other or missing dialog kind stays a question.
+ * Keep the turn's authority while the hub handles a permission or trust
+ * dialog. The private permission identity is never a Worker question.
  *
  * @param {any} current
  */
 function withoutPermissionDialog(current) {
-  return current?.dialog === 'permission'
+  return ['permission', 'trust'].includes(current?.dialog)
     ? {
         ...current,
+        permission:
+          current.dialog === 'permission' &&
+          current.question_id &&
+          current.event_id
+            ? {
+                key: current.question_id,
+                event_id: current.event_id,
+                fingerprint: current.fingerprint
+              }
+            : null,
         state: 'running',
         question_id: null,
         question_state: null,
@@ -442,9 +495,10 @@ function acceptsHandoff(row, handoff) {
  * answers true, or false or the token that says what it could not confirm.
  * `onlyCompacted` says whether the session did nothing but compact itself
  * between two cursors. `reservation` says what became of the hub's reservation
- * for a stored Telegram answer.
+ * for a stored Telegram answer. `dialogKinds` names the requests the hub and
+ * the Worker both let a button decide. Without one no record is prepared.
  *
- * @param {{root_dir:string,store:ReturnType<typeof import('./queue-store.js').createQueueStore>,hub:WorkerHub,windows?:ReturnType<typeof import('./window-request.js').createWindowRequests>,onlyCompacted?:(attempt:any,from:number,to:number)=>boolean,authorize:(attempt:any)=>Promise<boolean|string>,recoveryReady?:(attempt:any,wait:string)=>Promise<boolean>,consumeDecision?:(attempt:any)=>Promise<boolean>,canRun?:(attempt:any)=>boolean,canAnswer?:(attempt:any)=>boolean,reservation?:(decision:any)=>Promise<'accepted'|'ended'|'unknown'>,changed?:()=>void,quiescent?:(current:any,attempt:any)=>boolean}} deps
+ * @param {{root_dir:string,store:ReturnType<typeof import('./queue-store.js').createQueueStore>,hub:WorkerHub,windows?:ReturnType<typeof import('./window-request.js').createWindowRequests>,onlyCompacted?:(attempt:any,from:number,to:number)=>boolean,authorize:(attempt:any)=>Promise<boolean|string>,recoveryReady?:(attempt:any,wait:string)=>Promise<boolean>,consumeDecision?:(attempt:any)=>Promise<boolean>,canRun?:(attempt:any)=>boolean,canAnswer?:(attempt:any)=>boolean,reservation?:(decision:any)=>Promise<'accepted'|'ended'|'unknown'>,changed?:()=>void,quiescent?:(current:any,attempt:any)=>boolean,dialogKinds?:(agent:string)=>Promise<string[]>,runner?:typeof runnerProcess}} deps
  */
 export function createWorkerSession(deps) {
   const { root_dir, store, hub, windows } = deps;
@@ -537,6 +591,55 @@ export function createWorkerSession(deps) {
         : input.person
           ? { ok: false, reason: 'hub_window_closing' }
           : save();
+    }
+    if (row.phase === 'starting') {
+      // The launch can already have a preallocated session id. Only the
+      // actual pane and original opening can promote it to a live binding.
+      if (!input.gone && !input.close && !input.pause) {
+        if (
+          !attempt.session_id ||
+          (row.startup_session_id &&
+            row.startup_session_id !== attempt.session_id)
+        ) {
+          return { ok: false, reason: 'session_unconfirmed' };
+        }
+        const binding = await hub('inspect', {
+          session_id: attempt.session_id
+        }).catch(() => null);
+        if (
+          !binding?.ok ||
+          binding.alive !== 'alive' ||
+          binding.agent !== row.agent ||
+          binding.session_id !== attempt.session_id ||
+          binding.pane_id !== row.pane ||
+          binding.socket !== row.socket ||
+          binding.terminal !== row.terminal
+        ) {
+          return { ok: false, reason: 'session_unconfirmed' };
+        }
+        const found = await hub('find', {
+          socket: row.socket,
+          terminal: row.terminal,
+          session_id: attempt.session_id
+        }).catch(() => null);
+        if (
+          !found?.ok ||
+          found.window_id !== row.window_id ||
+          blocked(id, input) ||
+          !isDeepStrictEqual(row, readHubRecord(dir, 'control.json', id)) ||
+          latest(id)?.session_id !== attempt.session_id
+        ) {
+          return { ok: false, reason: 'record_changed' };
+        }
+      }
+      row.phase = row.startup_phase;
+      row.session_id = attempt.session_id;
+      delete row.startup_phase;
+      delete row.startup_session_id;
+      delete row.manual_trust;
+      delete row.owner;
+      delete row.generation;
+      save();
     }
     /** Undo what a press that is refused did to a paused stop. */
     function keepPaused() {
@@ -1107,7 +1210,10 @@ export function createWorkerSession(deps) {
         return false;
       }
     }
-    const observed = await hub('observe', subject).catch(() => null);
+    const observed = await hub('observe', {
+      ...subject,
+      read_trust: true
+    }).catch(() => null);
     if (blocked(id, input)) {
       return occupied;
     }
@@ -1117,6 +1223,22 @@ export function createWorkerSession(deps) {
       return save(observed?.reason || 'observe_only');
     }
     const question = current.question_id;
+    if (current.permission) {
+      row.permission = current.permission;
+    } else {
+      delete row.permission;
+    }
+    if (current.dialog === 'trust' && observed.current.fingerprint) {
+      row.trust_screen = observed.current.fingerprint;
+    } else {
+      delete row.trust_screen;
+    }
+    if (
+      current.dialog !== 'trust' ||
+      row.manual_trust !== observed.current.fingerprint
+    ) {
+      delete row.manual_trust;
+    }
     const idle = current.state === 'idle' || !!question;
     const quiet = idle && !input.shared && quiescent(current, attempt);
     if (
@@ -1179,7 +1301,7 @@ export function createWorkerSession(deps) {
       interruptible:
         !input.shared &&
         current.state === 'running' &&
-        current.dialog !== 'permission'
+        !['permission', 'trust'].includes(current.dialog)
     });
     if (ended && pressed) {
       // The press was made on the stop that ended.
@@ -1812,5 +1934,280 @@ export function createWorkerSession(deps) {
       ? windowDigest(after)
       : null;
   });
-  return { observe, stillAwaiting, closedBy };
+  /**
+   * The launch policy has either yielded this screen to a person, or seen
+   * it pass. A preallocated session id is not evidence of a running agent.
+   *
+   * @param {import('./queue-store.js').InteractiveSession} record
+   * @param {()=>boolean} owns
+   * @param {()=>ReturnType<ReturnType<typeof import('./tmux-launcher.js').createTmuxLauncher>['dialogTarget']>} readTarget
+   * @param {string|null} fingerprint
+   * @returns {Promise<string|null>}
+   */
+  async function observeDialog(record, owns, readTarget, fingerprint) {
+    const id = record.attempt_id;
+    if (
+      !id ||
+      record.shared_kind ||
+      !record.cwd ||
+      record.kind !== 'session_lane'
+    ) {
+      return null;
+    }
+    const attempt = latest(id);
+    const dir = hubAttemptDirectory(root_dir, id);
+    const read = () => readHubRecord(dir, 'control.json', id);
+    const row = read();
+    const current = () => {
+      const live = latest(id);
+      return (
+        owns() &&
+        !pending.has(id) &&
+        !stopping.has(id) &&
+        !blocked(id, {}) &&
+        live?.bead_id === record.bead_id &&
+        live.interactive?.pane_id === record.pane_id &&
+        live.runner === record.provider &&
+        live.status === 'running' &&
+        !live.withdrawn &&
+        !live.control &&
+        !live.hub_close_intent &&
+        live.hub_phase === 'live' &&
+        live.session_id === attempt.session_id &&
+        isDeepStrictEqual(row, read())
+      );
+    };
+    if (!attempt || attempt.transport !== 'hub' || !current()) {
+      return null;
+    }
+    if (
+      row &&
+      (!row.active ||
+        row.root_dir !== root_dir ||
+        row.bead_id !== record.bead_id ||
+        row.agent !== record.provider ||
+        row.worktree !== record.cwd ||
+        row.request ||
+        row.cancelled ||
+        row.paused ||
+        row.close_reason ||
+        row.decision ||
+        row.queued_decision ||
+        row.question_id)
+    ) {
+      return null;
+    }
+    if (
+      !attempt.continuity &&
+      (row ||
+        attempt.exec !== 'session' ||
+        !record.session_id ||
+        record.session_id !== attempt.session_id ||
+        !hubRecordAbsent(dir, 'control.json'))
+    ) {
+      return null;
+    }
+    const kinds = (await deps.dialogKinds?.(record.provider)) ?? [];
+    if (fingerprint ? !kinds.includes('trust') : !kinds.length) {
+      return null;
+    }
+    const target = await readTarget();
+    if (!target || target.pane !== record.pane_id || !current()) {
+      return null;
+    }
+    if (
+      row?.phase === 'starting' &&
+      (!isDeepStrictEqual(target.owner, row.owner) ||
+        target.terminal !== row.terminal ||
+        target.socket !== row.socket)
+    ) {
+      delete row.manual_trust;
+      writeHubRecord(dir, 'control.json', row);
+      return null;
+    }
+    const found = await hub('find', {
+      socket: target.socket,
+      terminal: target.terminal
+    });
+    if (!found?.ok || !found.window_id) {
+      return null;
+    }
+    if (row?.window_id && found.window_id !== row.window_id) {
+      if (row.manual_trust && current()) {
+        delete row.manual_trust;
+        writeHubRecord(dir, 'control.json', row);
+      }
+      return null;
+    }
+    const window_id = found.window_id;
+    const lookup = await hub('lookup', { window_id, key: 'opened' });
+    const opening = lookup?.event;
+    const source = opening?.source;
+    if (
+      !lookup?.ok ||
+      opening?.window_id !== window_id ||
+      opening.kind !== 'opened' ||
+      opening.worker?.root_dir !== root_dir ||
+      opening.worker.attempt_id !== id ||
+      opening.worker.bead_id !== record.bead_id ||
+      source?.agent !== record.provider ||
+      source.pane_id !== target.pane ||
+      source.terminal !== target.terminal ||
+      source.cwd !== record.cwd ||
+      !!source.continuity !== !!attempt.continuity ||
+      !current()
+    ) {
+      return null;
+    }
+    if (!attempt.continuity) {
+      const session_id = record.session_id;
+      const live = await hub('inspect', { session_id });
+      if (
+        !live?.ok ||
+        live.session_id !== session_id ||
+        live.alive !== 'alive' ||
+        live.pane_id !== target.pane ||
+        live.socket !== target.socket ||
+        live.terminal !== target.terminal ||
+        live.agent !== record.provider ||
+        live.generation_source !== 'process_start' ||
+        !Number.isSafeInteger(live.generation) ||
+        live.generation < 1 ||
+        opening.session_id !== session_id ||
+        opening.generation !== live.generation ||
+        !current()
+      ) {
+        return null;
+      }
+      // The pane is led by the bootstrap. The hub names the runner itself.
+      const owner = (deps.runner ?? runnerProcess)(
+        target.owner,
+        live.generation,
+        record.provider
+      );
+      if (!owner) {
+        return null;
+      }
+      reserveHubRecord(dir, 'control.json', {
+        version: 1,
+        root_dir,
+        attempt_id: id,
+        bead_id: record.bead_id,
+        session_id,
+        window_id,
+        agent: record.provider,
+        generation: live.generation,
+        ...target,
+        owner,
+        worktree: record.cwd,
+        phase: 'conversation',
+        round: 0,
+        slot: null,
+        position: 'conversation',
+        active: true,
+        question_id: null,
+        authorized: false,
+        owner_verified: false
+      });
+      return null;
+    }
+    if (
+      !row ||
+      !fingerprint ||
+      !Array.isArray(source.launch_owner) ||
+      source.launch_owner.length !== 2 ||
+      !source.launch_owner.every(
+        (/** @type {any} */ n) => Number.isSafeInteger(n) && n > 0
+      ) ||
+      (row.terminal &&
+        (row.terminal !== target.terminal ||
+          row.socket !== target.socket ||
+          row.pane !== target.pane)) ||
+      (row.phase === 'starting' &&
+        (!isDeepStrictEqual(target.owner, row.owner) ||
+          !isDeepStrictEqual(source.launch_owner, row.launch_owner)))
+    ) {
+      return null;
+    }
+    const subject = { root_dir, attempt_id: id };
+    /** @type {any} */
+    let result;
+    if (
+      opening.session_id === null &&
+      opening.generation === null &&
+      row.generation == null
+    ) {
+      const next = {
+        ...row,
+        ...target,
+        window_id,
+        phase: 'starting',
+        startup_phase: row.startup_phase ?? row.phase,
+        startup_session_id: row.startup_session_id ?? row.session_id ?? null,
+        launch_owner: source.launch_owner,
+        manual_trust: fingerprint,
+        session_id: null,
+        generation: null,
+        question_id: null
+      };
+      if (!isDeepStrictEqual(row, next)) {
+        writeHubRecord(dir, 'control.json', next);
+      }
+      result = await hub('observe', {
+        ...subject,
+        opening_id: window_id,
+        startup_fingerprint: fingerprint
+      });
+      if (result?.current?.fingerprint !== fingerprint) {
+        return null;
+      }
+    } else {
+      if (
+        !row.session_id ||
+        row.session_id !== opening.session_id ||
+        row.generation !== opening.generation ||
+        row.window_id !== window_id ||
+        row.session_id !== attempt.session_id
+      ) {
+        return null;
+      }
+      const status = await hub('status', { ...subject, read_trust: true });
+      const trust = status?.current;
+      if (
+        !status?.ok ||
+        trust?.dialog !== 'trust' ||
+        !trust.fingerprint ||
+        trust.question_id ||
+        trust.window_id !== window_id ||
+        trust.generation !== row.generation ||
+        !isDeepStrictEqual(row.owner, trust.owner) ||
+        !current()
+      ) {
+        return null;
+      }
+      if (row.manual_trust !== trust.fingerprint) {
+        writeHubRecord(dir, 'control.json', {
+          ...row,
+          manual_trust: trust.fingerprint
+        });
+      }
+      result = await hub('observe', {
+        ...subject,
+        manual_trust: trust.fingerprint
+      });
+      if (result?.current?.fingerprint !== trust.fingerprint) {
+        return null;
+      }
+    }
+    const seen = result?.current;
+    return result?.ok &&
+      result.outcome === 'completed' &&
+      seen?.window_id === window_id &&
+      seen.dialog === 'trust' &&
+      seen.question_id === null &&
+      typeof seen.event_id === 'string'
+      ? seen.event_id
+      : null;
+  }
+  return { observe, stillAwaiting, closedBy, observeDialog };
 }
