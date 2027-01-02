@@ -55,7 +55,7 @@ UI-gocc · 2027-01-02 · 설계 제안
       "title": "선행 해결 뒤 직접 세션을 복원하고 실패가 확인되면 검증한 작업을 새 대화로 잇는다",
       "scope": ["docs/contracts/workflow-state.yaml","docs/contracts/session-hub-v1.md","src/shared/skills/flow/workflow/references/execution-worker-lane.md","src/shared/skills/flow/workflow/references/execution-resume.md","src/shared/skills/flow/workflow/references/execution-spec-backed.md","src/shared/skills/flow/workflow/references/entry-questions.md","src/shared/skills/flow/workflow/scripts/direct-prerequisite.py","src/shared/skills/flow/workflow/scripts/check-workflow-contract.py","src/shared/hooks/bd_write_guard.py","src/shared/hooks/worker_placement.py","src/shell/lib/session_hub/","tests/contracts/test_workflow_contract.py","tests/guard_cases/bd-write.yaml","tests/session_hub/test_direct_session.py","tests/test_direct_prerequisite.py","docs/contracts/verification-resources.md","src/shared/skills/flow/workflow/references/execution-dispatch.md","src/shared/skills/flow/workflow/references/execution-quick-fix.md","src/shared/skills/flow/workflow/scripts/execution-evidence/receipt_owner.py","src/shared/skills/flow/workflow/scripts/worker-repair-check.py","src/shared/skills/flow/workflow/scripts/impl-selector.py","src/shared/hooks/workflow_predicates.py","src/shared/hooks/implementation_gate.py","tests/guard_cases/implementation-gate.yaml","tests/impl_selector_test.py","tests/test_land_quick_fix.py","tests/test_worker_repair_check.py","tests/session_hub/test_direct_prerequisite_hermes.py","docs/adr/"],
       "split": "직접 세션의 절차, 승인 검사와 허브는 dotfiles에서 배포한다. 기존 Worker와 호환되는 기능을 먼저 설치한다.",
-      "needs": [], "adr": [1],
+      "needs": [], "adr": [1, 2],
       "done": "같은 대화를 우선 복원하고 실패가 확정되면 작업 파일과 승인을 검증해 새 직접 대화 하나에만 인계한다. Hermes가 연 창은 원 토픽의 질문·답과 턴 종료 알림을 잇는다. 자동 입력으로 새 승인을 만들지 않는다.",
       "verify": "D1~D7, dotfiles 필수 검사와 설치 후 기능 조회"
     },
@@ -65,7 +65,7 @@ UI-gocc · 2027-01-02 · 설계 제안
       "title": "직접 연 세션이 선행 이슈를 기다리며 멈추면 선행 해결 뒤 Worker가 자동으로 이어 간다",
       "scope": ["server/app.js","server/routes/worker-queue.js","server/routes/worker-queue.test.js","server/worker/direct-prerequisite.js","server/worker/direct-prerequisite.test.js","server/worker/queue-store.js","server/worker/queue-store.test.js","server/worker/queue-actions.js","server/worker/queue-remove.js","server/worker/scheduler.js","server/worker/scheduler.test.js","server/worker/prerequisite-handoff.js","server/worker/worker-continuity.test.js","server/worker/notify.js","server/worker/notify.test.js","server/ws/direct-session.js","server/ws/worker-handlers.session-handoff.js","server/ws/worker-handlers.session-handoff.test.js","server/ws/worker-handlers.session-finish.js","server/ws/worker-handlers.session-continue.test.js","server/ws/queue-summary.js","server/ws/push-patch.test.js","app/views/worker/lane-model.js","app/views/worker/lane-model.test.js","app/protocol.md","docs/adr/"],
       "split": "Worker 대기열과 선행 점검은 beads-ui가 배포한다. 설치된 허브와 승인 검사 지원을 확인하고 연결한다.",
-      "needs": ["session"], "adr": [2],
+      "needs": ["session"], "adr": [3],
       "done": "Hermes가 연 창을 포함해 원 작업당 직접 대기 한 자리를 유지하고 선행 충족 뒤 원 대화 또는 검증된 대체 대화 하나의 인수까지 확인한다. 보류와 중복 실행을 막는다.",
       "verify": "W1~W6, beads-ui 전체 검사와 공유 서버 확인",
       "common": "C1과 C2에서 구·신 네 조합, 격리 창의 재개 횟수, 미커밋 파일 보존, Hermes 원 토픽 연결을 확인한다."
@@ -115,7 +115,7 @@ UI-gocc · 2027-01-02 · 설계 제안
 ## 2. 두 저장소가 확인할 기록
 
 - dotfiles가 `docs/contracts/workflow-state.yaml`에 지원 판본, 등록·취소·인수의 필수 값과 판정 결과를 정의한다. 허브 동작과 입력 판정은 `docs/contracts/session-hub-v1.md`에 둔다. 검사기·가드·설치 사본을 함께 검증한다. beads-ui는 지원 판본만 소비한다. 다른 저장소의 소스 파일을 운영 중에 읽지 않는다.
-- Worker 큐 조회와 허브 기능 조회에 각각 `direct_prerequisite` v1 지원을 알린다. 등록·상태 조회·취소·인수는 기존 등록 저장소 확인을 거치는 전용 요청으로 한다. 일반 배치·사람 강제 요청·마감과 분리한다. 접수에는 판본, 등록 저장소, 이슈, 회차, 기존 담당의 비공개 증빙 참조와 선행 목록이 필요하다. 같은 회차에 대상이나 내용이 다르면 거절한다.
+- Worker 큐 조회와 허브 기능 조회에 아래 반영 순서에 따라 각자 `direct_prerequisite` v1 지원을 알린다. 양쪽 지원을 확인한 뒤에만 새 대기를 등록한다. 등록·상태 조회·취소·인수는 기존 등록 저장소 확인을 거치는 전용 요청으로 한다. 일반 배치·사람 강제 요청·마감과 분리한다. 접수에는 판본, 등록 저장소, 이슈, 회차, 기존 담당의 비공개 증빙 참조와 선행 목록이 필요하다. 같은 회차에 대상이나 내용이 다르면 거절한다.
 - 서버와 허브가 각각 **로컬에 보관한 원본**과 대조한다. 요청에 적힌 경로·세션 ID·승인값만으로 창을 열 수 없다. 같은 기기의 등록된 허브와 원래 실행기를 쓴다. **Hermes가 Telegram에서 중계로 연 Claude·Codex·agy 작업 창은 포함한다.** 개설자가 Hermes라는 사실은 구현 승인을 대신하지 않는다. 별개의 Hermes 봇 대화, 원격 호스트, 출처 불명 요청과 무관한 창은 조작하지 않는다. 허브는 임의 명령·본문·실행 설정을 받지 않는다.
 - 비공개 증빙은 저장소·공유 임시 폴더 밖의 원래 세션 저장소에 둔다. 로컬 허브가 보관하는 등록 목록을 통해 등록·인수 사실만 대조한다. 큐 공개 조회와 두 탭에는 이슈, 위치, 대기 상태와 선행별 사유만 보낸다. 회차 일치 확인은 원 요청자와 해당 회차의 인수자로 검증된 세션에만 돌려준다. 화면·입력 원문, 계정, 요청 ID, 파일 내용은 공개하지 않는다.
 - `spec_backed`와 기존 `full_plan`은 원래 구현 승인과 검토한 판본, 공유 작업이면 등록된 대상도 대조한다. `quick_fix`는 최초 담당 등록이 실제 사용자 답에 의해 허용됐고 같은 세션에서 성공했음을 가드 판정과 상태 되읽기로 보존한다. 이 증거는 원래 작업의 이번 중단을 잇는 용도로만 사용한다. 자동 실행 설정, 메모나 `session_ref` 단독, 과거 승인만 있는 열림, 사양 작성 중, 진입 전, 대리 답은 자격이 없다.
@@ -177,7 +177,7 @@ UI-gocc · 2027-01-02 · 설계 제안
    - UI-iyas는 추가로 `server/worker/prerequisite-handoff.js`, `worker-continuity.test.js`, `notify.js`와 그 테스트, `server/ws/queue-summary.js`, `push-patch.test.js`, `app/views/worker/lane-model.js`와 그 테스트, `app/protocol.md`가 겹친다. 원래 Worker의 복원 창 판정을 먼저 존중한다. 직접 세션 대기를 창 정리 대상으로 보내지 않는다.
    - UI-eefg는 추가로 `server/worker/worker-continuity.test.js`가 겹친다. 그쪽이 확정한 성공 배포는 조회만 하고 정리 횟수와 완료 기록을 바꾸지 않는다.
    - UI-qu5k 초안은 추가로 `server/routes/worker-queue.test.js`가 겹친다. 실패 조사 자리의 해제는 직접 대화 재개 신호가 아니다. 초안이 바뀌면 겹침을 다시 비교한다.
-3. W6·C1·C2가 통과한 판본에서만 새 지원을 알린다. 앞 작업이 나중에 반영되면 해당 경합 검사를 그 기준에서 다시 한다.
+3. dotfiles 허브는 D1~D7과 자체 필수 검사를 통과한 판본에서 먼저 지원을 알린다. 구판 Worker와는 종전 절차를 유지한다. 설치된 허브의 기능을 확인한 뒤 beads-ui 작업을 시작한다. Worker는 W1~W6·C1·C2 및 자체 필수 검사를 통과한 판본에서 지원을 알린다. 후보의 연동 시험은 격리 환경에서 실행하므로 운영 Worker의 새 지원 표시에 의존하지 않는다. 겹치는 다른 작업이 나중에 반영되면 해당 경합 검사를 그 기준에서 다시 한다.
 
 ## Test scope
 
@@ -218,5 +218,6 @@ beads-ui는 지정한 파일을 `npm test --`로 확인하고 변경 파일에 P
 - 전제: ADR dotfiles/dotfiles-2phhc-14 — 자동 입력과 지난 대화의 턴은 새로운 승인 근거가 아니다.
 - 전제: ADR dotfiles/dotfiles-1ude — 선행을 기다려도 직렬 순서를 지킨다.
 - 전제: ADR dotfiles/dotfiles-vpkz8 — 원래 검사 이력과 사용자 상한을 유지한다.
-- 1. 허브는 원 ID로 같은 대화를 먼저 복원한다. 실패가 확정되면 파일·승인을 확인한 새 직접 대화 한 곳에 원 작업만 넘긴다. Hermes가 연 창은 확인한 원래 토픽에만 질문과 턴 끝을 연결한다. 중계 창 열기 권한을 넓히거나 자동 입력을 사람 승인으로 읽으면 다른 작업의 권한까지 생길 수 있다. 알림으로만 끝내면 복구할 수 있는 작업도 멈춘다. 되돌리려면 입력 출처와 알림 연결, 폴더 소유, 검사·반영 증빙을 함께 바꿔야 하며 한 명령만으로는 권한의 이유가 남지 않는다. 운영 규칙은 dotfiles의 선행 관문과 허브 계약, 쓰기 가드와 검사 담당 확인이 맡는다. `summary`: "같은 대화 복원이 실패했을 때만 파일과 승인을 검증한 새 직접 대화 하나가 기존 권한과 한도 안에서 작업을 잇는다" → ADR
-- 2. Worker가 직접 세션의 대기 자리와 깨울 시점만 맡고 실행과 파일은 원래 대화 또는 인수한 직접 대화가 맡는다. 일반 배치가 실행까지 맡는 관행과 다르다. 일반 인계는 열린 창을 잃고 중복 실행을 부를 수 있다. 되돌리려면 큐·재개·창 인계·두 화면과 허브를 함께 바꿔야 하며 어느 한 모듈에도 이 분리의 이유를 온전히 담을 수 없다. 등록과 복귀는 `server/worker/queue-store.js`와 `scheduler.js`가 맡는다. `summary`: "Worker가 직접 세션의 선행 대기를 추적하고 한 대화의 인수만 확인하며 직접 작업을 Worker 실행으로 전환하지 않는다" → ADR
+- 1. 허브는 원 ID로 같은 대화를 먼저 복원한다. 실패가 확정되면 파일·승인을 확인한 새 직접 대화 한 곳에 원 작업만 넘긴다. 알림으로만 끝내면 복구할 수 있는 일도 멈추며, 새 대화의 첫 입력을 승인으로 읽으면 권한이 늘어난다. 되돌리려면 입력 출처, 폴더 소유, 검사·반영 증빙을 함께 바꿔야 하며 한 명령만으로는 권한의 이유가 남지 않는다. 운영 규칙은 dotfiles의 선행 관문과 쓰기 가드, 검사 담당 확인이 맡는다. `summary`: "같은 대화 복원이 실패했을 때만 파일과 승인을 검증한 새 직접 대화 하나가 기존 권한과 한도 안에서 작업을 잇는다" → ADR
+- 2. Hermes가 연 작업 창의 자동 복원·대체에 한해 원 개설과 현재 대기 회차를 검증한 허브가 새 창의 중계 자격과 원 토픽 연결을 함께 복구한다. 일반 복원 창에 표지만 복사하면 관계없는 창에 답할 수 있고, 아무 연결도 옮기지 않으면 후속 질문을 받을 수 없다. 되돌리려면 허브의 개설자 판정과 창 등록, 알림 원장과 답 검증을 함께 바꿔야 하며 어느 한 표지의 설명으로는 권한의 범위를 알 수 없다. 운영 규칙은 dotfiles의 `session-hub-v1.md`, `relay.py`와 `delivery.py`가 맡는다. `summary`: "Hermes가 연 창의 선행 복귀는 원 개설을 검증한 복원·대체 창에만 중계 자격과 원래 Telegram 토픽을 다시 연결한다" → ADR
+- 3. Worker가 직접 세션의 대기 자리와 깨울 시점만 맡고 실행과 파일은 원래 대화 또는 인수한 직접 대화가 맡는다. 일반 배치가 실행까지 맡는 관행과 다르다. 일반 인계는 열린 창을 잃고 중복 실행을 부를 수 있다. 되돌리려면 큐·재개·창 인계·두 화면과 허브를 함께 바꿔야 하며 어느 한 모듈에도 이 분리의 이유를 온전히 담을 수 없다. 등록과 복귀는 `server/worker/queue-store.js`와 `scheduler.js`가 맡는다. `summary`: "Worker가 직접 세션의 선행 대기를 추적하고 한 대화의 인수만 확인하며 직접 작업을 Worker 실행으로 전환하지 않는다" → ADR
