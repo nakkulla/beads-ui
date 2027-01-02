@@ -103,7 +103,34 @@ export async function workerHub(operation, payload) {
   if (Buffer.byteLength(body) > 65536) {
     throw new Error('worker_request_too_large');
   }
+  if (/^worker-restored (inspect|close|status)$/u.test(operation)) {
+    return command(executable, operation.split(' '), body);
+  }
   return command(executable, ['worker', operation], body);
+}
+
+/**
+ * The local close-only extension does not change Worker continuity.
+ *
+ * @param {WorkerHub} hub
+ * @param {string} agent
+ */
+export async function supportsRestoredWindow(hub, agent) {
+  const capabilities = await hub('capabilities', {});
+  const restored = capabilities?.worker_restored;
+  return (
+    capabilities?.ok === true &&
+    capabilities.protocol === 1 &&
+    Array.isArray(capabilities.operations) &&
+    capabilities.operations.includes('worker-restored') &&
+    restored?.version === 1 &&
+    Array.isArray(restored.agents) &&
+    restored.agents.includes(agent) &&
+    Array.isArray(restored.operations) &&
+    ['inspect', 'close', 'status'].every((operation) =>
+      restored.operations.includes(operation)
+    )
+  );
 }
 
 async function relayStatus() {

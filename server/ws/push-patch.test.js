@@ -398,7 +398,10 @@ test.each(/** @type {const} */ (['worker-queue', 'monitor-pipeline']))(
       {
         bead_id: 'UI-4',
         status: 'failed',
-        facts: { restored_window: 'blocked' }
+        facts: {
+          restored_window: 'blocked',
+          restored_window_reason: 'question_pending'
+        }
       },
       {
         bead_id: 'UI-9',

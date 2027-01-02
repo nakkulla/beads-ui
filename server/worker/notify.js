@@ -37,11 +37,11 @@ import path from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { externalJobIdentity } from '../../app/protocol.js';
 import {
-  RESTORED_WINDOW_SENTENCE,
   UNKNOWN_FAILURE_TEXT,
   failureCauseSentence,
   priorWindowDelayLines,
-  reportedFailureSummary
+  reportedFailureSummary,
+  restoredWindowSentence
 } from '../../app/utils/failure-sentences.js';
 import {
   GITHUB_FAILURE_CLASS_LABELS,
@@ -799,7 +799,7 @@ function failureConversationLine(conversation, options) {
  *   startupWait: (input: StartupWaitInput) => Promise<void>,
  *   priorWindowDelay: (input: { bead_id: string, window: Parameters<typeof priorWindowDelayLines>[0], repo?: string|null }) => Promise<void>,
  *   hubUnconfirmed: (input: { bead_id: string, pane_id: string, reason: string }) => Promise<boolean>,
- *   restoredWindow: (input: { bead_id: string, pane_id: string }) => Promise<boolean>,
+ *   restoredWindow: (input: { bead_id: string, pane_id: string, reason?: string }) => Promise<boolean>,
  *   leafLimitQuestion: (input: { bead_id: string, repo?: string|null, text: string }) => Promise<boolean>,
  *   resultUnconfirmed: (input: { bead_id: string, repo?: string|null, first_line?: string|null, terminal_kind?: NonNullable<import('./runner/session.js').RunnerVerdict['terminal_result']>['kind']|null }) => Promise<boolean>,
  *   startupAutoAdvance: (input: { bead_id: string, title?: string|null, heading: string, choice: string, tmux_session?: string|null, tmux_window?: string|null, repo?: string|null }) => Promise<void>,
@@ -1899,15 +1899,15 @@ export function createNotifier(deps) {
       ]);
     },
 
-    restoredWindow({ bead_id, pane_id }) {
+    restoredWindow({ bead_id, pane_id, reason }) {
       return announce('restored_window', { bead_id }, async () => [
         headline(
           `${SENDER} ⏸️ 복원된 창 정리 대기`,
           bead_id,
           await lookupTitle(bead_id)
         ),
-        `Herdr 창 ${pane_id}`,
-        RESTORED_WINDOW_SENTENCE
+        /^[\w:.-]+$/u.test(pane_id) ? `Herdr 창 ${pane_id}` : 'Herdr 복원 창',
+        restoredWindowSentence(reason)
       ]);
     },
 

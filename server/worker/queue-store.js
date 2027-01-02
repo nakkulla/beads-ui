@@ -284,7 +284,8 @@
  * @property {true} [session_unconfirmed]
  * @property {number} [hub_unconfirmed_since]
  * @property {true} [hub_unconfirmed]
- * @property {'pending'|'unconfirmed'|'blocked'} [restored_window] - The old marker must disappear before reopening the conversation.
+ * @property {'pending'|'unconfirmed'|'blocked'} [restored_window] - Reopening waits for the old window and process to exit.
+ * @property {string} [restored_window_reason] - Public reason only. Requests stay in the private attempt directory.
  * @property {number|null} [session_conflict_since]
  * @property {number|null} [result_unconfirmed_since]
  * @property {boolean} [result_unconfirmed_notified]
@@ -1756,7 +1757,10 @@ import {
   isImplementationAttempt,
   isWithdrawnAttempt
 } from '../../app/utils/active-attempts.js';
-import { SEAT_WAIT_EXPIRED } from '../../app/utils/failure-sentences.js';
+import {
+  SEAT_WAIT_EXPIRED,
+  restoredWindowReason
+} from '../../app/utils/failure-sentences.js';
 import {
   GITHUB_FAILURE_CLASS_LABELS,
   GITHUB_WAIT_POINT_LABELS,
@@ -7137,7 +7141,17 @@ export function makeAttempt(fields) {
     (fields.restored_window === 'pending' ||
       fields.restored_window === 'unconfirmed' ||
       fields.restored_window === 'blocked')
-      ? { restored_window: fields.restored_window }
+      ? {
+          restored_window: fields.restored_window,
+          ...(fields.restored_window === 'blocked' &&
+          fields.restored_window_reason
+            ? {
+                restored_window_reason: restoredWindowReason(
+                  fields.restored_window_reason
+                )
+              }
+            : {})
+        }
       : {}),
     ...(fields.status === 'running' &&
     fields.runner === 'codex' &&
@@ -11422,6 +11436,8 @@ export function createQueueStore(options = {}) {
   const timelines = new Map();
   /** @type {Map<string, (attempt: Attempt) => Promise<void>>} */
   const attempt_settlement_observers = new Map();
+  /** @type {Map<string,Set<(next:Queue)=>void>>} */
+  const restored_close_guards = new Map();
 
   /**
    * Provenance fields for a row the automatic enroller queues. An automatic
@@ -12618,6 +12634,11 @@ export function createQueueStore(options = {}) {
     }
     next.revision = cur.revision + 1;
     reconcileBatchChanges(cur, next);
+    // Cancel a pending, not-yet-applied close before publishing a changed
+    // reservation or owner. The hub re-reads that ticket under its pane lock.
+    for (const guard of restored_close_guards.get(keyFor(workspace)) ?? []) {
+      guard(next);
+    }
     persist(workspace, next);
     cache.set(keyFor(workspace), deepFreeze(next));
     rememberPlacementFingerprint(workspace, next);
@@ -13252,6 +13273,18 @@ export function createQueueStore(options = {}) {
      */
     useAttemptSettlementObserver(workspace, observe) {
       attempt_settlement_observers.set(keyFor(workspace), observe);
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {(next:Queue)=>void} guard
+     */
+    guardRestoredClose(workspace, guard) {
+      const key = keyFor(workspace);
+      const guards = restored_close_guards.get(key) ?? new Set();
+      restored_close_guards.set(key, guards);
+      guards.add(guard);
+      return () => guards.delete(guard);
     },
 
     /**
