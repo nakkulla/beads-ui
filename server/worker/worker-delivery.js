@@ -116,9 +116,16 @@ export async function workerHub(operation, payload) {
  * @param {string} agent
  */
 export async function supportsRestoredWindow(hub, agent) {
+  return (await restoredWindowSupport(hub, agent)).basic;
+}
+
+/** @param {WorkerHub} hub
+ * @param {string} agent
+ */
+export async function restoredWindowSupport(hub, agent) {
   const capabilities = await hub('capabilities', {});
   const restored = capabilities?.worker_restored;
-  return (
+  const basic =
     capabilities?.ok === true &&
     capabilities.protocol === 1 &&
     Array.isArray(capabilities.operations) &&
@@ -129,8 +136,14 @@ export async function supportsRestoredWindow(hub, agent) {
     Array.isArray(restored.operations) &&
     ['inspect', 'close', 'status'].every((operation) =>
       restored.operations.includes(operation)
-    )
-  );
+    );
+  return {
+    basic,
+    completed:
+      basic &&
+      ['codex', 'claude'].includes(agent) &&
+      restored.completed_evidence === 1
+  };
 }
 
 async function relayStatus() {

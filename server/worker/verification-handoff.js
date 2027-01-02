@@ -12,9 +12,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { hubAttemptDirectory, readHubRecord } from './hub-attempt.js';
 import { inspectProcess } from './process-controller.js';
+import { workspaceStateDir } from './state-paths.js';
 import { publishCheck } from './verification-display.js';
 import {
   createVerificationQueue,
@@ -268,6 +269,7 @@ export function offerVerification(host, request, status, file) {
   ) {
     return null;
   }
+  assertNoRestoredClose(repo, id);
   const process_info = inspectProcess(process.pid);
   if (!process_info.ok || !process_info.alive) {
     return null;
@@ -314,7 +316,28 @@ export function offerVerification(host, request, status, file) {
       pgid: process_info.pgid
     }
   };
-  savePrivate(base, offer);
+  const publishing = base + '.publishing';
+  if (!savePrivate(publishing, offer.wrapper, true)) {
+    // A publisher that died mid-write would otherwise fence every later check.
+    const holder = privateRecord(publishing);
+    const live = holder && inspectProcess(holder.pid);
+    if (
+      live &&
+      (!live.ok || (live.alive && live.started_at === holder.started_at))
+    ) {
+      throw new Error('verification offer busy');
+    }
+    fs.rmSync(publishing, { force: true });
+    if (!savePrivate(publishing, offer.wrapper, true)) {
+      throw new Error('verification offer busy');
+    }
+  }
+  try {
+    assertNoRestoredClose(repo, id);
+    savePrivate(base, offer);
+  } finally {
+    fs.unlinkSync(publishing);
+  }
   return {
     /** @param {number} exit */
     async finish(exit) {
@@ -338,6 +361,334 @@ export function offerVerification(host, request, status, file) {
       }
     }
   };
+}
+
+/**
+ * A close publishes its index before the last verification read. An offer
+ * announces the short publication interval before looking for that index.
+ * Either ordering therefore has a reader that sees the other writer.
+ *
+ * @param {string} repo
+ * @param {string} id
+ */
+function assertNoRestoredClose(repo, id) {
+  const control = process.env.BDUI_SESSION_CONTROL;
+  const root = control ? privateRecord(control)?.root_dir : repo;
+  const dir = hubAttemptDirectory(root, id);
+  if (
+    (control && path.join(dir, 'control.json') !== control) ||
+    privateRecord(
+      path.join(workspaceStateDir(root), 'restored-pending', path.basename(dir))
+    ) ||
+    privateRecord(path.join(dir, 'restored-close.json'))?.state === 'pending'
+  ) {
+    throw new Error('restored close pending');
+  }
+}
+
+/**
+ * @typedef {{state:'none'|'ended'|'push'|'active'|'unknown', fingerprint:string, candidate?:string, head?:string, remote?:string}} RestoredVerification
+ */
+
+/** @param {string} base
+ * @param {string} value
+ */
+function generatedPath(base, value) {
+  return (
+    typeof value === 'string' &&
+    value.startsWith(base) &&
+    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(
+      value.slice(base.length)
+    )
+  );
+}
+
+/**
+ * A shared consumer never ran the command. Its confirmed link names the
+ * receipt that actually owns the capture and the successful exit.
+ *
+ * @param {VerificationQueue} host
+ * @param {any} offer
+ * @param {any} status
+ */
+async function restoredExit(host, offer, status) {
+  const name = offer.file.slice(0, -5);
+  const link = privateRecord(name + '.link');
+  let execution = offer;
+  if (link) {
+    if (
+      offer.request.turn ||
+      !offer.record.shared ||
+      status.state !== 'paused' ||
+      status.reason !== 'yielded' ||
+      link.consumer !== offer.binding ||
+      link.ticket !== offer.ticket ||
+      !link.inputs ||
+      link.inputs !== offer.record.environment ||
+      !isDeepStrictEqual(link, privateRecord(name + '.link.confirmed')) ||
+      path.dirname(link.source) !== host.directory ||
+      !/^[0-9a-f]{64}\.json$/u.test(path.basename(link.source))
+    ) {
+      return null;
+    }
+    const record = privateRecord(link.source);
+    const source = record?.request;
+    if (
+      !source ||
+      source.obligation !== 'shared-execution' ||
+      source.turn ||
+      source.stage !== offer.request.stage ||
+      source.kind !== 'test' ||
+      source.scope !== 'full' ||
+      source.candidate !== offer.candidate ||
+      record.environment !== link.inputs ||
+      link.source !==
+        path.join(host.directory, digest(source.request_id) + '.json') ||
+      digest(source) !== link.execution
+    ) {
+      return null;
+    }
+    execution = {
+      file: link.source,
+      request: source,
+      record,
+      binding: digest(record)
+    };
+    status = await host.call('status', source);
+  } else if (offer.record.shared) {
+    return null;
+  }
+  const { record, file, request } = execution;
+  const prefix = file.slice(0, -5);
+  if (
+    !generatedPath(prefix + '-', record.output) ||
+    record.host !== host.path ||
+    !isDeepStrictEqual(privateRecord(prefix + '.request'), request) ||
+    !Number.isSafeInteger(status.started_ms) ||
+    status.started_ms < status.accepted_ms ||
+    !Number.isSafeInteger(status.finished_ms) ||
+    status.finished_ms < status.started_ms ||
+    !confirmedExit(execution, status)
+  ) {
+    return null;
+  }
+  const exit = privateRecord(record.output + '.exit');
+  if (
+    !exit ||
+    exit.tool_void ||
+    exit.content_kept === false ||
+    exit.stopped ||
+    exit.binding !== execution.binding ||
+    exit.exit !== 0
+  ) {
+    return null;
+  }
+  return {
+    link,
+    binding: execution.binding,
+    exit,
+    ticket: status.ticket,
+    generation: status.generation,
+    accepted: status.accepted_ms,
+    finished: status.finished_ms,
+    confirmed: status.confirmed_ms
+  };
+}
+
+/**
+ * Inspect only the latest handoff of this attempt. Never reconcile, claim,
+ * cancel or mark a result as confirmed while considering a restored pane.
+ *
+ * @param {string} workspace
+ * @param {import('./queue-store.js').Attempt} attempt
+ * @param {string} worktree
+ * @returns {Promise<RestoredVerification>}
+ */
+export async function restoredVerification(workspace, attempt, worktree) {
+  const host = createVerificationQueue();
+  const id = attempt.attempt_id;
+  const base = offerPath(host, id);
+  const unknown = /** @type {const} */ ({ state: 'unknown', fingerprint: '' });
+  const active = /** @type {const} */ ({ state: 'active', fingerprint: '' });
+  try {
+    // O_NOFOLLOW on a receipt protects only its last path component.
+    for (
+      let parent = host.directory;
+      parent !== path.resolve(host.home);
+      parent = path.dirname(parent)
+    ) {
+      if (!path.isAbsolute(parent) || parent === path.dirname(parent)) {
+        return unknown;
+      }
+      const stat = fs.lstatSync(parent, { throwIfNoEntry: false });
+      if (
+        stat &&
+        (!stat.isDirectory() ||
+          stat.uid !== process.getuid?.() ||
+          (stat.mode & 0o022) !== 0 ||
+          (parent === host.directory && (stat.mode & 0o7777) !== 0o700))
+      ) {
+        return unknown;
+      }
+    }
+    if (privateRecord(base + '.publishing')) {
+      return active;
+    }
+    const raw = privateRecord(base);
+    if (!raw) {
+      return { state: 'none', fingerprint: digest(null) };
+    }
+    if (
+      raw.repo !== attempt.repo ||
+      raw.bead_id !== attempt.bead_id ||
+      raw.worktree !== worktree ||
+      path.dirname(raw.file) !== host.directory ||
+      !/^[0-9a-f]{64}(?:-[1-9]\d*)?(?:-fence-[1-9]\d*)?\.json$/u.test(
+        path.basename(raw.file)
+      ) ||
+      !Number.isSafeInteger(raw.generation) ||
+      raw.generation < 1 ||
+      !Number.isSafeInteger(raw.wrapper.pid) ||
+      raw.wrapper.pid <= 1 ||
+      !Number.isSafeInteger(raw.wrapper.pgid) ||
+      raw.wrapper.pgid <= 0 ||
+      !Number.isSafeInteger(raw.wrapper.started_at) ||
+      raw.wrapper.started_at <= 0
+    ) {
+      return unknown;
+    }
+    const offer = boundOffer(host, id);
+    if (
+      !offer ||
+      !isDeepStrictEqual(raw, privateRecord(base)) ||
+      (offer.journal !== offer.file &&
+        !generatedPath(offer.file + '.', offer.journal))
+    ) {
+      return unknown;
+    }
+    const { request, record, journal, ticket, binding } = offer;
+    const { turn } = request;
+    const folder = hubAttemptDirectory(workspace, id);
+    if (
+      request.version !== 1 ||
+      request.workspace !== 'beads-ui' ||
+      request.route !== 'check' ||
+      request.handoff !== true ||
+      typeof request.request_id !== 'string' ||
+      !request.request_id ||
+      record.host !== host.path ||
+      (record.worker_control &&
+        record.worker_control !== path.join(folder, 'control.json')) ||
+      offer.remaining !== (turn ? 'push' : 'implementation') ||
+      (turn &&
+        (turn.owner !== id ||
+          turn.version !== 1 ||
+          !turn.request_id ||
+          !Array.isArray(turn.paths) ||
+          !turn.paths.length ||
+          !Number.isSafeInteger(turn.fence) ||
+          turn.fence < 1 ||
+          turn.candidate !== request.candidate ||
+          turn.base_sha !== request.base_sha ||
+          request.branch !== attempt.target_base ||
+          !request.remote ||
+          !attempt.quickfix_lane ||
+          !/^[0-9a-f]{40}$/u.test(turn.head)))
+    ) {
+      return unknown;
+    }
+    const decision = privateRecord(journal + '.decision');
+    const done = privateRecord(journal + '.done');
+    const resume = privateRecord(journal + '.resume');
+    const status = await host.call('status', request);
+    if (status.ticket !== ticket || status.generation !== offer.generation) {
+      return unknown;
+    }
+    if (
+      status.child_live !== false ||
+      status.runner_active ||
+      status.cancelled ||
+      ['waiting', 'ready', 'running'].includes(status.state) ||
+      !done ||
+      !resume
+    ) {
+      return active;
+    }
+    if (
+      done.ticket !== ticket ||
+      done.exit !== 0 ||
+      status.accepted_ms < (attempt.started_at ?? Infinity) ||
+      !Number.isSafeInteger(done.at_ms) ||
+      done.at_ms < status.accepted_ms ||
+      done.at_ms > (attempt.finished_at ?? 0)
+    ) {
+      return unknown;
+    }
+    if (decision?.accepted === true) {
+      const owner = ownerOf(workspace, attempt);
+      if (
+        !owner ||
+        !isDeepStrictEqual(decision.owner, owner) ||
+        decision.ticket !== ticket ||
+        decision.binding !== binding ||
+        resume.ticket !== ticket ||
+        resume.binding !== binding ||
+        !Number.isSafeInteger(resume.at_ms) ||
+        resume.at_ms < done.at_ms ||
+        resume.at_ms > (attempt.finished_at ?? 0) ||
+        !['implementation', 'push'].includes(resume.phase) ||
+        (resume.phase === 'push' && !turn)
+      ) {
+        return unknown;
+      }
+    } else if (
+      !isDeepStrictEqual(decision, { accepted: false }) ||
+      !isDeepStrictEqual(done, resume)
+    ) {
+      return unknown;
+    }
+    const exit = await restoredExit(host, offer, status);
+    if (!exit || exit.confirmed > done.at_ms) {
+      return unknown;
+    }
+    let landing;
+    if (turn) {
+      const result = await host.call('status', turn);
+      if (
+        result.cancelled ||
+        result.fence !== turn.fence ||
+        result.child_live !== false ||
+        result.state !== 'landed' ||
+        result.write_sha !== turn.head
+      ) {
+        return active;
+      }
+      landing = {
+        ticket: result.ticket,
+        fence: result.fence,
+        head: result.write_sha
+      };
+    }
+    if (
+      privateRecord(base + '.publishing') ||
+      !isDeepStrictEqual(raw, privateRecord(base)) ||
+      digest(privateRecord(offer.file)) !== binding ||
+      !isDeepStrictEqual(done, privateRecord(journal + '.done')) ||
+      !isDeepStrictEqual(decision, privateRecord(journal + '.decision')) ||
+      !isDeepStrictEqual(resume, privateRecord(journal + '.resume'))
+    ) {
+      return unknown;
+    }
+    return {
+      state: turn ? 'push' : 'ended',
+      candidate: request.candidate,
+      head: turn?.head,
+      remote: request.remote,
+      fingerprint: digest({ raw, decision, done, resume, exit, landing })
+    };
+  } catch {
+    return unknown;
+  }
 }
 
 /** @returns {Promise<ProcessRow[]>} */

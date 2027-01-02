@@ -1850,7 +1850,7 @@ import {
 } from './force/records.js';
 import { isWaivableReviewHold } from './force/review-waiver.js';
 import { foreignHandoffRearmCause } from './foreign-handoff.js';
-import { hubWindowPending } from './hub-attempt.js';
+import { hubAttemptDirectory, hubWindowPending } from './hub-attempt.js';
 import { correctHubRetryHistory } from './hub-retry-history.js';
 import {
   isImplementationSource,
@@ -1918,7 +1918,8 @@ import {
   attemptRecordPath,
   beadsRootDir,
   directPrerequisitesPath,
-  queueFilePath
+  queueFilePath,
+  workspaceStateDir
 } from './state-paths.js';
 import { recoverConversationOpening } from './tmux-launcher.js';
 import {
@@ -1930,7 +1931,7 @@ import {
   reservedProgress,
   verificationProgress
 } from './verification-progress.js';
-import { privateBytes } from './verification-queue.js';
+import { privateBytes, privateRecord } from './verification-queue.js';
 import { WAIT_LIMIT_MS, pressureWait } from './verification-records.js';
 import { isWorkerClaimActor, owesClaimRelease } from './worker-claim.js';
 
@@ -11832,14 +11833,66 @@ export function createQueueStore(options = {}) {
    * @param {string} workspace
    * @param {string} bead_id
    * @param {any} [child]
+   * @param {string} [checking] - The close being reconciled by its owner.
    * @returns {boolean}
    */
-  function launchBlocked(workspace, bead_id, child = undefined) {
+  function launchBlocked(
+    workspace,
+    bead_id,
+    child = undefined,
+    checking = undefined
+  ) {
     return (
       !!activeDirectWait(ensureLoaded(workspace), bead_id) ||
       text_guards.get(keyFor(workspace))?.(bead_id, child) === true ||
-      processBlocked(workspace, bead_id)
+      processBlocked(workspace, bead_id) ||
+      completionPending(workspace, bead_id, child?.session_id, checking)
     );
+  }
+
+  /**
+   * Includes archived attempts and the interval between indexing and
+   * publication. A cancelled request can still have an outstanding reply.
+   *
+   * @param {string} workspace
+   * @param {string} bead_id
+   * @param {string|undefined} session_id
+   * @param {string|undefined} checking
+   */
+  function completionPending(workspace, bead_id, session_id, checking) {
+    const dir = path.join(workspaceStateDir(workspace), 'restored-pending');
+    try {
+      return nodeFs.readdirSync(dir).some((name) => {
+        if (!/^[0-9a-f]{64}$/u.test(name)) {
+          return false;
+        }
+        let row;
+        try {
+          row = privateRecord(path.join(dir, name));
+        } catch {
+          // The name still identifies the attempt of a damaged entry, so it
+          // holds only that issue and never an unrelated launch.
+          return [
+            ...Object.values(ensureLoaded(workspace).attempts).filter(
+              (attempt) => attempt.bead_id === bead_id
+            ),
+            ...readTransferredAttempts(workspace, bead_id)
+          ].some(
+            ({ attempt_id }) =>
+              attempt_id !== checking &&
+              path.basename(hubAttemptDirectory(workspace, attempt_id)) === name
+          );
+        }
+        return (
+          row?.completed_evidence === 1 &&
+          row.attempt_id !== checking &&
+          (row.bead_id === bead_id ||
+            (!!session_id && row.session_id === session_id))
+        );
+      });
+    } catch (error) {
+      return /** @type {NodeJS.ErrnoException} */ (error).code !== 'ENOENT';
+    }
   }
   /** @param {string} workspace
    * @param {string} bead_id

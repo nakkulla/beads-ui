@@ -175,7 +175,13 @@ import {
   reserveConversationOpening
 } from './tmux-launcher.js';
 import { createUsageStore } from './usage-store.js';
-import { digest, savePrivate } from './verification-queue.js';
+import { offerVerification } from './verification-handoff.js';
+import {
+  createVerificationQueue,
+  digest,
+  privateRecord,
+  savePrivate
+} from './verification-queue.js';
 import { createVerifier } from './verify.js';
 import {
   conversationVerdict,
@@ -68240,13 +68246,22 @@ console.log(JSON.stringify(record));
       return { ...env, current, pass, refusal, group, inspect, hub };
     }
 
-    /** @param {'retry'|'failure_resume'|'prerequisite'} [basis]
+    /** @param {'retry'|'failure_resume'|'prerequisite'|'completed'} [basis]
      * @param {Record<string, any>} [extra]
+     * @param {string} [runner]
      */
-    async function rebootedWindow(basis = 'retry', extra = {}) {
+    async function rebootedWindow(
+      basis = 'retry',
+      extra = {},
+      runner = 'claude'
+    ) {
       const closes = /** @type {any[]} */ ([]);
       const queries = /** @type {string[]} */ ([]);
       const observed = {
+        extension: /** @type {unknown} */ (undefined),
+        turn: 'ended',
+        blocked: '',
+        inspections: /** @type {any[]} */ ([]),
         supported: true,
         state: 'present',
         reason: '',
@@ -68271,6 +68286,7 @@ console.log(JSON.stringify(record));
             operations: observed.supported ? ['worker-restored'] : [],
             worker_restored: {
               version: 1,
+              completed_evidence: observed.extension,
               agents: ['codex', 'claude', 'agy'],
               operations: ['inspect', 'close', 'status']
             }
@@ -68282,7 +68298,18 @@ console.log(JSON.stringify(record));
         const base = { ok: true, mux: 'herdr', version: 1, attempt_id };
         const target = { window_id: control.window_id, target: '1'.repeat(64) };
         if (operation === 'worker-restored inspect') {
+          observed.inspections.push(body);
           observed.onInspect();
+          if (body.completed_evidence === 1) {
+            return observed.blocked
+              ? { ...base, state: 'blocked', reason: observed.blocked }
+              : {
+                  ...base,
+                  ...target,
+                  state: 'present',
+                  turn_state: observed.turn
+                };
+          }
           return {
             ...base,
             state: observed.state,
@@ -68317,6 +68344,7 @@ console.log(JSON.stringify(record));
       };
       const env = await markedWindow({
         restoredHub,
+        runner,
         extra,
         connectScheduler: (
           /** @type {any} */ _busy,
@@ -68339,6 +68367,17 @@ console.log(JSON.stringify(record));
         session_id: control.session_id
       });
       env.pane.session_id = control.session_id;
+      if (basis === 'completed' && runner === 'claude') {
+        // Let the live pane discovery win the race with runner initialization.
+        fs.unlinkSync(path.join(dir, 'conversation.json'));
+        env.group.mockReturnValue(true);
+        await env.pass();
+        env.group.mockReturnValue(false);
+        expect(readHubRecord(dir, 'conversation.json', attempt_id)).toEqual({
+          attempt_id,
+          session_id: control.session_id
+        });
+      }
       // The hub's target covers the resolved directory, even when the
       // restored pane spells it differently from the original opening.
       env.pane.cwd = '/wt/./S1';
@@ -68422,6 +68461,869 @@ console.log(JSON.stringify(record));
         dependencies
       };
     }
+
+    describe('completed reboot evidence', () => {
+      const HEAD = 'a'.repeat(40);
+      const BASE = 'b'.repeat(40);
+      const MERGED = 'c'.repeat(40);
+      const URL = 'https://github.com/o/r/pull/31';
+
+      /** @param {string} runner
+       * @param {string} [result] */
+      async function completedWindow(runner, result = 'ended') {
+        const remote = {
+          tip: result.startsWith('merge') ? MERGED : HEAD,
+          jobs: '',
+          offline: false,
+          repo: 'git@github.com:o/r.git'
+        };
+        const gitRun = async (/** @type {string[]} */ args) => {
+          const reply = (stdout = '', code = 0) => ({
+            stdout,
+            code,
+            stderr: ''
+          });
+          if (args.includes('--abbrev-ref')) {
+            return reply('S1');
+          }
+          if (args[0] === 'remote') {
+            return reply(remote.repo);
+          }
+          if (args[0] === 'ls-remote') {
+            return remote.offline
+              ? reply('', 1)
+              : reply(remote.tip + '\t' + args.at(-1));
+          }
+          if (args[0] === 'ls-tree') {
+            return reply(args.includes('-z') ? remote.jobs : '');
+          }
+          return reply('', 1);
+        };
+        const env = await rebootedWindow('completed', { gitRun }, runner);
+        const { store, dir, attempt_id, observed } = env;
+        const home = vi.spyOn(os, 'homedir').mockReturnValue(tmp_state);
+        onTestFinished(() => home.mockRestore());
+        const original = env.current();
+        if (!original.repo) {
+          throw new Error('Missing original repository');
+        }
+        /** @type {import('./queue-store.js').Attempt} */
+        const source = {
+          ...original,
+          runner,
+          status: 'done',
+          finished_at: 48000,
+          cause: null,
+          target_base: 'main',
+          base_oid: BASE,
+          quickfix_lane: !result.startsWith('merge'),
+          retry: null,
+          restored_window: undefined,
+          restored_window_reason: undefined,
+          hub_phase: 'closed',
+          continuity: undefined
+        };
+        const control = {
+          ...readHubRecord(dir, 'control.json', attempt_id),
+          agent: runner,
+          phase: 'work',
+          active: true,
+          state: 'running',
+          commands_stopped: false,
+          children_stopped: false,
+          edits_stopped: false,
+          shared_operation: false,
+          interruptible: true
+        };
+        writeHubRecord(dir, 'control.json', control);
+        const issue = /** @type {any} */ ({
+          id: 'S1',
+          status: 'closed',
+          closed_at: new Date(47000).toISOString(),
+          updated_at: new Date(47000).toISOString(),
+          metadata: {}
+        });
+        const snapshot = {
+          repo: original.repo,
+          status: 'closed',
+          target_base: 'main'
+        };
+        const read = env.bd.snapshotBead;
+        env.bd.snapshotBead = async (id) => ({
+          ...(await read(id)),
+          ...snapshot
+        });
+        env.bd.readIssue = async (id) => ({ ...structuredClone(issue), id });
+        store.applyRetryEvent(WS, {
+          event: { kind: 'retry_succeeded', bead_id: 'S1' },
+          now: env.clock.at
+        });
+        if (result.startsWith('merge')) {
+          issue.metadata = { pr_url: URL, impl_review: 'codex@' + HEAD };
+          issue.close_reason = 'merged: ' + MERGED;
+          const push = pushLogPath(WS, attempt_id);
+          fs.mkdirSync(path.dirname(push), { recursive: true });
+          fs.writeFileSync(
+            push,
+            JSON.stringify({
+              local_ref: 'HEAD',
+              local_oid: HEAD,
+              remote_ref: 'refs/heads/S1',
+              remote_oid: BASE
+            }) + '\n'
+          );
+          store.moveToPrWait(WS, {
+            bead_id: 'S1',
+            attempt_id,
+            patch: {
+              ...source,
+              verify_result: {
+                ok: true,
+                pr_url: URL,
+                pr_number: 31,
+                pr_state: 'OPEN'
+              }
+            }
+          });
+          if (result === 'merge_settled') {
+            store.enqueueCompletionIntent(WS, {
+              root_bead_id: 'S1',
+              source_attempt_id: attempt_id,
+              target_base: 'main',
+              subject: {
+                role: 'root',
+                bead_id: 'S1',
+                pr_url: URL,
+                head_sha: HEAD,
+                base_sha: BASE,
+                merged_sha: null
+              }
+            });
+          }
+          const steps = [
+            'base_containment',
+            'repo_operations',
+            'post_merge_jobs',
+            'branch_cleanup',
+            'parent_close'
+          ];
+          for (const cursor of result === 'merge' ? steps : steps.slice(0, 2)) {
+            store.setCleanupCursor(WS, {
+              bead_id: 'S1',
+              cursor,
+              merge_sha: MERGED,
+              cleanup_head_sha: HEAD,
+              pr_url: URL,
+              head_ref: 'S1'
+            });
+          }
+          store.moveToDone(WS, { bead_id: 'S1' });
+        } else {
+          if (result === 'direct') {
+            issue.metadata = {
+              impl_review: 'codex@' + HEAD,
+              exec_receipt: 'main:owner@' + HEAD
+            };
+            issue.close_reason = 'landed: ' + HEAD;
+            source.quickfix_landing = {
+              cursor: 'parent_close',
+              head_sha: HEAD,
+              reason: null
+            };
+          } else if (result === 'unchanged') {
+            source.done_kind = 'no_delta';
+            source.quickfix_landing = {
+              cursor: 'no_change_close',
+              head_sha: null,
+              reason: null
+            };
+            issue.close_reason = 'no-delta: verified at base';
+          }
+          store.moveToDone(WS, { bead_id: 'S1', attempt_id, patch: source });
+        }
+        Object.assign(observed, {
+          extension: 1,
+          state: 'blocked',
+          reason: 'worker_busy',
+          turn: ['ended', 'merge_settled', 'merge_unsettled'].includes(result)
+            ? 'ended'
+            : 'interrupted'
+        });
+        observed.inspections.length = 0;
+        const request = () =>
+          readHubRecord(dir, 'restored-close.json', attempt_id);
+        return { ...env, request, remote, issue, snapshot, control, source };
+      }
+
+      /** @param {Awaited<ReturnType<typeof completedWindow>>} env
+       * @param {string} phase */
+      function receipt(env, phase) {
+        const { attempt_id, control, dir } = env;
+        const host = createVerificationQueue();
+        const push = phase === 'push';
+        const candidate = push
+          ? 'd'.repeat(64)
+          : env.source.done_kind
+            ? BASE
+            : HEAD;
+        const turn = {
+          version: 1,
+          request_id: 'turn',
+          owner: attempt_id,
+          paths: ['src/change.js'],
+          head: HEAD,
+          candidate,
+          base_sha: BASE,
+          fence: 4
+        };
+        const request = {
+          version: 1,
+          route: 'check',
+          scope: 'full',
+          stage: 'pre-handoff',
+          kind: 'test',
+          workspace: 'beads-ui',
+          attempt_id,
+          owner: attempt_id,
+          bead_id: 'S1',
+          worktree: control.worktree,
+          request_id: 'receipt-' + attempt_id,
+          candidate,
+          handoff: true,
+          owner_pid: 789,
+          ...(push
+            ? { turn, branch: 'main', remote: env.remote.repo, base_sha: BASE }
+            : {})
+        };
+        const name = path.join(
+          host.directory,
+          digest(request.request_id) + (push ? '-fence-4' : '')
+        );
+        const file = name + '.json';
+        const output = name + '-f35d6fcb-2769-4cd8-967c-38425c42b92b';
+        const record = {
+          request,
+          output,
+          pid: 792,
+          host: host.path,
+          worker_control: path.join(dir, 'control.json')
+        };
+        const binding = digest(record);
+        const ticket = 3;
+        const offer = {
+          file,
+          journal: file,
+          attempt_id,
+          repo: env.source.repo,
+          bead_id: 'S1',
+          worktree: control.worktree,
+          candidate,
+          ticket,
+          generation: 1,
+          remaining: push ? 'push' : 'implementation',
+          binding,
+          wrapper: { pid: 792, pgid: 789, started_at: 1100 }
+        };
+        const base = path.join(host.directory, 'attempt-' + digest(attempt_id));
+        savePrivate(base, offer);
+        savePrivate(file, record);
+        savePrivate(name + '.request', request);
+        const admitted = {
+          ticket,
+          generation: 1,
+          attempts: 0,
+          accepted_ms: 2000
+        };
+        savePrivate(output + '.accepted', admitted);
+        fs.writeFileSync(output + '.capture', 'ok', { mode: 0o600 });
+        savePrivate(output + '.exit', {
+          binding,
+          exit: 0,
+          hash: createHash('sha256').update('ok').digest('hex')
+        });
+        const done = { ticket, exit: 0, at_ms: 4000 };
+        const owner = { pid: 789, pgid: 789, started_at: 900 };
+        savePrivate(
+          file + '.decision',
+          phase === 'declined'
+            ? { accepted: false }
+            : { accepted: true, owner, ticket, binding }
+        );
+        savePrivate(file + '.done', done);
+        savePrivate(
+          file + '.resume',
+          phase === 'declined' ? done : { phase, ticket, binding, at_ms: 4100 }
+        );
+        const status = {
+          ...admitted,
+          version: 1,
+          attempts: 1,
+          attempt_limit: 1,
+          candidate,
+          kind: 'test',
+          scope: 'full',
+          state: 'finished',
+          started_ms: 2200,
+          finished_ms: 3000,
+          confirmed_ms: 3100,
+          exit: 0,
+          child_live: false,
+          base_sha: BASE
+        };
+        const landing = {
+          ...status,
+          state: 'landed',
+          ticket: 4,
+          write_sha: HEAD,
+          fence: 4
+        };
+        const replies = path.join(host.directory, 'replies');
+        savePrivate(replies, { check: status, quick_fix: landing });
+        fs.mkdirSync(path.dirname(host.path), { recursive: true });
+        fs.writeFileSync(
+          host.path,
+          '#!' +
+            process.execPath +
+            '\n' +
+            'const fs=require("node:fs");if(process.argv.slice(2).join(" ")!=="queue status --json")process.exit(1);' +
+            'const rows=JSON.parse(fs.readFileSync(' +
+            JSON.stringify(replies) +
+            '));' +
+            'const input=JSON.parse(fs.readFileSync(0));console.log(JSON.stringify(input.request_id==="turn"?rows.quick_fix:rows[input.route]))',
+          { mode: 0o700 }
+        );
+        writeHubRecord(dir, 'control.json', {
+          ...control,
+          shared_operation: true,
+          interruptible: false
+        });
+        return {
+          base,
+          host,
+          request,
+          offer,
+          output,
+          done,
+          file,
+          replies,
+          status,
+          landing
+        };
+      }
+
+      test('W1 closes five Codex and four Claude windows including notified archives without relaunching', async () => {
+        const env = await completedWindow('claude');
+        const { dir, attempt_id, store, panes } = env;
+        const ids = [attempt_id];
+        const notified = { notified: ['worker_busy', 'unreadable'] };
+        writeHubRecord(dir, 'restored-notices.json', {
+          ...notified,
+          attempt_id
+        });
+        receipt(env, 'implementation');
+        for (let i = 1; i < 9; i++) {
+          const runner = i <= 5 ? 'codex' : 'claude';
+          const id = 'archived-' + i;
+          const bead_id = 'S' + (i + 1);
+          const session_id = 'session-' + i;
+          ids.push(id);
+          const record = {
+            ...env.source,
+            runner,
+            attempt_id: id,
+            bead_id,
+            session_id,
+            // An earlier wait keeps its last reading after the work resumed.
+            ...(runner === 'claude'
+              ? {
+                  continuity: { phase: 'work', slot: true },
+                  prerequisite_wait: {
+                    stop_id: 'stop-' + i,
+                    blockers: [{ id: 'X1', rig: null, status: 'resolved' }]
+                  }
+                }
+              : {})
+          };
+          const archive = attemptRecordPath(WS, bead_id, id);
+          fs.mkdirSync(path.dirname(archive), { recursive: true });
+          fs.writeFileSync(archive, JSON.stringify(record));
+          const folder = hubAttemptDirectory(WS, id);
+          fs.mkdirSync(folder, { mode: 0o700, recursive: true });
+          for (const file of [
+            'owner.json',
+            'gone.json',
+            'control.json',
+            'conversation.json'
+          ]) {
+            const row = {
+              ...readHubRecord(
+                dir,
+                file === 'conversation.json' ? 'owner.json' : file,
+                attempt_id
+              ),
+              attempt_id: id,
+              bead_id,
+              session_id,
+              agent: runner,
+              window_id: 'window-' + i
+            };
+            if (file === 'control.json') {
+              Object.assign(row, {
+                shared_operation: false,
+                interruptible: true,
+                worktree: '/wt/' + bead_id
+              });
+            }
+            writeHubRecord(
+              folder,
+              file,
+              file === 'conversation.json' && runner === 'claude'
+                ? { attempt_id: id, session_id }
+                : row
+            );
+          }
+          writeHubRecord(folder, 'restored-notices.json', {
+            ...notified,
+            attempt_id: id
+          });
+          panes.rows.push({
+            ...env.pane,
+            pane: 'w1:p' + (9 + i),
+            attempt_id: id,
+            session_id
+          });
+        }
+
+        await env.pass();
+        env.ended();
+        await env.restart().reconcileInteractiveSessions(WS);
+
+        expect(env.closes.map((row) => row.attempt_id).sort()).toEqual(
+          ids.sort()
+        );
+        expect(env.queries.sort()).toEqual(
+          env.closes.map((row) => row.request_id).sort()
+        );
+        expect(store.snapshot(WS).attempts['archived-1']).toBeUndefined();
+        expect(env.alerts()).toEqual([]);
+        expect(env.launcher.launch).toHaveBeenCalledOnce();
+      });
+
+      test.each([
+        { result: 'merge_settled', closes: 1 },
+        { result: 'merge_unsettled', closes: 0 }
+      ])(
+        'W1 reads an earlier cleanup step of an ended merge by its settlement ($result)',
+        async ({ result, closes }) => {
+          const env = await completedWindow('claude', result);
+
+          await env.pass();
+
+          expect(env.store.snapshot(WS).done).toMatchObject([
+            { bead_id: 'S1', cleanup_cursor: 'repo_operations' }
+          ]);
+          expect(env.closes).toHaveLength(closes);
+        }
+      );
+
+      test('W1 keeps a window whose own prerequisite wait is still standing', async () => {
+        const env = await completedWindow('codex');
+        const { store, attempt_id } = env;
+        const wait = {
+          stop_id: 'stop',
+          blockers: [{ id: 'X1', rig: null, status: 'open' }]
+        };
+        store.updateAttempt(WS, {
+          attempt_id,
+          patch: /** @type {any} */ ({
+            prerequisite_wait: wait,
+            continuity: {
+              phase: 'waiting',
+              wait: 'prerequisite',
+              stop_id: 'stop',
+              slot: false
+            }
+          })
+        });
+
+        await env.pass();
+
+        expect(env.current().prerequisite_wait).toEqual(wait);
+        expect(env.request()).toBeNull();
+      });
+
+      test.each(['claude', 'codex'])(
+        'W1 rejects an incomplete %s identity before accepting the matching record',
+        async (runner) => {
+          const env = await completedWindow(runner);
+          const { dir, attempt_id } = env;
+          const original = readHubRecord(dir, 'conversation.json', attempt_id);
+          for (const record of [
+            {
+              attempt_id,
+              session_id: original.session_id,
+              ...(runner === 'claude' ? { mux: 'herdr' } : {})
+            },
+            { ...original, attempt_id: 'other' },
+            { ...original, session_id: 'other' }
+          ]) {
+            writeHubRecord(dir, 'conversation.json', record);
+            await env.pass();
+            expect(env.request()).toBeNull();
+          }
+          writeHubRecord(dir, 'conversation.json', original);
+
+          await env.pass();
+
+          expect(env.closes).toMatchObject([
+            { completed_evidence: 1, turn_state: 'ended' }
+          ]);
+        }
+      );
+
+      test.each(
+        ['claude', 'codex'].flatMap((runner) =>
+          ['direct', 'merge', 'unchanged'].map((result) => ({ runner, result }))
+        )
+      )(
+        'W2 requires the interrupted $runner attempt’s own $result result',
+        async ({ runner, result }) => {
+          const env = await completedWindow(runner, result);
+          if (result === 'unchanged') {
+            await env.pass();
+            expect(env.request()).toBeNull();
+            receipt(env, 'declined');
+            env.issue.close_reason = 'refuted: other reason';
+          } else {
+            env.remote.tip = BASE;
+            await env.pass();
+            expect(env.request()).toBeNull();
+            env.remote.tip = result === 'merge' ? MERGED : HEAD;
+            env.issue.metadata.impl_review = 'codex@' + BASE;
+          }
+          await env.pass();
+          expect(env.request()).toBeNull();
+          if (result === 'unchanged') {
+            env.issue.close_reason = 'no-delta: verified at base';
+          } else {
+            env.issue.metadata.impl_review = 'codex@' + HEAD;
+          }
+
+          await env.pass();
+
+          expect(env.closes).toMatchObject([
+            {
+              basis: 'completed',
+              completed_evidence: 1,
+              turn_state: 'interrupted',
+              revision: expect.stringMatching(/^[a-f0-9]{64}$/)
+            }
+          ]);
+        }
+      );
+
+      test.each([
+        'issue',
+        'repo',
+        'failure',
+        'pr_wait',
+        'pending_job',
+        'read_error',
+        'newer',
+        'deployment',
+        'version',
+        'turn',
+        'answer'
+      ])(
+        'W2 holds %s until the original completion is independently established',
+        async (fault) => {
+          const env = await completedWindow('codex', 'direct');
+          const { store, attempt_id, observed } = env;
+          if (fault === 'issue') {
+            env.issue.status = 'open';
+          }
+          if (fault === 'repo') {
+            env.snapshot.repo = '/different';
+          }
+          if (fault === 'failure') {
+            store.updateAttempt(WS, {
+              attempt_id,
+              patch: { status: 'failed', cause: 'session_failed' }
+            });
+          }
+          if (fault === 'pr_wait') {
+            store.moveToPrWait(WS, {
+              bead_id: 'S1',
+              attempt_id,
+              patch: { status: 'done' }
+            });
+          }
+          if (fault === 'pending_job') {
+            env.remote.jobs =
+              '100755 blob ' + BASE + '\trepo-ops/post-merge.d/job\0';
+          }
+          if (fault === 'read_error') {
+            env.remote.offline = true;
+          }
+          if (fault === 'newer') {
+            store.appendAttempt(WS, {
+              expected_revision: store.snapshot(WS).revision,
+              attempt: { attempt_id: 'new', bead_id: 'S1', status: 'running' }
+            });
+          }
+          if (fault === 'deployment') {
+            store.updateAttempt(WS, {
+              attempt_id,
+              patch: {
+                quickfix_landing: {
+                  cursor: 'parent_close',
+                  head_sha: HEAD,
+                  reason: null,
+                  deploy_submitting: true
+                }
+              }
+            });
+          }
+          if (fault === 'version') {
+            observed.extension = true;
+          }
+          if (fault === 'turn') {
+            observed.turn = 'invalid';
+          }
+          if (fault === 'answer') {
+            observed.blocked = 'answer_pending';
+          }
+
+          await env.pass();
+
+          expect(env.request()).toBeNull();
+          expect(env.closes).toHaveLength(0);
+        }
+      );
+
+      test.each(['implementation', 'declined', 'push'])(
+        'W3 validates the %s return and its original exit',
+        async (phase) => {
+          const env = await completedWindow('codex', 'direct');
+          writeHubRecord(env.dir, 'control.json', {
+            ...env.control,
+            shared_operation: true,
+            interruptible: false
+          });
+          await env.pass();
+          expect(env.observed.inspections).toContainEqual(
+            expect.objectContaining({ completed_evidence: 1 })
+          );
+          expect(env.request()).toBeNull();
+          const { file, replies, status, landing, offer, base, done, output } =
+            receipt(env, phase);
+          for (const changed of [
+            { generation: 2 },
+            { child_live: true },
+            { state: 'running' },
+            { ticket: 9 },
+            { exit: 1 },
+            { candidate: BASE }
+          ]) {
+            savePrivate(replies, {
+              check: { ...status, ...changed },
+              quick_fix: landing
+            });
+            await env.pass();
+            expect(env.request()).toBeNull();
+          }
+          if (phase === 'push') {
+            savePrivate(replies, {
+              check: status,
+              quick_fix: { ...landing, state: 'writing' }
+            });
+            await env.pass();
+            expect(env.request()).toBeNull();
+          }
+          savePrivate(replies, { check: status, quick_fix: landing });
+          savePrivate(file + '.done', { ...done, at_ms: 5000 });
+          await env.pass();
+          expect(env.request()).toBeNull();
+          savePrivate(file + '.done', done);
+          savePrivate(base, { ...offer, binding: 'other' });
+          writeHubRecord(env.dir, 'control.json', env.control);
+          await env.pass();
+          expect(env.request()).toBeNull();
+          savePrivate(base, offer);
+          fs.chmodSync(output + '.exit', 0o644);
+          await env.pass();
+          expect(env.request()).toBeNull();
+          fs.chmodSync(output + '.exit', 0o600);
+
+          await env.pass();
+
+          expect(env.closes).toHaveLength(1);
+        }
+      );
+
+      test.each([
+        'text',
+        'window',
+        'reopen',
+        'reclosed',
+        'new_offer',
+        'new_owner'
+      ])(
+        'W4 withdraws the extended reservation on %s before calling close',
+        async (fault) => {
+          const env = await completedWindow('codex');
+          const { store, attempt_id, observed } = env;
+          const read = env.bd.readIssue;
+          let injected = false;
+          env.bd.readIssue = async (id) => {
+            if (!injected && env.request()) {
+              injected = true;
+              if (fault === 'text') {
+                observed.text = true;
+              }
+              if (fault === 'window') {
+                observed.held = true;
+              }
+              if (fault === 'reopen') {
+                env.issue.status = 'open';
+              }
+              if (fault === 'reclosed') {
+                env.issue.updated_at = new Date(48000).toISOString();
+              }
+              if (fault === 'new_offer') {
+                receipt(env, 'implementation');
+              }
+              if (fault === 'new_owner') {
+                store.updateAttempt(WS, {
+                  attempt_id,
+                  patch: {
+                    resume_reserved: {
+                      id: 'reserve',
+                      stop_id: 'stop',
+                      at: 48000
+                    }
+                  }
+                });
+                store.updateAttempt(WS, {
+                  attempt_id,
+                  patch: { resume_reserved: undefined }
+                });
+              }
+            }
+            return read(id);
+          };
+
+          await env.pass();
+
+          expect(injected).toBe(true);
+          expect(env.request()).toMatchObject({ state: 'cancelled' });
+          expect(env.closes).toEqual([]);
+        }
+      );
+
+      test('W4 holds only the issue whose own close index is damaged', async () => {
+        const env = await completedWindow('codex');
+        const index = path.join(
+          path.dirname(path.dirname(env.dir)),
+          'restored-pending',
+          path.basename(env.dir)
+        );
+        const other = path.join(path.dirname(index), '0'.repeat(64));
+        savePrivate(other, {});
+        fs.writeFileSync(other, '{');
+        const unrelated = env.store.launchBlocked(WS, 'S1');
+        savePrivate(index, {});
+        fs.writeFileSync(index, '{');
+
+        expect(unrelated).toBe(false);
+        expect(env.store.launchBlocked(WS, 'S1')).toBe(true);
+        expect(env.store.launchBlocked(WS, 'S2')).toBe(false);
+      });
+
+      test('W4 takes over an offer announcement only after its publisher died', async () => {
+        const env = await completedWindow('codex');
+        const { base, host, request, status, file } = receipt(
+          env,
+          'implementation'
+        );
+        vi.stubEnv('BDUI_SESSION_CONTROL', undefined);
+        vi.stubEnv('BDUI_ATTEMPT_ID', env.attempt_id);
+        vi.stubEnv('WORKFLOW_BEAD_ID', 'S1');
+        vi.stubEnv('WORKFLOW_REPO_ROOT', WS);
+        const publisher = { pid: 99, pgid: 99, started_at: 5000 };
+        let alive = true;
+        env.inspect.mockImplementation((/** @type {number} */ pid) =>
+          pid === publisher.pid
+            ? { ok: true, alive, started_at: 5000, pgid: 99 }
+            : { ok: true, alive: true, started_at: 1000, pgid: 123 }
+        );
+        savePrivate(base + '.publishing', publisher);
+
+        expect(() => offerVerification(host, request, status, file)).toThrow(
+          'verification offer busy'
+        );
+        alive = false;
+        offerVerification(host, request, status, file);
+
+        expect(privateRecord(base)?.wrapper.pid).toBe(process.pid);
+        expect(fs.existsSync(base + '.publishing')).toBe(false);
+      });
+
+      test('W4 keeps the extended number across lost replies, downgrade and restart and fences new offers', async () => {
+        const env = await completedWindow('codex');
+        const { observed, attempt_id } = env;
+        observed.onInspect = () => {
+          observed.text = true;
+        };
+        await env.pass();
+        expect(env.request()).toBeNull();
+        observed.text = false;
+        observed.onInspect = () => {};
+        observed.lose_reply = true;
+        await env.pass();
+        const original = env.request();
+        expect(original).toMatchObject({
+          state: 'cancelled',
+          completed_evidence: 1
+        });
+        expect(env.store.launchBlocked(WS, 'S1')).toBe(true);
+        expect(env.store.launchBlocked(WS, 'S2')).toBe(false);
+        const { host, request, status, file } = receipt(env, 'implementation');
+        vi.stubEnv('BDUI_SESSION_CONTROL', undefined);
+        vi.stubEnv('BDUI_ATTEMPT_ID', attempt_id);
+        vi.stubEnv('WORKFLOW_BEAD_ID', 'S1');
+        vi.stubEnv('WORKFLOW_REPO_ROOT', WS);
+        env.inspect.mockReturnValue({
+          ok: true,
+          alive: true,
+          started_at: 1000,
+          pgid: 123
+        });
+        expect(() => offerVerification(host, request, status, file)).toThrow(
+          'restored close pending'
+        );
+        env.inspect.mockReturnValue({ ok: true, alive: false });
+        observed.extension = undefined;
+        observed.outcome = 'refused';
+        observed.attempted = false;
+        observed.state = 'present';
+        const restarted = env.restart();
+
+        await restarted.reconcileInteractiveSessions(WS);
+        expect(env.request()).toEqual(original);
+        // An index left without the request file must still fence the same id.
+        fs.unlinkSync(path.join(env.dir, 'restored-close.json'));
+        observed.extension = 1;
+        observed.attempted = true;
+        env.ended();
+        await restarted.reconcileInteractiveSessions(WS);
+
+        expect(env.queries).toEqual([original.request_id, original.request_id]);
+        expect(env.closes).toHaveLength(1);
+        expect(env.store.launchBlocked(WS, 'S1')).toBe(false);
+        expect(env.launcher.launch).toHaveBeenCalledOnce();
+      });
+    });
 
     describe('restored retry authority', () => {
       /** @param {boolean} direct */
