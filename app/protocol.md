@@ -1821,6 +1821,27 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   again and answers 404 for a receipt it never stored. An accepted answer stays
   `accepted: true` after the resume, unless the hub ended the reservation before
   it was sent.
+- `GET /api/worker/notice-owner/cutover` advertises `worker_thread_text` version
+  1 for the intersection of the hub and Worker's agents and kinds. A failed
+  probe omits this extension. The hub checks the active continuity boundary
+  before using it. See the hub's `docs/contracts/session-hub-v1.md` for the wire
+  format.
+- For Discord thread text, `session-window/inspect` takes `operation: 'lookup'`
+  without an attempt. The Worker returns the latest conversation, its control
+  revision and any wait. A `hold` reservation protects the issue across restarts
+  while observation, answers and explicit resume continue. Only unattempted
+  instructions may follow a verified limit recovery.
+- A Discord `session-reply` with `receipt` and `answer_kind` admits the first
+  verified option or free answer. Read its status with just `root_dir`,
+  `event_id`, `channel` and `receipt`. The hub owns input through a separate
+  `send` reservation. The Worker checks both journals before granting it. Use
+  `status` with the original binding after a lost response. The short
+  reservation finishes before the hold. An `unknown` result keeps the issue
+  reserved until a definitive result for that message arrives.
+- The private Worker record retains digests and receipt identities. Bodies and
+  user IDs stay out of queue snapshots. Human input in a restored window
+  prevents automatic closure. The existing publication checks must verify a new
+  result before it can retire a retry. Closing a window grants no new run.
 - The hub uses `POST /api/worker/session-window/inspect` to check the current
   attempt, session, pane and control record without changing them. The same
   direct host and registered workspace checks apply to all four routes.

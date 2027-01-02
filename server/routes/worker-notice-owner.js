@@ -37,7 +37,7 @@ export function registerNoticeOwnerRoutes(app, deps = {}) {
    * @returns {RequestHandler}
    */
   function handler(action) {
-    return (req, res) => {
+    return async (req, res) => {
       res.set('Cache-Control', 'no-store');
       try {
         const data =
@@ -55,6 +55,14 @@ export function registerNoticeOwnerRoutes(app, deps = {}) {
         }
         const service = getService(root);
         if (service) {
+          if (action === 'getCutover') {
+            const delivery = getWorkerDelivery(root);
+            if (delivery) {
+              const extensions = await delivery.features().catch(() => ({}));
+              res.json({ ...service.getCutover(), ...extensions });
+              return;
+            }
+          }
           const result =
             action === 'getCutover'
               ? service.getCutover()

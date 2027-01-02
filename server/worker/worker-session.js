@@ -504,6 +504,12 @@ export function createWorkerSession(deps) {
       return { ok: false, reason: 'record_changed' };
     }
     const paused = row.phase === 'paused';
+    if (
+      (input.close === 'completed' || input.pr_followup || input.recovery) &&
+      windows?.textHeld?.(attempt, input.recovery ? 'limit' : 'close')
+    ) {
+      return occupied;
+    }
     const known_stop = row.stop_id;
     // Set once this very call carries a person's resume, and whether it is the
     // call that reserved it.
@@ -779,6 +785,10 @@ export function createWorkerSession(deps) {
     // waiting for a readable window. It is not an answer until observed again.
     if (input.decision) {
       if (
+        windows?.answerHeld?.({
+          ...attempt,
+          event_id: input.decision.event_id
+        }) ||
         row.queued_decision ||
         row.decision ||
         row.answered ||
@@ -1319,6 +1329,9 @@ export function createWorkerSession(deps) {
       row.phase = 'waiting';
       row.return_to = 'conversation';
     }
+    if (quiet && !row.paused && !row.request) {
+      windows?.observedText?.(row);
+    }
     if (input.bind_question) {
       return save();
     }
@@ -1373,7 +1386,12 @@ export function createWorkerSession(deps) {
      * @param {any} [fields]
      */
     async function perform(operation, fields = {}) {
-      if (windows?.blocked({ attempt_id: id })) {
+      if (
+        windows?.blocked({ attempt_id: id }) ||
+        (operation === 'close' &&
+          row.close_reason !== 'removed' &&
+          windows?.textHeld?.(attempt, input.recovery ? 'limit' : 'close'))
+      ) {
         return occupied;
       }
       if (
@@ -1561,6 +1579,9 @@ export function createWorkerSession(deps) {
       );
     }
     if (question) {
+      if (windows?.answerHeld?.(row)) {
+        return save();
+      }
       if (row.decision && !row.answered) {
         if (deps.canAnswer?.(latest(id)) === false) {
           return save('observe_only');

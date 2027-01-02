@@ -52,6 +52,36 @@ import { humanResumeOf, judgeWaitReasons } from './wait-judgment.js';
 let tmp_state;
 const WS = '/tmp/example-workspace/project-a';
 
+test('W3 refuses a stale publication when the original attempt changed before the lane move', () => {
+  const store = createQueueStore();
+  const attempt_id = 'thread-source';
+  const bead_id = 'UI-1';
+  store.appendAttempt(WS, {
+    expected_revision: store.snapshot(WS).revision,
+    attempt: {
+      attempt_id,
+      bead_id,
+      status: 'failed',
+      transport: 'hub',
+      hub_phase: 'closed',
+      session_id: 'first'
+    }
+  });
+  const delivered_attempt = store.snapshot(WS).attempts[attempt_id];
+  store.updateAttempt(WS, { attempt_id, patch: { session_id: 'other' } });
+
+  const result = store.moveToPrWait(WS, {
+    attempt_id,
+    bead_id,
+    delivered_attempt,
+    patch: { status: 'done' }
+  });
+
+  expect(result.ok).toBe(false);
+  expect(store.snapshot(WS).pr_wait).toEqual([]);
+  expect(store.snapshot(WS).attempts[attempt_id].session_id).toBe('other');
+});
+
 test('keeps the revision for an unchanged slot limit', () => {
   const store = createQueueStore();
   const initial = store.snapshot(WS);

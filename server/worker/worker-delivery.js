@@ -602,7 +602,12 @@ export function createThreadQuestions({
  */
 export function createWorkerDelivery(deps) {
   const { root_dir, store, feed, owner, hub = workerHub } = deps;
-  const windows = createWindowRequests({ root_dir, store, hub });
+  const windows = createWindowRequests({
+    root_dir,
+    store,
+    hub,
+    boundary: () => owner.getCutover().continuity
+  });
   const transition = createDeliveryTransition({ root_dir, feed, owner, hub });
   const directory = path.join(workspaceStateDir(root_dir), 'worker-delivery');
   const position = path.join(directory, 'history.json');
@@ -958,6 +963,9 @@ export function createWorkerDelivery(deps) {
   }
   /** @param {any} data */
   function replyStatus(data) {
+    if (data.channel === 'discord' && Object.hasOwn(data, 'receipt')) {
+      return windows.textStatus(data);
+    }
     const name = replyName(data);
     const file = replyFile(data);
     const receipt = privateRecord(file);
@@ -1146,6 +1154,12 @@ export function createWorkerDelivery(deps) {
   }
   /** @param {any} data */
   async function reply(data) {
+    if (data.channel === 'discord' && Object.hasOwn(data, 'receipt')) {
+      return windows.admit(data);
+    }
+    if (Object.hasOwn(data, 'answer_kind')) {
+      return { ...replyName(data), accepted: false };
+    }
     const { event_id, reply_id, attempt_id, receipt } = data;
     const telegram = data.channel === 'telegram';
     // An answer to a notice has no window behind it, and nobody to hand it to.
@@ -1310,6 +1324,7 @@ export function createWorkerDelivery(deps) {
     );
     if (
       windows.blocked(data, data) ||
+      windows.answerHeld(data) ||
       !row?.active ||
       row.close_reason ||
       row.cancelled ||
@@ -1376,6 +1391,28 @@ export function createWorkerDelivery(deps) {
   return {
     hub,
     windows,
+    async features() {
+      const response = await hub('capabilities', {});
+      const feature = response?.worker_thread_text;
+      if (
+        response?.ok !== true ||
+        response.protocol !== 1 ||
+        feature?.version !== 1 ||
+        !Array.isArray(feature.agents) ||
+        !Array.isArray(feature.kinds)
+      ) {
+        return {};
+      }
+      const agents = ['claude', 'codex', 'agy'].filter((agent) =>
+        feature.agents.includes(agent)
+      );
+      const kinds = ['instruction', 'answer', 'late_answer'].filter((kind) =>
+        feature.kinds.includes(kind)
+      );
+      return agents.length && kinds.length
+        ? { worker_thread_text: { version: 1, agents, kinds } }
+        : {};
+    },
     ready,
     state,
     refresh,
