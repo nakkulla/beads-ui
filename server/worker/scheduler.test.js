@@ -135,6 +135,7 @@ import {
   activeLaneLineages,
   createScheduler,
   quickFixSelfReviewBlock,
+  recordedLandingCommits,
   requestStartNow,
   resolveExecProfile,
   staleFailureTier,
@@ -219,6 +220,48 @@ vi.mock('./foreign-blocker-status.js', async (importOriginal) => {
 });
 
 const WS = '/tmp/example-workspace/project-a';
+
+test('W2 prefers the merged target over unit receipts from the unmerged branch', () => {
+  const target = 'e1d1e060dbe2614b1506b846c6252b4f5c680039';
+
+  const commits = recordedLandingCommits(
+    'unit-01:main@' + 'a'.repeat(40),
+    'merged: ' + target
+  );
+
+  expect(commits).toEqual([target]);
+});
+
+test('W2/W6 keeps a direct serial head out of dispatch without admitting its follower', async () => {
+  const { store, scheduler } = setup({ config: {} });
+  store.registerDirectPrerequisite(
+    WS,
+    store.snapshot(WS).revision,
+    {
+      bead_id: 'UI-wait',
+      request_id: 'one',
+      round: 1,
+      agent: 'codex',
+      original_session_id: '019f0327-4d2d-7f20-9c49-bda55c63e03c',
+      evidence: { path: '/private/item', sha256: '0'.repeat(64) },
+      prerequisites: [{ root_dir: WS, bead_id: 'UI-before', effect: 'closed' }]
+    },
+    { lane: 's1', index: 0 }
+  );
+  store.place(WS, {
+    bead_id: 'UI-next',
+    lane: 's1',
+    expected_revision: store.snapshot(WS).revision
+  });
+  store.setAutoAdvance(WS, true);
+
+  await scheduler.tick(WS);
+  const queue = store.snapshot(WS);
+
+  expect(queue.attempts).toEqual({});
+  expect(queue.admission).toEqual({});
+  expect(scheduler.externalProtectedBeadIds(WS).has('UI-wait')).toBe(true);
+});
 
 test('keeps the implementation slot until an exclusive foreground check has a matching owner', async () => {
   const { exclusiveVerification } = await import('./verification-handoff.js');

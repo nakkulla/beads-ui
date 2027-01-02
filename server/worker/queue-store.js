@@ -950,6 +950,7 @@
  * may run at once (worker-phase2 §3). Integer ≥ 1, default 2. `slots = 1` IS
  * the retired serial lane's semantics.
  * @property {Record<string,SessionHandoff>} session_handoffs
+ * @property {Record<string,DirectWait>} direct_prerequisites
  * @property {QueueEntry[]} queue - The ONE waiting lane, in dispatch order
  * (worker-phase2 §3). Ordering/dependency safety is carried by the admission
  * validator + bd deps, not by a lane split.
@@ -1865,6 +1866,7 @@ import {
   providerTargetScope
 } from './provider-holds.js';
 import {
+  activeDirectWait,
   createActionHistory,
   mergeRevocationKeys,
   targetKeys
@@ -3729,7 +3731,7 @@ export function serialLineageId(attempt) {
  * {@link heldSerialLaneOf} reads it per bead (UI-blx2 §3.4, §3.5), so the
  * scheduler's fences and the store's placement checks cannot disagree.
  *
- * @param {{ attempts?: Record<string, any>, pr_wait?: Array<{ bead_id: string, serial_lane_id?: string|null }>, merge_shelved?: Record<string, unknown>, discard_operations?: Record<string, any> }} q
+ * @param {{ attempts?: Record<string, any>, pr_wait?: Array<{ bead_id: string, serial_lane_id?: string|null }>, merge_shelved?: Record<string, unknown>, discard_operations?: Record<string, any>, direct_prerequisites?:Record<string,DirectWait> }} q
  * @returns {LaneHold[]}
  */
 export function laneHolds(q) {
@@ -3780,6 +3782,17 @@ export function laneHolds(q) {
       [...values].reverse().find((item) => item?.bead_id === operation.bead_id);
     if (attempt) {
       hold(attempt.serial_lane_id, serialLineageId(attempt), operation.bead_id);
+    }
+  }
+  for (const row of Object.values(q.direct_prerequisites || {})) {
+    if (
+      row.state === 'claimed' &&
+      row.held_lane &&
+      !holds.some(
+        (h) => h.bead_id === row.bead_id && h.lane_id === row.held_lane
+      )
+    ) {
+      hold(row.held_lane, row.bead_id, row.bead_id);
     }
   }
   return holds;
@@ -4072,6 +4085,7 @@ const KNOWN_QUEUE_FIELDS = new Set([
   'spec_authoring_launches',
   'followup_spec_authoring_launches',
   'spec_authoring_auto_open',
+  'direct_prerequisites',
   'direct_placement_notices',
   'authoring_openings',
   'resolve_openings',
@@ -4153,6 +4167,7 @@ function openRequestedLane(q, lane) {
 function emptyQueue() {
   return {
     session_handoffs: {},
+    direct_prerequisites: {},
     request_origins: {},
     followup_requests: {},
     followup_invalid_through: {},
@@ -10206,6 +10221,7 @@ function normalizeQueue(raw) {
     )
   );
   pruneRequestOrigins(q);
+  restoreDirectSeats(q, raw.direct_prerequisites);
   // auto_advance intentionally left false — see load() restart-safety note.
   return q;
 }
@@ -10405,6 +10421,144 @@ function activeBeadIds(q, facts = laneHoldFacts(q)) {
     }
   }
   return active;
+}
+
+/** @typedef {{lane:string,index:number}} DirectSeat */
+/** @typedef {{bead_id:string,round:number,request_id:string,evidence:{path:string,sha256:string},prerequisites:Array<{bead_id:string,root_dir:string,effect:string}>,agent:string,original_session_id:string,observed_owner?:string}} DirectRegistration */
+/**
+ * @typedef {DirectRegistration & {
+ *   seat:DirectSeat, added_at:number, state:'waiting'|'reserved'|'input'|'unknown'|'delivered'|'claiming'|'claimed'|'attention'|'cancelled',
+ *   frozen:boolean, freezes:string[], reservation_id:string|null, session_id:string|null,
+ *   slot:boolean, reasons:Array<{bead_id:string,code:string}>, notified:string[],
+ *   hub_cancel_pending:boolean, recovered:boolean, released?:boolean, held_lane?:string|null,
+ *   delivered_at?:number, settled_at?:number, sent_at?:number, blocked?:boolean,
+ *   handoff_freeze?:string, claiming_at?:number, lookup_failed_at?:number|null
+ * }} DirectWait
+ */
+
+export { activeDirectWait };
+
+/** @param {Queue} q */
+function directPositions(q) {
+  /** @type {Map<string,DirectSeat>} */
+  const seats = new Map();
+  for (const lane of [
+    { id: 'parallel', entries: q.queue },
+    ...q.serial_lanes
+  ]) {
+    for (const [index, entry] of lane.entries.entries()) {
+      if (activeDirectWait(q, entry.bead_id)) {
+        seats.set(entry.bead_id, { lane: lane.id, index });
+      }
+    }
+  }
+  return seats;
+}
+
+/** @param {Queue} q
+ * @param {unknown} records
+ */
+function restoreDirectSeats(q, records) {
+  if (!isRecord(records)) {
+    return;
+  }
+  for (const [id, row] of Object.entries(records)) {
+    if (
+      isRecord(row) &&
+      row.bead_id === id &&
+      isRecord(row.seat) &&
+      Number.isSafeInteger(row.round) &&
+      typeof row.request_id === 'string' &&
+      Array.isArray(row.freezes) &&
+      Array.isArray(row.prerequisites) &&
+      Array.isArray(row.notified) &&
+      Array.isArray(row.reasons)
+    ) {
+      q.direct_prerequisites[id] = /** @type {DirectWait} */ (row);
+    }
+  }
+  const active = Object.values(q.direct_prerequisites).filter((row) =>
+    activeDirectWait(q, row.bead_id)
+  );
+  if (!active.length) {
+    return;
+  }
+  const lanes = [{ id: 'parallel', entries: q.queue }, ...q.serial_lanes];
+  for (const lane of lanes) {
+    for (let i = lane.entries.length - 1; i >= 0; i--) {
+      if (activeDirectWait(q, lane.entries[i].bead_id)) {
+        lane.entries.splice(i, 1);
+      }
+    }
+  }
+  for (const row of active.sort((a, b) => a.seat.index - b.seat.index)) {
+    const { lane, index } = row.seat;
+    const entries = lanes.find((l) => l.id === lane)?.entries;
+    const entry = makeQueueEntry(row.bead_id, row.added_at);
+    if (
+      entries &&
+      Number.isSafeInteger(index) &&
+      index >= 0 &&
+      index <= entries.length
+    ) {
+      entries.splice(index, 0, entry);
+    } else {
+      q.queue.push(entry);
+    }
+  }
+  for (const [id, seat] of directPositions(q)) {
+    q.direct_prerequisites[id].seat = seat;
+  }
+}
+
+/** @param {DirectRegistration} input
+ * @param {DirectSeat} seat
+ * @param {number} added_at
+ * @param {boolean} recovered
+ * @returns {DirectWait}
+ */
+function directRecord(input, seat, added_at, recovered) {
+  return {
+    ...clone(input),
+    seat: { lane: seat.lane, index: seat.index },
+    added_at,
+    state: 'waiting',
+    frozen: false,
+    freezes: [],
+    reservation_id: null,
+    session_id: null,
+    slot: false,
+    reasons: [],
+    notified: [],
+    hub_cancel_pending: false,
+    recovered
+  };
+}
+
+/** @param {DirectWait} row
+ * @param {number} at
+ */
+function cancelDirectWait(row, at) {
+  row.state = 'cancelled';
+  row.frozen = false;
+  row.slot = false;
+  row.settled_at = at;
+  row.hub_cancel_pending = true;
+}
+
+/** @param {Queue} queue */
+export function publicDirectPrerequisites(queue) {
+  return Object.values(queue.direct_prerequisites || {})
+    .filter((row) => activeDirectWait(queue, row.bead_id))
+    .map((row) => ({
+      bead_id: row.bead_id,
+      position: { lane: row.seat.lane, index: row.seat.index },
+      state: row.frozen ? 'frozen' : row.state,
+      prerequisite_reasons: row.reasons.map(({ bead_id, code }) => ({
+        bead_id,
+        code
+      }))
+    }));
 }
 
 /**
@@ -11549,6 +11703,7 @@ export function createQueueStore(options = {}) {
    */
   function launchBlocked(workspace, bead_id, child = undefined) {
     return (
+      !!activeDirectWait(ensureLoaded(workspace), bead_id) ||
       text_guards.get(keyFor(workspace))?.(bead_id, child) === true ||
       processBlocked(workspace, bead_id)
     );
@@ -12209,6 +12364,7 @@ export function createQueueStore(options = {}) {
     const out = { ...q, provider_hold: deepFreeze(holds) };
     Object.defineProperty(out, 'placement_batches', { enumerable: false });
     Object.defineProperty(out, 'session_handoffs', { enumerable: false });
+    Object.defineProperty(out, 'direct_prerequisites', { enumerable: false });
     for (const attempt of Object.values(q.attempts)) {
       if (!attempt.role_evidence && !attempt.session_handoff) {
         continue;
@@ -12277,7 +12433,11 @@ export function createQueueStore(options = {}) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const tmp = `${file}.tmp`;
     const serialized = JSON.stringify(serializable(workspace, q), null, 2);
-    fs.writeFileSync(tmp, serialized);
+    if (Object.keys(q.direct_prerequisites).length) {
+      fs.writeFileSync(tmp, serialized, { mode: 0o600 });
+    } else {
+      fs.writeFileSync(tmp, serialized);
+    }
     try {
       fs.renameSync(tmp, file);
     } catch (error) {
@@ -12316,6 +12476,19 @@ export function createQueueStore(options = {}) {
    * @returns {unknown}
    */
   function serializable(workspace, q) {
+    // Older servers must never see a direct wait as a dispatchable entry.
+    if (Object.keys(q.direct_prerequisites).length) {
+      /** @param {QueueEntry} entry */
+      const ordinary = (entry) => !activeDirectWait(q, entry.bead_id);
+      q = {
+        ...q,
+        queue: q.queue.filter(ordinary),
+        serial_lanes: q.serial_lanes.map((lane) => ({
+          ...lane,
+          entries: lane.entries.filter(ordinary)
+        }))
+      };
+    }
     const pending = repair_lane_retirements.get(keyFor(workspace)) || [];
     if (pending.length === 0) {
       return q;
@@ -12768,6 +12941,50 @@ export function createQueueStore(options = {}) {
    * @returns {QueueOpResult}
    */
   function persistMutation(workspace, cur, next, done, reserve = true) {
+    if (Object.keys(next.direct_prerequisites).length) {
+      const positions = directPositions(next);
+      for (const row of Object.values(next.direct_prerequisites)) {
+        const id = row.bead_id;
+        if (!activeDirectWait(next, id)) {
+          if (row.state === 'cancelled' && row.handoff_freeze) {
+            if (!next.session_handoffs[id]?.steps.includes('placed')) {
+              delete next.session_handoffs[id];
+            }
+            delete row.handoff_freeze;
+          }
+          if (
+            row.held_lane &&
+            laneHolds({ ...next, direct_prerequisites: {} }).some(
+              (h) => h.bead_id === id && h.lane_id === row.held_lane
+            )
+          ) {
+            row.held_lane = null;
+          }
+          continue;
+        }
+        if (
+          Object.values(next.attempts).some(
+            (a) =>
+              a.bead_id === id &&
+              (!cur.attempts[a.attempt_id] ||
+                (a.status === 'running' &&
+                  cur.attempts[a.attempt_id].status !== 'running'))
+          )
+        ) {
+          return {
+            ok: false,
+            conflict: false,
+            queue: exportQueue(workspace, cur)
+          };
+        }
+        const seat = positions.get(id);
+        if (seat) {
+          row.seat = seat;
+        } else {
+          cancelDirectWait(row, now());
+        }
+      }
+    }
     // Replanning and bundled moves may recreate the seat. Only an already
     // linked record follows a move. A removed seat retires its link.
     for (const [id, record] of Object.entries(next.session_handoffs)) {
@@ -15214,10 +15431,19 @@ export function createQueueStore(options = {}) {
             serial.entries.some((row) => row.bead_id === bead_id)
           );
         const record = next.session_handoffs[bead_id];
+        const direct = activeDirectWait(next, bead_id);
+        if (
+          direct &&
+          (input.authoring ||
+            input.resolve_opening_id ||
+            input.followup_generation !== undefined)
+        ) {
+          return false;
+        }
         if (input.handoff !== undefined) {
           if (
             input.handoff !== bead_id ||
-            already_waiting ||
+            (already_waiting && !(direct?.frozen && direct.handoff_freeze)) ||
             !record?.steps.includes('open') ||
             next.revision !== expected_revision ||
             activeBeadIds(next).has(bead_id)
@@ -15225,6 +15451,15 @@ export function createQueueStore(options = {}) {
             return false;
           }
           record.steps.push('placed');
+          if (direct) {
+            cancelDirectWait(direct, now());
+            const current = handoffSeat(next, bead_id);
+            if (!current) {
+              return false;
+            }
+            current.handoff = bead_id;
+            return true;
+          }
         } else if (record && !record.steps.includes('placed')) {
           return false;
         }
@@ -18173,6 +18408,157 @@ export function createQueueStore(options = {}) {
 
     /**
      * @param {string} workspace
+     * @param {number} revision
+     * @param {DirectRegistration} input
+     * @param {DirectSeat} seat
+     * @param {boolean} [recovered]
+     */
+    registerDirectPrerequisite(
+      workspace,
+      revision,
+      input,
+      seat,
+      recovered = false
+    ) {
+      const id = input.bead_id;
+      return applyMutation(workspace, revision, (next) => {
+        const prior = next.direct_prerequisites[id];
+        if (
+          (prior &&
+            (prior.round >= input.round ||
+              activeDirectWait(next, id) ||
+              prior.hub_cancel_pending)) ||
+          handoffSeat(next, id) ||
+          next.session_handoffs[id] ||
+          activeBeadIds(next).has(id) ||
+          next.attempt_failure_resumes[id]?.reservation ||
+          next.followup_requests[id]?.state === 'pending' ||
+          followupBlocked(workspace, id) ||
+          launchBlocked(workspace, id) ||
+          Object.values(next.interactive_sessions).some(
+            (s) =>
+              s.settled_at == null &&
+              (s.bead_id === id || s.session_id === input.original_session_id)
+          ) ||
+          Object.values(next.attempts).some(
+            (a) =>
+              (a.bead_id === id ||
+                a.session_id === input.original_session_id) &&
+              (hubWindowPending(a) ||
+                a.status === 'running' ||
+                a.resume_reserved ||
+                a.continuity?.reserved)
+          )
+        ) {
+          return false;
+        }
+        openRequestedLane(next, seat.lane);
+        const entries = waitingLaneEntries(next, seat.lane);
+        if (!entries || seat.index < 0 || seat.index > entries.length) {
+          return false;
+        }
+        const added_at = now();
+        next.direct_prerequisites[id] = directRecord(
+          input,
+          seat,
+          added_at,
+          recovered
+        );
+        entries.splice(seat.index, 0, makeQueueEntry(id, added_at));
+        delete next.admission[id];
+        return true;
+      });
+    },
+
+    /**
+     * Cancelling before the first acknowledgement must also fence recovery.
+     * Never remove an ordinary seat belonging to a different owner.
+     *
+     * @param {string} workspace
+     * @param {DirectRegistration} input
+     * @param {boolean} recovered
+     */
+    retireDirectRegistration(workspace, input, recovered) {
+      return applyUnconditional(workspace, (next) => {
+        const id = input.bead_id;
+        const before = next.direct_prerequisites[id];
+        if (
+          before &&
+          (before.round >= input.round ||
+            activeDirectWait(next, id) ||
+            before.hub_cancel_pending)
+        ) {
+          return false;
+        }
+        const row = directRecord(
+          input,
+          { lane: 'parallel', index: 0 },
+          now(),
+          recovered
+        );
+        cancelDirectWait(row, now());
+        next.direct_prerequisites[id] = row;
+        return true;
+      });
+    },
+
+    /**
+     * Compare the original round after asynchronous reads. A withdrawal or
+     * changed placement wins even if the HTTP or hub reply arrives late.
+     *
+     * @param {string} workspace
+     * @param {DirectWait} before
+     * @param {Partial<DirectWait>} patch
+     */
+    updateDirectPrerequisite(workspace, before, patch) {
+      const id = before.bead_id;
+      return applyMutation(
+        workspace,
+        ensureLoaded(workspace).revision,
+        (next) => {
+          const row = next.direct_prerequisites[id];
+          if (!row || !isDeepStrictEqual(row, before)) {
+            return false;
+          }
+          if (
+            activeDirectWait(next, id) &&
+            (patch.state === 'cancelled' || patch.state === 'claimed')
+          ) {
+            if (patch.state === 'cancelled') {
+              cancelDirectWait(row, now());
+            } else {
+              row.held_lane =
+                row.seat.lane === 'parallel' ? null : row.seat.lane;
+              row.settled_at = now();
+              row.slot = false;
+            }
+            for (const entries of [
+              next.queue,
+              ...next.serial_lanes.map((l) => l.entries)
+            ]) {
+              const index = entries.findIndex((e) => e.bead_id === id);
+              if (index >= 0) {
+                entries.splice(index, 1);
+              }
+            }
+            delete next.admission[id];
+          }
+          if (
+            patch.handoff_freeze === undefined &&
+            patch.frozen === false &&
+            row.handoff_freeze
+          ) {
+            delete next.session_handoffs[id];
+            delete row.handoff_freeze;
+          }
+          Object.assign(row, clone(patch));
+          return true;
+        }
+      );
+    },
+
+    /**
+     * @param {string} workspace
      * @param {string} bead_id
      * @param {SessionHandoff|null} record
      * @param {number} revision
@@ -18196,7 +18582,7 @@ export function createQueueStore(options = {}) {
           }
         } else {
           if (
-            seat ||
+            (seat && !activeDirectWait(next, bead_id)?.handoff_freeze) ||
             humanWaitBlocked(workspace, bead_id) ||
             hasActiveDiscardOperation(next, bead_id)
           ) {
@@ -18748,6 +19134,7 @@ export function createQueueStore(options = {}) {
         const request = input.failure_resume;
         if (
           request &&
+          !activeDirectWait(next, cur.bead_id) &&
           patch.status === 'failed' &&
           !reservation &&
           !hasActiveDiscardOperation(next, cur.bead_id) &&
@@ -20812,6 +21199,9 @@ export function createQueueStore(options = {}) {
         }
         next.discard_operations[normalized.operation_id] = normalized;
         if (normalized.kind === 'discard') {
+          if (activeDirectWait(next, normalized.bead_id)) {
+            removePlacement(next, normalized.bead_id);
+          }
           settleFollowup(next, normalized.bead_id, 'cancelled');
         }
         clearFailureResume(next, normalized.bead_id, false);
@@ -23219,7 +23609,8 @@ export function createQueueStore(options = {}) {
           typeof bead_id !== 'string' ||
           bead_id.length === 0 ||
           typeof reason !== 'string' ||
-          reason.length === 0
+          reason.length === 0 ||
+          activeDirectWait(next, bead_id)
         ) {
           return false;
         }

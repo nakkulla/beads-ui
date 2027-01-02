@@ -132,10 +132,14 @@ export function sessionOwnershipOf(snapshot) {
  * its one card. Its lane membership itself stays.
  *
  * @param {Record<string, any>} snapshot
+ * @param {string} [direct_id] - A verified direct click may refer to its own waiting seat.
  * @returns {Set<string>}
  */
-export function sessionExcludedBeadIds(snapshot) {
+export function sessionExcludedBeadIds(snapshot, direct_id) {
   const ids = activeLaneBeadIds(snapshot);
+  if (direct_id && !laneBeadIds(snapshot, ['pr_wait']).has(direct_id)) {
+    ids.delete(direct_id);
+  }
   const { winners, yielded_bead_ids } = activeAttemptStates(
     snapshot.attempts || {},
     doneAtByBead(snapshot),

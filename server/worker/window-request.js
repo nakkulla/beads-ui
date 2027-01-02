@@ -10,6 +10,7 @@ import {
   matchesHubBootstrap,
   readHubRecord
 } from './hub-attempt.js';
+import { activeDirectWait } from './queue-actions.js';
 import { workspaceSlug, workspaceStateDir } from './state-paths.js';
 import {
   privateDirectory,
@@ -1267,6 +1268,7 @@ export function createWindowRequests({
     if (
       attempt.withdrawn ||
       ['discarded', 'superseded'].includes(attempt.status) ||
+      activeDirectWait(queue, bead_id) ||
       queue.session_handoffs[bead_id] ||
       attempt.dismissed_at != null ||
       (entry && !isDeepStrictEqual(entry.hold.text, request.text))

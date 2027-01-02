@@ -52,6 +52,71 @@ import { humanResumeOf, judgeWaitReasons } from './wait-judgment.js';
 let tmp_state;
 const WS = '/tmp/example-workspace/project-a';
 
+function directSeat() {
+  const store = createQueueStore();
+  const bead_id = 'UI-wait';
+  const session = 'fab44444-aaaa-bbbb-cccc-123456789abc';
+  store.registerDirectPrerequisite(
+    WS,
+    store.snapshot(WS).revision,
+    {
+      bead_id,
+      agent: 'claude',
+      original_session_id: session,
+      round: 1,
+      request_id: 'wait',
+      evidence: { path: '/private/item', sha256: '1'.repeat(64) },
+      prerequisites: [{ root_dir: WS, bead_id: 'UI-before', effect: 'closed' }]
+    },
+    { lane: 'parallel', index: 0 }
+  );
+  return { store, bead_id };
+}
+
+test('W1 restores a moved direct seat once without persisting a legacy launch', () => {
+  const { store, bead_id } = directSeat();
+  store.place(WS, {
+    bead_id,
+    lane: 's1',
+    expected_revision: store.snapshot(WS).revision
+  });
+
+  const disk = JSON.parse(fs.readFileSync(queueFilePath(WS), 'utf8'));
+  const queue = createQueueStore().snapshot(WS);
+
+  expect(disk.queue).toEqual([]);
+  expect(disk.serial_lanes[0].entries).toEqual([]);
+  expect(queue.serial_lanes[0].entries.map((row) => row.bead_id)).toEqual([
+    bead_id
+  ]);
+  expect(JSON.stringify(queue)).not.toContain('/private/item');
+});
+
+test('W6 blocks an ordinary attempt without consuming the direct reservation', () => {
+  const { store, bead_id } = directSeat();
+
+  const result = store.appendAttempt(WS, {
+    expected_revision: store.snapshot(WS).revision,
+    attempt: { bead_id, attempt_id: 'other', status: 'running' }
+  });
+
+  expect(result.ok).toBe(false);
+  expect(result.queue.direct_prerequisites[bead_id].state).toBe('waiting');
+});
+
+test('W1 remembers withdrawal across restart until the hub confirms cancellation', () => {
+  const { store, bead_id } = directSeat();
+
+  store.remove(WS, { bead_id, expected_revision: store.snapshot(WS).revision });
+  const queue = createQueueStore().snapshot(WS);
+
+  expect(queue.queue).toEqual([]);
+  expect(queue.direct_prerequisites[bead_id]).toMatchObject({
+    state: 'cancelled',
+    hub_cancel_pending: true
+  });
+});
+
 test('W3 refuses a stale publication when the original attempt changed before the lane move', () => {
   const store = createQueueStore();
   const attempt_id = 'thread-source';
@@ -80,6 +145,38 @@ test('W3 refuses a stale publication when the original attempt changed before th
   expect(result.ok).toBe(false);
   expect(store.snapshot(WS).pr_wait).toEqual([]);
   expect(store.snapshot(WS).attempts[attempt_id].session_id).toBe('other');
+});
+
+test('W6 preserves the direct slot while an unrelated restored window settles', () => {
+  const { store, bead_id } = directSeat();
+  store.updateDirectPrerequisite(
+    WS,
+    store.snapshot(WS).direct_prerequisites[bead_id],
+    { state: 'reserved', reservation_id: 'direct', slot: true }
+  );
+  store.appendAttempt(WS, {
+    expected_revision: store.snapshot(WS).revision,
+    attempt: {
+      attempt_id: 'other',
+      bead_id: 'UI-else',
+      status: 'failed',
+      transport: 'hub',
+      hub_phase: 'live'
+    }
+  });
+
+  store.updateAttempt(WS, {
+    attempt_id: 'other',
+    patch: { hub_phase: 'closed' }
+  });
+  const queue = createQueueStore().snapshot(WS);
+
+  expect(queue.attempts.other.hub_phase).toBe('closed');
+  expect(queue.direct_prerequisites[bead_id]).toMatchObject({
+    state: 'reserved',
+    reservation_id: 'direct',
+    slot: true
+  });
 });
 
 test('keeps the revision for an unchanged slot limit', () => {

@@ -48,10 +48,14 @@ function setup() {
     state: 'ended',
     code: 0,
     blocked: false,
-    failPlace: false
+    failPlace: false,
+    losePlace: false,
+    missingReceipt: false
   };
   /** @type {string[]} */
   const writes = [];
+  /** @type {string[]} */
+  const freeze_ids = [];
   const shared = {
     readBead: async () => bead,
     in_flight: new Set(),
@@ -62,19 +66,45 @@ function setup() {
       last_event_at: 1
     }),
     ownership: () => ({ attempts: [], interactive_sessions: {} }),
-    runHub: async () => ({
-      code: facts.code,
-      stderr: '',
-      stdout: JSON.stringify({
-        ok: true,
-        agent: 'claude',
-        session_id: SID,
-        state: facts.state,
-        cwd: root_dir,
-        control: 'resumable',
-        dialog: null
-      })
-    })
+    runHub: async (
+      /** @type {string[]} */ args,
+      /** @type {any} */ options
+    ) => {
+      if (args[0] === 'direct-prerequisite') {
+        const { mode, ...base } = JSON.parse(options.input);
+        writes.push(mode);
+        freeze_ids.push(base.request_id);
+        return {
+          code: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            ...base,
+            operation: 'cancel',
+            ok: true,
+            outcome: 'completed',
+            state:
+              mode === 'freeze'
+                ? 'frozen'
+                : mode === 'thaw'
+                  ? 'registered'
+                  : 'cancelled'
+          })
+        };
+      }
+      return {
+        code: facts.code,
+        stderr: '',
+        stdout: JSON.stringify({
+          ok: true,
+          agent: 'claude',
+          session_id: SID,
+          state: facts.state,
+          cwd: root_dir,
+          control: 'resumable',
+          dialog: null
+        })
+      };
+    }
   };
   const locks = createLockManager();
   function boot() {
@@ -93,7 +123,9 @@ function setup() {
       setReceipt: async (receipt) => {
         expect(snapshot().session_handoffs[bead_id].steps).toEqual([]);
         writes.push('receipt');
-        bead.metadata.quick_fix_review = receipt;
+        if (!facts.missingReceipt) {
+          bead.metadata.quick_fix_review = receipt;
+        }
       },
       worktree: async (input) => {
         if (input.apply) {
@@ -107,6 +139,9 @@ function setup() {
       },
       place: async (input) => {
         writes.push('place');
+        if (facts.losePlace) {
+          throw new Error('timeout');
+        }
         if (facts.failPlace) {
           return { applied: false };
         }
@@ -115,8 +150,110 @@ function setup() {
     });
     return { handoff, finish, snapshot, store };
   }
-  return { ...boot(), boot, bead, facts, writes, shared };
+  return { ...boot(), boot, bead, facts, writes, shared, freeze_ids };
 }
+
+function waitingSession() {
+  const env = setup();
+  env.bead.status = 'open';
+  env.store.registerDirectPrerequisite(
+    REQUEST.root_dir,
+    env.snapshot().revision,
+    {
+      bead_id: REQUEST.bead_id,
+      round: 1,
+      request_id: 'original',
+      agent: 'claude',
+      original_session_id: SID,
+      evidence: { path: '/private/record', sha256: '1'.repeat(64) },
+      prerequisites: [
+        { bead_id: 'UI-2', root_dir: REQUEST.root_dir, effect: 'closed' }
+      ]
+    },
+    { lane: 'parallel', index: 0 }
+  );
+  return env;
+}
+
+test.each(/** @type {const} */ (['reserved', 'unknown', 'delivered']))(
+  'W4 refuses a manual transfer while the direct return is %s',
+  async (state) => {
+    const env = waitingSession();
+    const row = env.snapshot().direct_prerequisites[REQUEST.bead_id];
+    env.store.updateDirectPrerequisite(REQUEST.root_dir, row, {
+      state,
+      reservation_id: 'pending',
+      slot: true
+    });
+
+    const result = await env.handoff(REQUEST);
+
+    expect(result).toMatchObject({
+      applied: false,
+      reason: 'session_unverified'
+    });
+    expect(env.writes).toEqual([]);
+  }
+);
+
+test('W4 retries an interrupted manual placement under the same freeze after restart', async () => {
+  const env = waitingSession();
+  env.facts.losePlace = true;
+  await env.handoff(REQUEST);
+  const freeze =
+    env.snapshot().direct_prerequisites[REQUEST.bead_id].handoff_freeze;
+  const restarted = env.boot();
+  env.facts.losePlace = false;
+
+  const result = await restarted.handoff(REQUEST);
+
+  expect(result.applied).toBe(true);
+  expect(freeze).toBeTruthy();
+  expect(new Set(env.freeze_ids)).toEqual(new Set([freeze]));
+  expect(env.writes.filter((step) => step === 'worktree')).toHaveLength(1);
+  expect(env.writes.at(-1)).toBe('cancel');
+  expect(restarted.snapshot().direct_prerequisites[REQUEST.bead_id].state).toBe(
+    'cancelled'
+  );
+});
+
+test('W4 thaws a rejected receipt under the original freeze without leaving a handoff', async () => {
+  const env = waitingSession();
+  env.facts.missingReceipt = true;
+
+  const result = await env.handoff(REQUEST);
+
+  expect(result).toMatchObject({
+    applied: false,
+    reason: 'handoff_readback_unreviewed'
+  });
+  expect(env.writes).toEqual(['freeze', 'receipt', 'thaw']);
+  expect(new Set(env.freeze_ids).size).toBe(1);
+  expect(env.snapshot().direct_prerequisites[REQUEST.bead_id].frozen).toBe(
+    false
+  );
+  expect(env.snapshot().session_handoffs[REQUEST.bead_id]).toBeUndefined();
+});
+
+test.each(['placed', 'refused', 'unknown'])(
+  'W4 freezes before a manual transfer and reconciles %s placement',
+  async (outcome) => {
+    const env = waitingSession();
+    env.facts.failPlace = outcome === 'refused';
+    env.facts.losePlace = outcome === 'unknown';
+
+    const result = await env.handoff(REQUEST);
+    const row = env.snapshot().direct_prerequisites[REQUEST.bead_id];
+
+    expect(env.writes[0]).toBe('freeze');
+    expect(env.writes.at(-1)).toBe(
+      outcome === 'placed' ? 'cancel' : outcome === 'refused' ? 'thaw' : 'place'
+    );
+    expect(result.applied).toBe(outcome === 'placed');
+    expect(row.frozen).toBe(outcome === 'unknown');
+    expect(row.state).toBe(outcome === 'placed' ? 'cancelled' : 'waiting');
+  }
+);
 
 test('persists a direct session before the receipt and links the final seat (UI-qihr)', async () => {
   const env = setup();

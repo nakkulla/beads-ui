@@ -14,6 +14,91 @@ const AGENTS = ['claude', 'codex', 'agy'];
 const READ_TIMEOUT = 15000;
 const CACHE_MS = 60000;
 
+const CHECK_REFUSALS = new Set([
+  'evidence_invalid',
+  'approval_invalid',
+  'workspace_changed',
+  'worker_owned',
+  'bad_request',
+  'conflict'
+]);
+
+/**
+ * Keep the registration key on every hub call. A transport failure may have
+ * followed a successful submit, so it cannot be treated as a refusal.
+ *
+ * @param {RunHub} runHub
+ * @param {string} operation
+ * @param {string} root_dir
+ * @param {{bead_id:string,round:number,request_id:string}} row
+ * @param {Record<string,any>} [extra]
+ */
+export async function callPrerequisiteHub(
+  runHub,
+  operation,
+  root_dir,
+  row,
+  extra = {}
+) {
+  const { bead_id, round, request_id } = row;
+  const payload = {
+    version: 1,
+    root_dir,
+    bead_id,
+    round,
+    request_id,
+    ...extra
+  };
+  try {
+    const reply = await runHub(['direct-prerequisite', operation], {
+      input: JSON.stringify(payload),
+      timeout_ms: operation === 'resume' ? 90000 : 20000
+    });
+    if (reply.code === 124 || reply.code === 127 || reply.timed_out) {
+      return null;
+    }
+    const body = parseHubJson(reply.stdout);
+    // A check refusal can be a bare HubError without an operation envelope.
+    if (
+      operation === 'check' &&
+      body &&
+      (body.ok === false || body.outcome === 'refused') &&
+      (body.operation === undefined || body.operation === operation) &&
+      (body.version === undefined || body.version === 1) &&
+      CHECK_REFUSALS.has(body.code)
+    ) {
+      return { outcome: 'refused', code: body.code };
+    }
+    if (!body || body.operation !== operation || body.version !== 1) {
+      return null;
+    }
+    if (operation === 'check') {
+      return reply.code === 0 &&
+        body.ok === true &&
+        body.outcome === 'completed'
+        ? body
+        : null;
+    }
+    if (
+      body.root_dir !== root_dir ||
+      body.bead_id !== bead_id ||
+      body.round !== round ||
+      body.request_id !== payload.request_id
+    ) {
+      return null;
+    }
+    if (
+      body.outcome === 'completed' &&
+      (reply.code !== 0 || body.ok !== true)
+    ) {
+      return null;
+    }
+    return body;
+  } catch {
+    return null;
+  }
+}
+
 /** @param {unknown} id */
 export function validRequestId(id) {
   return typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,256}$/.test(id);

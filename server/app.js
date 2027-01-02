@@ -51,6 +51,7 @@ import {
   sessionInquiryRegisterHandler,
   sessionInquiryStateHandler,
   workerAuthoringOpeningHandler,
+  workerDirectPrerequisiteHandler,
   workerForceHandler,
   workerQueueGetHandler,
   workerQueuePlaceBundleHandler,
@@ -259,6 +260,10 @@ export function createApp(config) {
   // Read the Worker waiting lanes, and place a bead into one, from a session
   // that has no browser (UI-1gpj §3).
   app.get('/api/worker/queue', workerQueueGetHandler);
+  app.post(
+    '/api/worker/queue/direct-prerequisite',
+    workerDirectPrerequisiteHandler
+  );
   app.get('/api/worker/authoring-opening', (req, res) =>
     workerAuthoringOpeningHandler(
       req,

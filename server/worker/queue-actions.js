@@ -5,6 +5,21 @@
 import crypto from 'node:crypto';
 
 /**
+ * Keep this predicate independent of queue-store. The verification launcher
+ * also checks window ownership and must not load the session databases.
+ *
+ * @param {any} queue
+ * @param {string} bead_id
+ * @returns {import('./queue-store.js').DirectWait|undefined}
+ */
+export function activeDirectWait(queue, bead_id) {
+  const row = queue.direct_prerequisites?.[bead_id];
+  return row && row.state !== 'claimed' && row.state !== 'cancelled'
+    ? row
+    : undefined;
+}
+
+/**
  * Each key remembers the last transition, including removal. Comparing only the
  * two endpoint values would let a click outlive a cancellation and re-entry.
  *
@@ -94,6 +109,7 @@ export function actionFacts(queue) {
     'auto_merge_skips',
     'direct_merges',
     'session_handoffs',
+    'direct_prerequisites',
     'authoring_placements',
     'followup_requests',
     'followup_invalid_through',
@@ -195,6 +211,7 @@ export function targetKeys(id) {
     'auto_merge_skips',
     'intent',
     'session_handoffs',
+    'direct_prerequisites',
     'authoring_placements',
     'followup_requests',
     'followup_invalid_through',

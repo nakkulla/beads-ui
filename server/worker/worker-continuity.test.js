@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { beforeEach, describe, expect, onTestFinished, test, vi } from 'vitest';
 import contract from '../../generated/contracts/worker-continuity.json' with { type: 'json' };
 import { hubReply } from '../../test/session-hub.js';
@@ -42,6 +43,7 @@ import {
   createFailureConversationLauncher,
   createResolveSession
 } from './resolve-session.js';
+import { createScheduler } from './scheduler.js';
 import { specAuthoringEvidence } from './spec-authoring.js';
 import {
   beadTimelinePath,
@@ -58,6 +60,865 @@ const ROOT = '/workspace/repo';
 const ID = 'UI-1-attempt';
 const SID = '019f0327-4d2d-7f20-9c49-bda55c63e03c';
 const BEAD = 'UI-1';
+
+/** @param {string} [agent] */
+function directFixture(agent = 'codex') {
+  const root_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'direct-return-'));
+  onTestFinished(() => fs.rmSync(root_dir, { recursive: true, force: true }));
+  const delivery = path.join(root_dir, 'delivery');
+  fs.mkdirSync(delivery, { mode: 0o700 });
+  const file = path.join(delivery, 'v1.sqlite');
+  const db = new DatabaseSync(file);
+  fs.chmodSync(file, 0o600);
+  db.exec(
+    'CREATE TABLE direct_prerequisites(root TEXT,bead TEXT,round INTEGER,body TEXT,PRIMARY KEY(root,bead,round))'
+  );
+  onTestFinished(() => db.close());
+  const base = {
+    version: 1,
+    root_dir,
+    bead_id: BEAD,
+    round: 1,
+    request_id: 'registration'
+  };
+  const register = {
+    ...base,
+    operation: 'register',
+    evidence: { path: '/private/proof', sha256: 'a'.repeat(64) },
+    prerequisites: [{ root_dir, bead_id: 'UI-2', effect: 'closed' }]
+  };
+  const row = {
+    ...base,
+    evidence: register.evidence,
+    prerequisites: register.prerequisites,
+    original_session_id: SID,
+    session_id: SID,
+    agent,
+    worktree: root_dir,
+    original_request_id: 'approval',
+    frozen: false,
+    state: 'registered',
+    reservation_id: '',
+    origin: { opened_from: { platform: 'telegram', topic: 71 } }
+  };
+  const save = () =>
+    db
+      .prepare('INSERT OR REPLACE INTO direct_prerequisites VALUES (?,?,?,?)')
+      .run(
+        root_dir,
+        BEAD,
+        1,
+        JSON.stringify({ ...row, reservation_id: row.reservation_id || null })
+      );
+  save();
+  const issue = {
+    id: BEAD,
+    status: 'in_progress',
+    metadata: /** @type {Record<string,string>} */ ({
+      session_ref: agent + ':' + SID + '@host'
+    }),
+    dependencies: [{ id: 'UI-2', dependency_type: 'blocks' }]
+  };
+  const context = {
+    lose: false,
+    code: '',
+    now: 1000,
+    blocked: false,
+    no_status: false,
+    hold_on_reserve: false,
+    unavailable: '',
+    check_reply: /** @type {ReturnType<typeof hubReply>|null} */ (null),
+    pause_resume: /** @type {ReturnType<typeof barrier>|null} */ (null)
+  };
+  const target = {
+    id: 'UI-2',
+    status: 'closed',
+    close_reason: '',
+    metadata: { exec_receipt: '' }
+  };
+  /** @type {string[]} */
+  const reservations = [];
+  /** @type {number[]} */
+  const topics = [];
+  const tip = 'b'.repeat(40);
+  const deployment = { commit: 'd'.repeat(40) };
+  /** @param {string[]} args */
+  async function gitRun(args) {
+    const [cmd, arg, ancestor, descendant] = args;
+    let code = 0;
+    let stdout = '';
+    if (cmd === 'remote' || cmd === 'config') {
+      stdout = 'upstream';
+    }
+    if (cmd === 'rev-parse') {
+      stdout = tip;
+    }
+    if (cmd === 'show') {
+      stdout = arg.endsWith('config.toml')
+        ? '[deploy]\nscript="repo-ops/script/deploy"'
+        : '# repo-ops-deploy-effect-v1';
+    }
+    if (cmd === 'ls-tree') {
+      stdout = '100755 blob ' + 'c'.repeat(40) + '\t' + descendant;
+    }
+    if (cmd === 'merge-base') {
+      const landing = target.close_reason.slice('merged: '.length);
+      code =
+        (ancestor === landing && descendant === tip) ||
+        (ancestor === tip && descendant === tip)
+          ? 0
+          : 1;
+    }
+    return { code, stdout, stderr: '' };
+  }
+  /** @type {string[]} */
+  const calls = [];
+  const notify = vi.fn();
+  const runHub = async (
+    /** @type {string[]} */ args,
+    /** @type {any} */ options
+  ) => {
+    const op = args[1];
+    const input = JSON.parse(options.input);
+    calls.push(op);
+    if (op === 'check') {
+      return (
+        context.check_reply ??
+        hubReply({ version: 1, operation: op, outcome: 'completed' })
+      );
+    }
+    if (op === 'status' && context.no_status) {
+      throw new Error('status lost');
+    }
+    if (op === 'resume') {
+      reservations.push(input.reservation_id);
+      if (context.pause_resume) {
+        await context.pause_resume.wait;
+      }
+      expect(input).toEqual({ ...base, reservation_id: expect.any(String) });
+      row.state = context.blocked
+        ? 'blocked'
+        : context.code
+          ? 'waiting'
+          : 'delivered';
+      if (row.state === 'delivered') {
+        topics.push(row.origin.opened_from.topic);
+      }
+      row.reservation_id = input.reservation_id;
+      save();
+      if (context.lose) {
+        throw new Error('disconnected');
+      }
+    }
+    if (op === 'cancel') {
+      row.frozen = input.mode === 'freeze';
+      if (input.mode === 'cancel' && row.state !== 'claimed') {
+        row.state = 'cancelled';
+      }
+      save();
+    }
+    return hubReply({
+      ...base,
+      operation: op,
+      state: row.frozen ? 'frozen' : row.state,
+      code: context.code || null,
+      session_id: row.session_id,
+      outcome:
+        row.state === 'waiting'
+          ? 'in_progress'
+          : row.state === 'blocked'
+            ? 'refused'
+            : 'completed'
+    });
+  };
+  const boot = () => {
+    const store = createQueueStore();
+    const scheduler = createScheduler(
+      /** @type {any} */ ({
+        store,
+        runHub,
+        directLedgerDir: root_dir,
+        gitRun,
+        runDeployEffect: async () => ({
+          code: 0,
+          stdout: JSON.stringify({ effect: 1, commit: deployment.commit }),
+          stderr: ''
+        }),
+        now: () => context.now,
+        notify: { directPrerequisite: notify },
+        bd: {
+          readIssue: async (/** @type {string} */ id) => {
+            if (id === context.unavailable) {
+              throw new Error('lookup interrupted');
+            }
+            if (
+              context.hold_on_reserve &&
+              store.snapshot(root_dir).direct_prerequisites[BEAD]?.state ===
+                'reserved'
+            ) {
+              issue.metadata.awaiting_user = 'held';
+            }
+            return id === BEAD ? issue : target;
+          },
+          listDeps: async () => issue.dependencies,
+          readyBeadIds: async () => {
+            throw new Error('offline');
+          }
+        }
+      })
+    );
+    const request = (/** @type {Record<string,any>} */ p) =>
+      scheduler.directPrerequisite(root_dir, { ...base, ...p });
+    const check = () => scheduler.checkDirectPrerequisites(root_dir);
+    const snapshot = () => store.snapshot(root_dir);
+    return { scheduler, store, request, check, snapshot };
+  };
+  const env = boot();
+  const pause = async () => {
+    const reply = await env.request(register);
+    expect(reply.outcome).toBe('registered');
+    await env.check();
+    issue.status = 'open';
+    env.store.setAutoAdvance(root_dir, true);
+  };
+  const reserve = () => ({
+    operation: 'claim',
+    phase: 'reserve',
+    session_id: row.session_id,
+    reservation_id: row.reservation_id
+  });
+  return {
+    ...env,
+    boot,
+    db,
+    issue,
+    context,
+    reservations,
+    topics,
+    deployment,
+    target,
+    calls,
+    notify,
+    row,
+    save,
+    register,
+    pause,
+    reserve,
+    root_dir
+  };
+}
+
+test('W2 waits for a deployment that includes the squash commit despite an unrelated success', async () => {
+  const env = directFixture();
+  env.row.prerequisites[0].effect = 'deployed';
+  env.save();
+  env.target.close_reason = 'merged: e1d1e060dbe2614b1506b846c6252b4f5c680039';
+  env.target.metadata.exec_receipt = 'unit-01:main@' + 'a'.repeat(40);
+  await env.pause();
+
+  await env.check();
+  const before = env.snapshot().direct_prerequisites[BEAD].reasons;
+  env.deployment.commit = 'b'.repeat(40);
+  await env.scheduler.rescanWaiting(env.root_dir);
+  await env.check();
+
+  expect(before).toEqual([{ bead_id: 'UI-2', code: 'not_deployed' }]);
+  expect(env.calls.filter((op) => op === 'resume')).toHaveLength(1);
+});
+
+test('W2 lets the ordinary rescan return while the hub restores a direct conversation', async () => {
+  const env = directFixture();
+  await env.pause();
+  const gate = barrier();
+  env.context.pause_resume = gate;
+  let finished = false;
+
+  const regular = env.scheduler.rescanWaiting(env.root_dir).then(() => {
+    finished = true;
+  });
+  try {
+    await vi.waitFor(() => expect(env.reservations).toHaveLength(1));
+    expect(finished).toBe(true);
+  } finally {
+    gate.open();
+    await regular;
+    await env.check();
+  }
+});
+
+test.each(['busy', 'not_confirmed', 'mux_unavailable', 'list_failed'])(
+  'W1 preserves recovery after the hub check reports %s',
+  async (code) => {
+    const env = directFixture();
+    env.issue.status = 'open';
+    env.context.check_reply = hubReply({ code }, 1);
+
+    await env.check();
+    const first = env.snapshot().direct_prerequisites[BEAD];
+    env.context.check_reply = null;
+    const restart = env.boot();
+    await restart.check();
+
+    expect(first).toBeUndefined();
+    expect(env.calls).not.toContain('cancel');
+    expect(restart.snapshot().direct_prerequisites[BEAD]).toMatchObject({
+      round: 1,
+      recovered: true,
+      state: 'waiting'
+    });
+  }
+);
+
+test.each([
+  'evidence_invalid',
+  'approval_invalid',
+  'workspace_changed',
+  'worker_owned',
+  'bad_request',
+  'conflict'
+])('W1 refuses a definite check failure for %s', async (code) => {
+  const env = directFixture();
+  env.context.check_reply = hubReply({ code }, 1);
+
+  const result = await env.request(env.register);
+
+  expect(result.outcome).toBe('refused');
+  expect(env.snapshot().direct_prerequisites[BEAD]).toBeUndefined();
+});
+
+test.each([124, 127, 1])(
+  'W1 keeps an unreadable check result unknown after exit %i',
+  async (code) => {
+    const env = directFixture();
+    env.context.check_reply = { code, stdout: 'truncated', stderr: '' };
+
+    const result = await env.request(env.register);
+
+    expect(result.outcome).toBe('unknown');
+  }
+);
+
+test('W3 reconciles a matching hub claim after the Worker restarts before confirmation', async () => {
+  const env = directFixture();
+  await env.pause();
+  await env.check();
+  await env.request(env.reserve());
+  env.row.state = 'claimed';
+  env.save();
+  env.issue.status = 'in_progress';
+  const restarted = env.boot();
+
+  await restarted.check();
+
+  expect(restarted.snapshot().direct_prerequisites[BEAD]).toMatchObject({
+    state: 'claimed',
+    slot: false
+  });
+  expect(env.reservations).toHaveLength(1);
+});
+
+test('W3 yields a stalled claim slot once and still accepts its later confirmation', async () => {
+  const env = directFixture();
+  await env.pause();
+  await env.check();
+  await env.request(env.reserve());
+  env.row.state = 'claiming';
+  env.save();
+  const restarted = env.boot();
+
+  env.context.now += 600000;
+  await restarted.check();
+  await restarted.check();
+  const pending = restarted.snapshot().direct_prerequisites[BEAD];
+  env.issue.status = 'in_progress';
+  const result = await restarted.request({
+    ...env.reserve(),
+    phase: 'confirm',
+    readback: { status: 'in_progress', session_id: SID }
+  });
+
+  expect(pending).toMatchObject({ state: 'claiming', slot: false });
+  expect(env.notify).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ code: 'claim_pending' })
+  );
+  expect(result.outcome).toBe('claimed');
+});
+
+test('W3 retires a pending cancellation when the hub has already consumed the claim', async () => {
+  const env = directFixture();
+  await env.pause();
+  await env.check();
+  env.row.state = 'claimed';
+  env.save();
+
+  await env.request({ operation: 'cancel', mode: 'cancel' });
+  await env.check();
+
+  expect(env.snapshot().direct_prerequisites[BEAD]).toMatchObject({
+    state: 'cancelled',
+    hub_cancel_pending: false
+  });
+  expect(env.calls.filter((op) => op === 'cancel')).toHaveLength(1);
+});
+
+test.each(['reserved', 'unknown'])(
+  'W3 restores an unapplied %s reservation with its original identifier',
+  async (state) => {
+    const env = directFixture();
+    await env.pause();
+    env.store.updateDirectPrerequisite(
+      env.root_dir,
+      env.snapshot().direct_prerequisites[BEAD],
+      {
+        state: state === 'reserved' ? 'reserved' : 'unknown',
+        reservation_id: 'saved-seat',
+        slot: true,
+        sent_at: env.context.now
+      }
+    );
+    const restarted = env.boot();
+    restarted.store.setAutoAdvance(env.root_dir, true);
+
+    env.target.status = 'open';
+    await restarted.check();
+    const waiting = restarted.snapshot().direct_prerequisites[BEAD];
+    env.target.status = 'closed';
+    await Promise.all([restarted.check(), restarted.check()]);
+
+    expect(waiting).toMatchObject({
+      state: 'waiting',
+      reservation_id: 'saved-seat',
+      slot: false
+    });
+    expect(env.reservations).toEqual(['saved-seat']);
+    expect(restarted.snapshot().direct_prerequisites[BEAD].state).toBe(
+      'delivered'
+    );
+  }
+);
+
+test.each([BEAD, 'UI-2'])(
+  'W2 waits five continuous minutes before reporting a failed lookup of %s',
+  async (id) => {
+    const env = directFixture();
+    await env.pause();
+    env.target.status = 'open';
+    env.context.unavailable = id;
+
+    await env.check();
+    env.context.now += 299999;
+    await env.check();
+    const early = env.snapshot().direct_prerequisites[BEAD];
+    const count = env.notify.mock.calls.length;
+    env.context.unavailable = '';
+    await env.check();
+    env.context.unavailable = id;
+    env.context.now += 2;
+    await env.check();
+    const reset = env.snapshot().direct_prerequisites[BEAD];
+    const restart = env.boot();
+    env.context.now += 300000;
+    await restart.check();
+    await restart.check();
+
+    expect(early.state).toBe('waiting');
+    expect(count).toBe(0);
+    expect(reset.state).toBe('waiting');
+    expect(restart.snapshot().direct_prerequisites[BEAD].state).toBe(
+      'attention'
+    );
+    expect(env.notify).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ code: 'lookup_failed' })
+    );
+  }
+);
+
+test.each([
+  ['approval_invalid', 'approval_invalid'],
+  ['workspace_changed', 'workspace_changed'],
+  ['private-detail', 'hub_blocked']
+])(
+  'W4 publishes only the contract reason for a blocked %s return',
+  async (code, expected) => {
+    const env = directFixture();
+    await env.pause();
+    env.context.blocked = true;
+    env.context.code = code;
+
+    await env.check();
+
+    expect(env.snapshot().direct_prerequisites[BEAD].reasons).toEqual([
+      { bead_id: BEAD, code: expected }
+    ]);
+    expect(env.notify).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ code: expected })
+    );
+  }
+);
+
+test('W3 keeps the first delivery deadline across a refused claim and a status read', async () => {
+  const env = directFixture();
+  await env.pause();
+  await env.check();
+  const delivered_at = env.context.now;
+  env.target.status = 'open';
+  await env.request(env.reserve());
+
+  env.context.now += 590000;
+  await env.check();
+  env.context.now += 10000;
+  await env.check();
+
+  expect(env.calls).toContain('status');
+  expect(env.snapshot().direct_prerequisites[BEAD]).toMatchObject({
+    state: 'delivered',
+    delivered_at,
+    slot: false
+  });
+  expect(env.notify).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ code: 'claim_pending' })
+  );
+});
+
+test('W1 isolates a malformed ledger row without treating its issue as missing', async () => {
+  const env = directFixture();
+  env.db
+    .prepare('INSERT INTO direct_prerequisites VALUES (?,?,?,?)')
+    .run(env.root_dir, 'UI-other', 1, '{');
+  env.issue.status = 'open';
+
+  const invalid = await env.request({
+    operation: 'status',
+    bead_id: 'UI-other'
+  });
+  const absent = await env.request({
+    operation: 'status',
+    bead_id: 'UI-absent'
+  });
+  await env.check();
+
+  expect(invalid.outcome).toBe('unknown');
+  expect(absent.outcome).toBe('missing');
+  expect(env.snapshot().direct_prerequisites[BEAD]).toMatchObject({
+    state: 'waiting',
+    recovered: true
+  });
+});
+
+test('W2 respects a runner outage while ignoring unrelated account usage limits', async () => {
+  const env = directFixture();
+  await env.pause();
+  const holds = env.store.providerHolds;
+  const outage = holds.enter({
+    runner: 'codex',
+    origin: env.root_dir,
+    target: { kind: 'outage', model: 'test', account: null }
+  });
+  holds.enter({
+    runner: 'codex',
+    origin: env.root_dir,
+    target: { kind: 'usage_limit', model: 'test', account: 'another' }
+  });
+  holds.enter({
+    runner: 'claude',
+    origin: env.root_dir,
+    target: { kind: 'outage', model: 'test', account: null }
+  });
+  env.target.status = 'open';
+
+  await env.check();
+  const reasons = env.snapshot().direct_prerequisites[BEAD].reasons;
+  env.target.status = 'closed';
+  await env.check();
+  const during = env.reservations.length;
+  holds.remove(String(outage?.target_id));
+  await env.check();
+
+  expect(reasons).toEqual([{ bead_id: 'UI-2', code: 'not_closed' }]);
+  expect(during).toBe(0);
+  expect(env.reservations).toHaveLength(1);
+});
+
+test('W3 yields a full slot and waits for a free one without consuming a Worker attempt', async () => {
+  const env = directFixture();
+  await env.pause();
+  env.store.setSlots(env.root_dir, {
+    slots: 1,
+    expected_revision: env.snapshot().revision
+  });
+  env.store.appendAttempt(env.root_dir, {
+    expected_revision: env.snapshot().revision,
+    attempt: {
+      attempt_id: 'busy',
+      bead_id: 'UI-3',
+      status: 'running',
+      transport: 'hub',
+      hub_phase: 'live',
+      continuity: { slot: true, phase: 'work' }
+    }
+  });
+
+  await env.check();
+  const queued = env.snapshot().direct_prerequisites[BEAD];
+  env.store.updateAttempt(env.root_dir, {
+    attempt_id: 'busy',
+    patch: { status: 'done', hub_phase: 'closed' }
+  });
+  await env.check();
+
+  expect(queued.reservation_id).toBeNull();
+  expect(env.calls.filter((op) => op === 'resume')).toHaveLength(1);
+  expect(Object.keys(env.snapshot().attempts)).toEqual(['busy']);
+});
+
+test('W3 asks only for status when a lost reply persists beyond the slot timeout', async () => {
+  const env = directFixture();
+  await env.pause();
+  env.context.lose = true;
+  env.context.no_status = true;
+  await env.check();
+  const restart = env.boot();
+  env.context.now += 600001;
+
+  await restart.check();
+  await restart.check();
+
+  expect(restart.snapshot().direct_prerequisites[BEAD]).toMatchObject({
+    state: 'unknown',
+    slot: false
+  });
+  expect(env.notify).toHaveBeenCalledTimes(1);
+  expect(env.reservations).toHaveLength(1);
+});
+
+test('C2 waits for the original relay to reconnect and keeps its reservation through a draft', async () => {
+  const env = directFixture();
+  await env.pause();
+  env.context.code = 'relay_unconfirmed';
+  await env.check();
+  const waiting = env.snapshot().direct_prerequisites[BEAD];
+
+  env.context.code = 'user_typing';
+  await env.check();
+  env.context.code = '';
+  await env.check();
+
+  expect(waiting.slot).toBe(false);
+  expect(new Set(env.reservations)).toEqual(new Set([waiting.reservation_id]));
+  expect(env.topics).toEqual([71]);
+});
+
+test('W3 refuses an automatic wake when another session takes over', async () => {
+  const env = directFixture();
+  await env.pause();
+  env.issue.metadata.session_ref += '; codex:someone-else@host';
+
+  await env.check();
+
+  expect(env.calls).not.toContain('resume');
+  expect(env.row.state).toBe('cancelled');
+});
+
+test('W1 keeps a freeze through restart and refuses a different thaw key', async () => {
+  const env = directFixture();
+  await env.pause();
+  await env.request({ operation: 'cancel', mode: 'freeze' });
+  const restart = env.boot();
+  restart.store.setAutoAdvance(env.root_dir, true);
+
+  const foreign = await restart.request({
+    operation: 'cancel',
+    mode: 'thaw',
+    request_id: 'another'
+  });
+  await restart.check();
+  const thawed = await restart.request({ operation: 'cancel', mode: 'thaw' });
+
+  expect(env.calls).not.toContain('resume');
+  expect(foreign.outcome).toBe('conflict');
+  expect(thawed.outcome).toBe('thawed');
+});
+
+test('W1 rejects a late registration after cancellation won the first write', async () => {
+  const env = directFixture();
+
+  const cancelled = await env.request({ operation: 'cancel', mode: 'cancel' });
+  const restart = env.boot();
+  const late = await restart.request(env.register);
+
+  expect(cancelled.outcome).toBe('cancelled');
+  expect(late.outcome).toBe('refused');
+  expect(restart.snapshot().queue).toEqual([]);
+});
+
+test('W3 blocks delivery when a hold lands after reservation', async () => {
+  const env = directFixture();
+  await env.pause();
+  env.context.hold_on_reserve = true;
+
+  await env.check();
+
+  expect(env.calls).not.toContain('resume');
+  expect(env.row.state).toBe('cancelled');
+});
+
+test('W1 replays registration across restart and hides a mismatched request', async () => {
+  const env = directFixture();
+  await env.pause();
+  const restarted = env.boot();
+
+  const replay = await restarted.request(env.register);
+  const stale = await restarted.request({
+    operation: 'status',
+    request_id: 'other'
+  });
+
+  expect(replay.outcome).toBe('existing');
+  expect(stale.outcome).toBe('conflict');
+  expect(stale).not.toHaveProperty('position');
+  expect(stale).not.toHaveProperty('state');
+  expect(
+    restarted.snapshot().queue.length +
+      restarted.snapshot().serial_lanes.flatMap((l) => l.entries).length
+  ).toBe(1);
+});
+
+test.each(['claude', 'codex', 'agy'])(
+  'C1/C2 reconciles one %s delivery with a private relay origin across restart',
+  async (agent) => {
+    const env = directFixture(agent);
+    await env.pause();
+    env.context.lose = true;
+    const git = (/** @type {string[]} */ args) =>
+      execFileSync('git', args, {
+        cwd: env.root_dir,
+        env: {
+          ...process.env,
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_CONFIG_SYSTEM: '/dev/null'
+        }
+      });
+    git(['init', '-q']);
+    const files = Array.from({ length: 14 }, (_, i) => 'file-' + i);
+    for (const file of files) {
+      fs.writeFileSync(path.join(env.root_dir, file), 'index-' + file);
+    }
+    git(['add', '--', ...files]);
+    for (const file of files) {
+      fs.appendFileSync(path.join(env.root_dir, file), 'changed');
+    }
+    files.push('unfinished');
+    fs.writeFileSync(path.join(env.root_dir, 'unfinished'), 'uncommitted');
+    const contents = () => [
+      git(['ls-files', '--stage']),
+      ...files.map((file) => fs.readFileSync(path.join(env.root_dir, file)))
+    ];
+    const before = contents();
+
+    await Promise.all([env.check(), env.check()]);
+    const restart = env.boot();
+    await restart.check();
+    const status = await restart.request({ operation: 'status' });
+
+    expect(env.calls.filter((op) => op === 'resume')).toHaveLength(1);
+    expect(env.calls).toContain('status');
+    expect(status.state).toBe('delivered');
+    expect(JSON.stringify(status)).not.toContain(SID);
+    expect(contents()).toEqual(before);
+    expect(env.topics).toEqual([71]);
+    expect(restart.snapshot().attempts).toEqual({});
+  }
+);
+
+test('W3 refuses a delivered reservation after a user hold and never revives it', async () => {
+  const env = directFixture();
+  await env.pause();
+  await env.check();
+  env.issue.metadata.awaiting_user = 'answer';
+
+  const result = await env.request(env.reserve());
+  delete env.issue.metadata.awaiting_user;
+  await env.check();
+
+  expect(result.outcome).toBe('refused');
+  expect(env.snapshot().direct_prerequisites[BEAD].state).toBe('cancelled');
+  expect(env.row.state).toBe('cancelled');
+  expect(env.calls.filter((op) => op === 'resume')).toHaveLength(1);
+});
+
+test('W3 holds the serial lane after a replacement confirms a lost claim write', async () => {
+  const env = directFixture();
+  await env.pause();
+  env.store.place(env.root_dir, {
+    bead_id: BEAD,
+    lane: 's1',
+    expected_revision: env.snapshot().revision
+  });
+  env.row.session_id = '019f0327-4d2d-7f20-9c49-bda55c63e03d';
+  await env.check();
+  const claim = env.reserve();
+  expect((await env.request(claim)).outcome).toBe('claiming');
+  env.row.state = 'claiming';
+  env.save();
+  env.issue.status = 'in_progress';
+  env.issue.metadata.session_ref += '; codex:' + env.row.session_id + '@host';
+  const confirm = {
+    ...claim,
+    phase: 'confirm',
+    readback: { status: 'in_progress', session_id: env.row.session_id }
+  };
+
+  await env.request(confirm);
+  const restart = env.boot();
+  const result = await restart.request(confirm);
+
+  expect(result.outcome).toBe('claimed');
+  expect(restart.snapshot().serial_lanes[0].entries).toEqual([]);
+  expect(restart.snapshot().direct_prerequisites[BEAD].held_lane).toBe('s1');
+  expect(
+    (await restart.request({ ...claim, session_id: SID })).outcome
+  ).not.toBe('claiming');
+});
+
+test('W3 cancels a pulled seat before an outstanding resume can take it', async () => {
+  const env = directFixture();
+  await env.pause();
+  const pending = env.check();
+
+  env.store.remove(env.root_dir, {
+    bead_id: BEAD,
+    expected_revision: env.snapshot().revision
+  });
+  await pending;
+  await env.check();
+
+  expect(env.calls).not.toContain('resume');
+  expect(env.row.state).toBe('cancelled');
+});
+
+test('W4 persists a single attention notice across blocked recovery and restart', async () => {
+  const env = directFixture();
+  await env.pause();
+  env.context.blocked = true;
+  env.context.code = 'workspace_changed';
+
+  await env.check();
+  await env.boot().check();
+
+  expect(env.notify).toHaveBeenCalledTimes(1);
+  expect(env.calls.filter((op) => op === 'resume')).toHaveLength(1);
+});
+
+test('W2 repairs a missing open seat without waking an auto-disabled queue', async () => {
+  const env = directFixture();
+  env.issue.status = 'open';
+
+  await env.check();
+  await env.boot().check();
+
+  expect(env.snapshot().direct_prerequisites[BEAD].recovered).toBe(true);
+  expect(env.calls).not.toContain('resume');
+});
 test.each(['claude', 'codex', 'agy'])(
   'W4/W5 negotiates local restored closes for %s independently of Worker continuity',
   async (agent) => {

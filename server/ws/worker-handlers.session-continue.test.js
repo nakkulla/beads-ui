@@ -11,6 +11,30 @@ const SID = '0b8e2f7a-1111-4222-8333-444455556666';
 const ROOT = '/repo';
 const BEAD = 'UI-1';
 const CWD = ROOT + '/.worktrees/' + BEAD;
+
+test('W4 selects only the original open wait without submitting a finish', async () => {
+  const record = {
+    agent: 'codex',
+    original_session_id: SID,
+    state: 'waiting',
+    round: 1
+  };
+  const env = setup('codex', {
+    queue: {
+      queue: [{ bead_id: BEAD }],
+      direct_prerequisites: { [BEAD]: record }
+    }
+  });
+  env.bead.status = 'open';
+
+  const result = await env.resume(env.request);
+  const denied = await env.finish(env.request);
+
+  expect(result.outcome).toBe('completed');
+  expect(denied.outcome).toBe('refused');
+  expect(env.actions()).toHaveLength(1);
+  expect(record.state).toBe('waiting');
+});
 const DIRECT = {
   version: 1,
   operations: ['continue', 'finish', 'status'],

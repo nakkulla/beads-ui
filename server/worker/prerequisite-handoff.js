@@ -47,7 +47,7 @@ export function hasDeferReason(value) {
  * @param {unknown} rows
  * @param {string} from
  */
-function relations(rows, from) {
+export function relations(rows, from) {
   if (!Array.isArray(rows)) {
     throw new Error('관계 목록 미확인');
   }
@@ -78,7 +78,7 @@ function relations(rows, from) {
  * @param {string} id
  * @param {boolean} [external]
  */
-async function targetFacts(
+export async function targetFacts(
   bd,
   workspace,
   root,
@@ -105,6 +105,7 @@ async function targetFacts(
   }
   return {
     owner_root: workspace,
+    metadata: issue.metadata,
     status: issue.status,
     dependencies: issue.dependencies,
     close_reason: issue.close_reason,
@@ -483,6 +484,31 @@ export function prerequisiteBlock(requests, attempts) {
 }
 
 /**
+ * @param {{status:string,close_reason?:unknown}} facts
+ * @param {boolean} conditioned
+ * @param {boolean} [successor]
+ */
+export function prerequisiteCompleted(facts, conditioned, successor = false) {
+  if (
+    facts.status !== 'closed' ||
+    (facts.close_reason != null && typeof facts.close_reason !== 'string')
+  ) {
+    return false;
+  }
+  const reason = facts.close_reason?.trim() ?? '';
+  return !(
+    (!reason && successor) ||
+    reason.startsWith('refuted:') ||
+    (/^no-delta\b/iu.test(reason) &&
+      (conditioned || noChangeCloseKind(facts.close_reason) !== 'no_delta')) ||
+    reason.startsWith('duplicate of ') ||
+    /^(?:취소|폐기|철회|cancel(?:l)?ed|wontfix|abandoned)(?:$|[\s:])/iu.test(
+      reason
+    )
+  );
+}
+
+/**
  * Judge the return by the prerequisites that block the work now. One that
  * replaced a requested prerequisite answers for its completion condition, and
  * an ID left only in the records is dropped with a warning.
@@ -568,15 +594,10 @@ export async function verifyPrerequisites(
       const facts = await targetFacts(deps.bd, workspace, root, id, external);
       const reason = facts.close_reason?.trim() ?? '';
       if (
-        facts.status !== 'closed' ||
-        (!reason && successors.includes(id)) ||
-        reason.startsWith('refuted:') ||
-        (/^no-delta\b/iu.test(reason) &&
-          (conditioned.has(id) ||
-            noChangeCloseKind(facts.close_reason) !== 'no_delta')) ||
-        reason.startsWith('duplicate of ') ||
-        /^(?:취소|폐기|철회|cancel(?:l)?ed|wontfix|abandoned)(?:$|[\s:])/iu.test(
-          reason
+        !prerequisiteCompleted(
+          facts,
+          conditioned.has(id),
+          successors.includes(id)
         )
       ) {
         return { ok: false, reason: `${id} · 완료 사유 미확인` };

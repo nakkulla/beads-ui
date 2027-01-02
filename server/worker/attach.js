@@ -70,6 +70,7 @@ import {
   requestWorkspaceSnapshot
 } from '../workspace-snapshot-runtime.js';
 import { overlayExternalPrWait } from '../ws/external-pr-overlay.js';
+import { runSessionHub } from '../ws/worker-handlers.session-finish.js';
 import { createAccountCatalog } from './account-catalog.js';
 import { validateAdmission } from './admission.js';
 import { agyActiveAccount, confirmAgyModel } from './agy-active-account.js';
@@ -137,6 +138,7 @@ import { createProcessController } from './process-controller.js';
 import { checkProtectedPaths } from './protected-paths.js';
 import { createProviderHealth } from './provider-health.js';
 import { emitQueueChanged, onQueueChanged } from './queue-events.js';
+import { activeDirectWait } from './queue-store.js';
 import { createQuickfixLanding } from './quickfix-landing.js';
 import {
   RECEIPT_METADATA_KEYS,
@@ -1749,6 +1751,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
   let providerHealth = null;
 
   const scheduler = createScheduler({
+    runHub: runSessionHub,
     workerDelivery,
     getResultConfig: getConfig,
     async recoverSubmittedPlacements(workspace) {
@@ -2210,6 +2213,9 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       void workerDelivery
         .refresh()
         .catch(() => log('Worker delivery status unavailable'));
+      void scheduler
+        .checkDirectPrerequisites(ws_key)
+        .catch(() => log('direct prerequisite scan unavailable'));
       Promise.resolve(scheduler.reconcile(ws_key)).catch((err) => {
         log('reconcile pass failed for %s: %o', ws_key, err);
       });
@@ -3013,6 +3019,19 @@ export function createWorkerAttachment(workspace_root, options = {}) {
         return false;
       }
       const prefix = cachedIssuePrefixFor(root);
+      for (const id of Object.keys(queue.direct_prerequisites || {})) {
+        const row = activeDirectWait(queue, id);
+        if (
+          row &&
+          (row.prerequisites.some((need) => need.root_dir === root) ||
+            row.reasons.some(
+              (reason) =>
+                prefix === null || reason.bead_id.startsWith(prefix + '-')
+            ))
+        ) {
+          return true;
+        }
+      }
       for (const attempt of Object.values(queue.attempts || {})) {
         const record = /** @type {any} */ (attempt);
         if (
@@ -5553,6 +5572,19 @@ function forceEntryOf(key) {
   };
   FORCE_HANDLERS.set(key, entry);
   return entry;
+}
+
+/** @param {string} root
+ * @param {Record<string,any>} body */
+export async function workerDirectPrerequisite(root, body) {
+  const key = keyFor(root);
+  return ATTACHMENTS.get(key)?.scheduler.directPrerequisite?.(key, body);
+}
+
+/** @param {string} root */
+export async function checkWorkerDirectPrerequisites(root) {
+  const key = keyFor(root);
+  await ATTACHMENTS.get(key)?.scheduler.checkDirectPrerequisites?.(key);
 }
 
 /** @param {string} key */

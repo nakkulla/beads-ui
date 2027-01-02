@@ -253,11 +253,13 @@ import {
   COMPLETION_RETRY_MAX,
   MANUAL_MERGE_CONTINUATION,
   TERMINAL_ATTEMPT_STATUSES,
+  activeDirectWait,
   beadHoldsHandoffReservation,
   isDirectMergePin,
   laneHoldFacts,
   mergeRequestAlive,
-  orderLaneByBlocks
+  orderLaneByBlocks,
+  publicDirectPrerequisites
 } from '../worker/queue-store.js';
 import { summarizeReceiptCheck } from '../worker/receipt-check.js';
 import {
@@ -5297,6 +5299,7 @@ export function decorateQueue(
     public_queue.show_bead_origin = false;
   }
   delete public_queue.repo_resolutions;
+  public_queue.direct_prerequisites = publicDirectPrerequisites(source);
   const launch_feedback = workerLaunchFeedback(workspace_key, raw_queue);
   if (launch_feedback) {
     public_queue.launch_feedback = launch_feedback;
@@ -8678,7 +8681,9 @@ export async function handleWorkerQueueStartNow(ws, req) {
   let force = null;
   /** @type {string|undefined} */
   let reason = waiting ? undefined : 'not_waiting';
-  if (waiting) {
+  if (activeDirectWait(snapshot, p.bead_id)) {
+    reason = 'session_owned';
+  } else if (waiting) {
     const feedback_id = launchFeedbackId(p.feedback_id);
     requestStartNow(key, p.bead_id, Date.now());
     try {
@@ -13183,6 +13188,7 @@ function sessionDependencies(ws) {
       return {
         ...queue,
         session_handoffs: raw.session_handoffs,
+        direct_prerequisites: raw.direct_prerequisites,
         session_ownership: sessionOwnershipFor(root_dir, queue)
       };
     },

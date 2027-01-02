@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { ATTEMPT_PANE_MARKER, hubWindowPending } from './hub-attempt.js';
 import { isImplementationSource } from './implementation-attempt.js';
+import { activeDirectWait } from './queue-store.js';
 import { isSafeSessionId } from './session-ref.js';
 import {
   INQUIRY_PANE_MARKER,
@@ -109,6 +110,7 @@ export function attemptReturnKind(workspace, queue, attempt) {
       attempt.cause_detail?.agy_review?.state
     ) ||
     attempt.conflict_resolution ||
+    activeDirectWait(queue, bead_id) ||
     queue.session_handoffs?.[bead_id] ||
     queue.auto_resume_pending?.some(
       (/** @type {any} */ row) => row.attempt_id === attempt_id
