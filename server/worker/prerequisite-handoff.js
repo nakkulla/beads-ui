@@ -492,6 +492,7 @@ export function prerequisiteBlock(requests, attempts) {
  * @param {string} root
  * @param {PrerequisiteRequest[]} requests
  * @param {string[]} waited - Every prerequisite recorded when the wait began.
+ * @param {boolean} [restored] - A new blocker changes the authority to close a restored conversation.
  * @returns {Promise<{ok:true,block:string,requests:PrerequisiteRequest[],dropped:string[]}|{ok:false,reason:string}>}
  */
 export async function verifyPrerequisites(
@@ -499,7 +500,8 @@ export async function verifyPrerequisites(
   workspace,
   root,
   requests,
-  waited
+  waited,
+  restored = false
 ) {
   let target = root;
   try {
@@ -535,6 +537,12 @@ export async function verifyPrerequisites(
       )
     );
     const recorded = new Set(waited);
+    if (
+      restored &&
+      [...required].some((id) => !asked.has(id) && !recorded.has(id))
+    ) {
+      return { ok: false, reason: '선행 관계 변경' };
+    }
     const dropped = [...new Set([...asked, ...recorded])].filter(
       (id) => !required.has(id)
     );

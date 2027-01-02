@@ -53,10 +53,10 @@ import {
 } from '../../utils/exec-settings-chip.js';
 import { resolveExecutionSettings } from '../../utils/execution-defaults.js';
 import {
-  RESTORED_WINDOW_SENTENCE,
   RESUME_REFUSALS,
   isRunnerMismatchFailure,
-  priorWindowDelayLines
+  priorWindowDelayLines,
+  restoredWindowSentence
 } from '../../utils/failure-sentences.js';
 import {
   quickfixDeployProgress,
@@ -1364,7 +1364,7 @@ function failureProjection(a, ctx) {
       : {}),
     summary:
       a.restored_window === 'blocked'
-        ? RESTORED_WINDOW_SENTENCE
+        ? restoredWindowSentence(a.restored_window_reason)
         : cause_detail && typeof cause_detail.summary === 'string'
           ? cause_detail.summary
           : null,
@@ -4373,8 +4373,10 @@ export function buildLanes(workspaces, workspaces_state, options) {
                   kind:
                     live.run_state === 'retry_wait' ? 'retry_wait' : 'recovery',
                   subject: { root_dir, bead_id },
-                  headline: RESTORED_WINDOW_SENTENCE,
-                  release: '복원된 창이 닫히면 다시 확인합니다.',
+                  headline: restoredWindowSentence(
+                    attempt.restored_window_reason
+                  ),
+                  release: '창과 실행 상태를 다시 확인합니다.',
                   verdict: 'action_required',
                   actions: [],
                   targets: [],
@@ -4772,7 +4774,11 @@ export function buildLanes(workspaces, workspaces_state, options) {
         // 출발 전까지 대기 행도 같은 칩을 단다 (D8) — 출발이 새 attempt를 만들면
         // 서버가 항목을 지운다.
         ...withdrawnFields(withdrawn_beads, bead_id),
-        reason: admissionBadge(admission, bead_id, now),
+        reason: last_impl_by_bead.get(bead_id)?.restored_window_reason
+          ? restoredWindowSentence(
+              last_impl_by_bead.get(bead_id)?.restored_window_reason
+            )
+          : admissionBadge(admission, bead_id, now),
         ...(admission[bead_id]?.stale === true
           ? { rereview_required: true }
           : {}),

@@ -2285,6 +2285,21 @@ test('identifies a restored window and asks for its closure', async () => {
   );
 });
 
+test('W4 preserves unsent input and excludes private details from the restored window notice', async () => {
+  const spawn = makeFakeSpawn();
+  const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+
+  await notifier.restoredWindow({
+    bead_id: 'UI-1',
+    pane_id: 'wX:pC1',
+    reason: 'user_typing'
+  });
+
+  expect(messageOf(spawn.last())).toMatch(
+    /UI-1[\s\S]*wX:pC1[\s\S]*작성 중[\s\S]*보관/
+  );
+});
+
 test('identifies a lost hub connection by issue, reason and window', async () => {
   const spawn = makeFakeSpawn();
   const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });

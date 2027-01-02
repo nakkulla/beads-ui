@@ -81,6 +81,7 @@ const ACTIVE_FIELDS = [
   'session_unconfirmed',
   'hub_unconfirmed',
   'restored_window',
+  'restored_window_reason',
   'result_unconfirmed_notified',
   'verify_repair',
   'pr_url',

@@ -379,6 +379,11 @@ import {
   repoOperationIdOf
 } from './resolve-session.js';
 import {
+  checkRestoredWindow,
+  hasRestoredWindow,
+  restoredCandidates
+} from './restored-window.js';
+import {
   RESULT_DEFER_TEXT,
   looksLikeResultLine,
   resultRecordEnv,
@@ -1515,7 +1520,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  *   leafLimitQuestion?: (i: any) => void,
  *   resultUnconfirmed?: (i: any) => void,
  *   hubUnconfirmed?: (i: {bead_id:string, pane_id:string, reason:string}) => void,
- *   restoredWindow?: (i: {bead_id:string, pane_id:string}) => void,
+ *   restoredWindow?: (i: {bead_id:string, pane_id:string,reason?:string}) => void,
  *   startupWait?: (i: any) => void,
  *   priorWindowDelay?: (i: { bead_id: string, repo: string, window: import('./queue-store.js').PriorWindowAdmission }) => void,
  *   startupAutoAdvance?: (i: any) => void,
@@ -6850,11 +6855,17 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {string} bead_id
+   * @param {boolean} [restored] - The next observation wakes a restored
+   * window. An immediate rescan would retry the same held pane in this drain.
    */
-  function waitForPriorWindow(workspace, bead_id) {
+  function waitForPriorWindow(workspace, bead_id, restored = false) {
+    // Off-lane retries have no admission row to carry this refusal.
+    noteRetrySkip(bead_id, PRIOR_WINDOW_ACTIVE);
     if (waitingEntryOf(deps.store.snapshot(workspace), bead_id)) {
       recordSkipReason(workspace, bead_id, PRIOR_WINDOW_ACTIVE);
-      requestRescan();
+      if (!restored) {
+        requestRescan();
+      }
     }
     claimed.delete(bead_id);
   }
@@ -25711,6 +25722,17 @@ export function createScheduler(deps) {
     );
   }
 
+  function bootTime() {
+    try {
+      const uptime = os.uptime();
+      return Number.isFinite(uptime) && uptime > 0
+        ? now() - uptime * 1000
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * A PID and a group number can both be reused after boot. Allow for
    * whole-second process timestamps and small clock adjustments at boot.
@@ -25718,17 +25740,12 @@ export function createScheduler(deps) {
    * @param {number} started_at
    */
   function predatesBoot(started_at) {
-    try {
-      const uptime = os.uptime();
-      return (
-        started_at > 0 &&
-        Number.isFinite(uptime) &&
-        uptime > 0 &&
-        started_at + PID_START_TOLERANCE_MS < now() - uptime * 1000
-      );
-    } catch {
-      return false;
-    }
+    const boot = bootTime();
+    return (
+      boot !== null &&
+      started_at > 0 &&
+      started_at + PID_START_TOLERANCE_MS < boot
+    );
   }
 
   /**
@@ -26091,8 +26108,8 @@ export function createScheduler(deps) {
       !exit_receipt &&
       (exit.restored === true || predatesBoot(owner.bootstrap_started_at))
     ) {
-      // A restored pane has no bootstrap to release. The Worker has no
-      // authority to reclaim the conversation now running behind its marker.
+      // A restored pane has no bootstrap to release. Settle the attempt
+      // independently of any later close through the local extension.
       if (
         !matchesHubBootstrap(exit, owner) ||
         originalHubProcessHold(owner) !== null
@@ -26227,60 +26244,441 @@ export function createScheduler(deps) {
     return { ok: result.ok, reason: result.reason };
   }
 
+  /** @type {Set<string>} */
+  const checking_restored = new Set();
+
   /**
-   * Only reopening the conversation waits. A failed listing cannot prove that
-   * the old marker disappeared, and must not reset an earlier notification.
+   * A finished issue can still have its original retry_wait record. Settle
+   * only that record's rung, even if its deadline has not arrived yet.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   */
+  async function settleClosedRestoredRetry(workspace, attempt) {
+    const { bead_id, attempt_id } = attempt;
+    /** @type {import('./queue-store.js').Queue} */
+    const before = deps.store.snapshot(workspace);
+    const lineage = before.lineages.find((item) => item.bead_id === bead_id);
+    if (!lineage && attempt.retry?.next_at == null) {
+      return;
+    }
+    if (
+      windowHeld(attempt) ||
+      claimed.has(bead_id) ||
+      latestImplementationAttempt(before, bead_id)?.attempt_id !== attempt_id ||
+      (lineage &&
+        attempt.retry &&
+        (lineage.attempts !== attempt.retry.attempts ||
+          lineage.origin_attempt_id !==
+            (attempt.retry.origin_attempt_id ?? attempt_id)))
+    ) {
+      return;
+    }
+    const issue = await deps.bd.readIssue?.(bead_id);
+    if (issue?.id !== bead_id || issue.status !== 'closed') {
+      return;
+    }
+    const snap = await deps.bd.snapshotBead(bead_id);
+    /** @type {import('./queue-store.js').Queue} */
+    const q = deps.store.snapshot(workspace);
+    const source = latestImplementationAttempt(q, bead_id);
+    if (
+      snap.status !== 'closed' ||
+      snap.repo !== attempt.repo ||
+      source?.attempt_id !== attempt_id ||
+      source.status !== 'retry_wait' ||
+      source.withdrawn ||
+      source.control ||
+      windowHeld(source) ||
+      activeBeadIdsFrom(q).has(bead_id) ||
+      q.session_handoffs[bead_id] ||
+      !isDeepStrictEqual(
+        q.lineages.find((item) => item.bead_id === bead_id),
+        lineage
+      )
+    ) {
+      return;
+    }
+    settleRefusedRetry(workspace, bead_id, 'not_ready:closed', now());
+    dequeueIfClosed(workspace, bead_id, snap);
+    notifyChanged(workspace);
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {import('./tmux-launcher.js').PaneRow[]|null} rows
+   * @param {import('./queue-store.js').Queue} before
+   */
+  async function reconcileRestoredWindows(workspace, rows, before) {
+    let retry = false;
+    let resume = false;
+    let waiting = false;
+    for (const attempt of restoredCandidates(deps.store, workspace, rows)) {
+      const { bead_id, attempt_id } = attempt;
+      if (
+        before.attempts[attempt_id] &&
+        before.attempts[attempt_id].hub_phase !== 'closed'
+      ) {
+        continue;
+      }
+      if (attempt.status === 'retry_wait') {
+        await settleClosedRestoredRetry(workspace, attempt).catch((err) =>
+          log('restored retry settlement failed for %s: %o', attempt_id, err)
+        );
+      }
+      /** @type {import('./queue-store.js').Queue} */
+      const q = deps.store.snapshot(workspace);
+      const pending = !hubRecordAbsent(
+        hubAttemptDirectory(workspace, attempt_id),
+        'restored-close.json'
+      );
+      const prerequisite =
+        isPrerequisiteWaitAttempt(attempt) && !!waitingEntryOf(q, bead_id);
+      if (prerequisite) {
+        // Only the ready rescan and the actual lane lease can authorize
+        // this close. Pending requests still need status while paused.
+        waiting ||= q.auto_advance && !!rows;
+        if (!pending) {
+          continue;
+        }
+      }
+      const failure =
+        q.attempt_failure_resumes[bead_id]?.reservation?.failed_attempt_id ===
+        attempt_id;
+      /** @type {import('./restored-window.js').Basis|undefined} */
+      let basis = prerequisite
+        ? undefined
+        : attempt.status === 'retry_wait' &&
+            q.lineages.some(
+              (item) => item.bead_id === bead_id && item.next_at !== null
+            )
+          ? 'retry'
+          : failure
+            ? 'failure_resume'
+            : 'completed';
+      if (
+        !pending &&
+        basis &&
+        !restoredAuthority(workspace, attempt, q, basis) &&
+        rows?.some((row) => row.dead === '0' && row.attempt_id === attempt_id)
+      ) {
+        continue;
+      }
+      if (
+        !pending &&
+        basis === 'completed' &&
+        attempt.status !== 'done' &&
+        !(await verifyRestoredReturn(workspace, attempt, basis).catch(
+          () => false
+        ))
+      ) {
+        // A person can close a paused window without completing the issue.
+        // Observe its disappearance without authorizing a close or a launch.
+        if (
+          !attempt.restored_window ||
+          !rows ||
+          rows.some((row) => row.dead === '0' && row.attempt_id === attempt_id)
+        ) {
+          continue;
+        }
+        basis = undefined;
+      }
+      if (await restoredWindowBlocks(workspace, attempt, rows, basis)) {
+        continue;
+      }
+      const latest = deps.store.snapshot(workspace);
+      if (
+        latestImplementationAttempt(latest, bead_id)?.attempt_id !== attempt_id
+      ) {
+        continue;
+      }
+      retry ||= basis === 'retry';
+      resume ||=
+        basis === 'failure_resume' &&
+        latest.attempt_failure_resumes[bead_id]?.reservation
+          ?.failed_attempt_id === attempt_id;
+    }
+    if (retry) {
+      await runDueRetries(workspace).catch((err) =>
+        log('restored window retry failed: %o', err)
+      );
+    }
+    if (resume) {
+      await tick(workspace).catch((err) =>
+        log('restored window resume failed: %o', err)
+      );
+    }
+    if (waiting) {
+      await runWaitingRescan(workspace);
+    }
+  }
+
+  /**
+   * The request binds the seat or reservation, not the whole queue revision.
+   * An unrelated settlement must not invalidate a neighboring request.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {import('./queue-store.js').Queue} q
+   * @param {import('./restored-window.js').Basis} basis
+   */
+  function restoredAuthority(workspace, attempt, q, basis) {
+    const { bead_id, attempt_id, session_id } = attempt;
+    const source =
+      q.attempts[attempt_id] ?? (basis === 'completed' ? attempt : null);
+    const latest = latestImplementationAttempt(q, bead_id);
+    if (
+      !source ||
+      !session_id ||
+      source.session_id !== session_id ||
+      source.bead_id !== bead_id ||
+      source.hub_phase !== 'closed' ||
+      !automaticImplementationHub(source) ||
+      windowHeld(source) ||
+      source.status !== attempt.status ||
+      source.runner !== attempt.runner ||
+      source.withdrawn ||
+      source.control ||
+      source.resume_reserved ||
+      source.hub_close_intent ||
+      (latest && latest.attempt_id !== attempt_id) ||
+      discardActive(q, source) ||
+      hubOwner(q, bead_id) ||
+      q.session_handoffs[bead_id] ||
+      deps.store.humanWaitBlocked?.(workspace, bead_id) ||
+      deps.store.launchBlocked?.(workspace, bead_id) ||
+      Object.values(q.interactive_sessions).some(
+        (record) =>
+          record.settled_at === null &&
+          (record.bead_id === bead_id ||
+            record.session_id === session_id ||
+            record.attempt_id === attempt_id)
+      ) ||
+      Object.values(q.attempts).some(
+        (other) =>
+          other.attempt_id !== attempt_id &&
+          (other.bead_id === bead_id || other.session_id === session_id) &&
+          (other.status === 'running' ||
+            other.status === 'pending' ||
+            hubWindowPending(other) ||
+            other.resumed_from === attempt_id)
+      )
+    ) {
+      return null;
+    }
+    const seat = waitingEntryOf(q, bead_id);
+    const reservation = q.attempt_failure_resumes[bead_id]?.reservation;
+    const retry = q.lineages.find((row) => row.bead_id === bead_id);
+    if (basis === 'completed') {
+      if (
+        claimed.has(bead_id) ||
+        !TERMINAL_ATTEMPT_STATUSES.has(source.status ?? '') ||
+        (source.status !== 'done' &&
+          (seat ||
+            reservation ||
+            retry?.next_at != null ||
+            q.pr_wait.some((row) => row.bead_id === bead_id)))
+      ) {
+        return null;
+      }
+    } else {
+      if (
+        !q.auto_advance ||
+        !latest ||
+        source.dismissed_at != null ||
+        leafPausedBeads(q).has(bead_id) ||
+        !serialHeadOf(q, bead_id).ok ||
+        q.fix_waits[bead_id]?.state === 'waiting' ||
+        (!claimed.has(bead_id) && occupiedBeadIds(q).size >= slotsOf(q))
+      ) {
+        return null;
+      }
+      if (
+        basis === 'retry' &&
+        (source.status !== 'retry_wait' ||
+          !retry ||
+          retry.next_at === null ||
+          retry.next_at > now() ||
+          retry.attempts <= 0 ||
+          retry.attempts > (source.retry?.max ?? RETRY_MAX) ||
+          (source.retry && source.retry.attempts !== retry.attempts) ||
+          (source.retry?.origin_attempt_id &&
+            source.retry.origin_attempt_id !== retry.origin_attempt_id) ||
+          activeBeadIdsFrom(q).has(bead_id))
+      ) {
+        return null;
+      }
+      if (
+        basis === 'failure_resume' &&
+        (source.status !== 'failed' ||
+          reservation?.failed_attempt_id !== attempt_id ||
+          hasFailureResumeLaunchEvidence(q, reservation.child_attempt_id))
+      ) {
+        return null;
+      }
+      if (
+        basis === 'prerequisite' &&
+        (!claimed.has(bead_id) ||
+          !isPrerequisiteWaitAttempt(source) ||
+          !ownsPrerequisiteReturn(q, attempt) ||
+          source.cause_detail?.recovery)
+      ) {
+        return null;
+      }
+    }
+    return {
+      basis,
+      revision: continuationDigest({
+        basis,
+        attempt_id,
+        bead_id,
+        session_id,
+        status: source.status,
+        cause: source.cause,
+        repo: source.repo,
+        runner: source.runner,
+        lane: waitingLaneOf(q, bead_id),
+        seat,
+        retry,
+        reservation,
+        requests: source.prerequisite_requests
+      })
+    };
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {import('./restored-window.js').Basis} basis
+   */
+  async function verifyRestoredReturn(workspace, attempt, basis) {
+    const { bead_id } = attempt;
+    if (basis === 'completed') {
+      if (attempt.status === 'done') {
+        return true;
+      }
+      const issue = await deps.bd.readIssue?.(bead_id);
+      return issue?.id === bead_id && issue.status === 'closed';
+    }
+    if (basis === 'failure_resume') {
+      const reservation =
+        deps.store.snapshot(workspace).attempt_failure_resumes[bead_id]
+          ?.reservation;
+      return (
+        !!reservation &&
+        !failureResumeLaunchFence(workspace, attempt, reservation) &&
+        !(await checkFailureResumeLaunch(workspace, attempt, reservation))
+      );
+    }
+    const snap = await deps.bd.snapshotBead(bead_id);
+    if (
+      snap.repo !== attempt.repo ||
+      Object.hasOwn(snap, 'awaiting_user') ||
+      (await sessionOwnerRefusal(workspace, bead_id))
+    ) {
+      return false;
+    }
+    if (basis === 'retry' && snap.status === 'in_progress') {
+      const retry = await retryContinuation(attempt);
+      if (
+        !retry.resume ||
+        (attempt.exec_origin === 'handoff'
+          ? isWorkerIneligible(snap.labels)
+          : execLaneOfSnapshot(snap) !== (attempt.exec ?? 'worker'))
+      ) {
+        return false;
+      }
+      const issue = await deps.bd.readIssue?.(bead_id);
+      if (
+        issue?.id !== bead_id ||
+        issue.status !== 'in_progress' ||
+        Object.hasOwn(issue.metadata ?? {}, 'awaiting_user')
+      ) {
+        return false;
+      }
+      const edges = issue.dependencies;
+      if (
+        snap.deps?.length ||
+        (Array.isArray(edges) &&
+          edges.some((edge) => edge?.dependency_type === 'blocks'))
+      ) {
+        if ((await unresolvedBlockersOf(workspace, issue))?.length !== 0) {
+          return false;
+        }
+      }
+      return (await checkAdmission(snap)).ok;
+    }
+    if (snap.status !== 'open' || !snap.ready || snap.blocked) {
+      return false;
+    }
+    return (
+      basis !== 'prerequisite' ||
+      (await checkPrerequisiteReturn(workspace, attempt, true)).ok
+    );
+  }
+
+  /**
+   * Only an existing automatic path supplies a basis. A person's resume
+   * can observe absence, never issue a close.
    *
    * @param {string} workspace
    * @param {Attempt} attempt
    * @param {import('./tmux-launcher.js').PaneRow[]|null} [rows]
+   * @param {import('./restored-window.js').Basis} [basis]
    */
-  async function restoredWindowBlocks(workspace, attempt, rows) {
+  async function restoredWindowBlocks(workspace, attempt, rows, basis) {
     const { attempt_id, bead_id } = attempt;
-    if (rows === undefined) {
-      try {
-        const listing = await deps.interactiveLauncher?.listPanesExtended(
-          SESSION_LANE_PANE_MARKER,
-          true
-        );
-        rows = listing?.ok ? listing.rows : null;
-      } catch (err) {
-        log('restored window listing failed for %s: %o', attempt_id, err);
-        rows = null;
-      }
-    }
-    const current = deps.store.snapshot(workspace).attempts[attempt_id];
-    if (windowHeld(attempt)) {
+    const key = attempt.session_id || attempt_id;
+    if (checking_restored.has(key) || windowHeld(attempt)) {
       return true;
     }
-    if (!current?.restored_window) {
-      return false;
+    checking_restored.add(key);
+    try {
+      return await checkRestoredWindow({
+        workspace,
+        attempt,
+        rows,
+        store: deps.store,
+        hub: delivery?.hub,
+        now,
+        grace: HUB_UNCONFIRMED_MS,
+        boot: bootTime(),
+        tolerance: PID_START_TOLERANCE_MS,
+        basis,
+        authority: (q) =>
+          basis ? restoredAuthority(workspace, attempt, q, basis) : null,
+        verify: async () =>
+          !!basis && verifyRestoredReturn(workspace, attempt, basis),
+        list: async () => {
+          const result = await deps.interactiveLauncher?.listPanesExtended(
+            SESSION_LANE_PANE_MARKER,
+            true
+          );
+          return result?.ok ? result.rows : null;
+        },
+        legacyGone: async (pane, owner) =>
+          !!pane &&
+          originalHubProcessHold(owner) === null &&
+          (await deps.interactiveLauncher?.paneAlive(pane, null, true)) ===
+            'dead' &&
+          !!attempt.session_id &&
+          attempt.runner === 'claude' &&
+          (await conflictOwnerLiveness('claude', attempt.session_id)).state ===
+            'dead',
+        changed: () => notifyChanged(workspace),
+        notify: (pane_id, reason) =>
+          notifyLifecycle('restoredWindow', {
+            bead_id,
+            pane_id,
+            ...(reason ? { reason } : {})
+          })
+      });
+    } catch (err) {
+      log('restored window check failed for %s: %o', attempt_id, err);
+      return true;
+    } finally {
+      checking_restored.delete(key);
     }
-    const marker = rows?.find(
-      (row) => row.dead === '0' && row.attempt_id === attempt_id
-    );
-    const state = rows
-      ? marker
-        ? 'blocked'
-        : undefined
-      : current.restored_window === 'blocked'
-        ? 'blocked'
-        : 'unconfirmed';
-    if (state !== current.restored_window) {
-      if (
-        !deps.store.updateAttempt(workspace, {
-          attempt_id,
-          patch: { restored_window: state }
-        }).ok
-      ) {
-        return true;
-      }
-      notifyChanged(workspace);
-      if (marker) {
-        notifyLifecycle('restoredWindow', { bead_id, pane_id: marker.pane });
-      }
-    }
-    return state !== undefined;
   }
 
   /**
@@ -27084,10 +27482,6 @@ export function createScheduler(deps) {
     } catch {
       log('session activity unavailable');
     }
-    const restored = Object.values(hub_queue.attempts).filter(
-      (attempt) =>
-        attempt.restored_window && attempt.restored_window !== 'pending'
-    );
     const hub_targets = Object.values(hub_queue.attempts).filter(
       (attempt) =>
         hubWindowPending(attempt) ||
@@ -27116,10 +27510,7 @@ export function createScheduler(deps) {
       launcher.listPanesExtended(INQUIRY_PANE_MARKER),
       launcher.listPanesExtended(EXTERNAL_RESUME_PANE_MARKER),
       launcher
-        .listPanesExtended(
-          SESSION_LANE_PANE_MARKER,
-          hub_targets.length > 0 || restored.length > 0
-        )
+        .listPanesExtended(SESSION_LANE_PANE_MARKER, true)
         .catch((error) => ({
           ok: /** @type {const} */ (false),
           error: String(error)
@@ -27133,35 +27524,6 @@ export function createScheduler(deps) {
       !session_lane_panes.ok ||
       !spec_authoring_panes.ok;
     if (session_lane_panes.ok) {
-      let retry = false;
-      let resume = false;
-      for (const attempt of restored) {
-        try {
-          if (
-            !(await restoredWindowBlocks(
-              workspace,
-              attempt,
-              session_lane_panes.rows
-            ))
-          ) {
-            retry ||= attempt.status === 'retry_wait';
-            resume ||=
-              !!hub_queue.attempt_failure_resumes[attempt.bead_id]?.reservation;
-          }
-        } catch (err) {
-          log('restored pane check failed for %s: %o', attempt.attempt_id, err);
-        }
-      }
-      if (retry) {
-        await runDueRetries(workspace).catch((err) =>
-          log('restored window retry failed: %o', err)
-        );
-      }
-      if (resume) {
-        await tick(workspace).catch((err) =>
-          log('restored window resume failed: %o', err)
-        );
-      }
       for (const [key, record] of Object.entries(records)) {
         if (
           record.kind !== SESSION_LANE_KIND ||
@@ -27256,6 +27618,13 @@ export function createScheduler(deps) {
         }
       }
     }
+    // Settle original executions first. Only a subsequent listing can attest
+    // to a restored exit, even when this pass just settled the bootstrap.
+    await reconcileRestoredWindows(
+      workspace,
+      session_lane_panes.ok ? session_lane_panes.rows : null,
+      hub_queue
+    ).catch((err) => log('restored window scan failed: %o', err));
     // A partial tmux observation cannot prove either absence or safe recovery.
     // That includes the session-lane liveness below (UI-lbm5 §5): a pass whose
     // marker listing failed judges no session-lane attempt at all.
@@ -31233,8 +31602,9 @@ export function createScheduler(deps) {
   /**
    * @param {string} workspace
    * @param {Attempt} prior
+   * @param {boolean} [restored]
    */
-  async function checkPrerequisiteReturn(workspace, prior) {
+  async function checkPrerequisiteReturn(workspace, prior, restored = false) {
     const blockers = prior.cause_detail?.blockers;
     // A wait recorded before `waited_on` existed is still judged by its
     // blockers alone: the missing record never refuses the return by itself.
@@ -31257,7 +31627,8 @@ export function createScheduler(deps) {
       [
         ...(Array.isArray(blockers) ? blockers.map((row) => row.id) : []),
         ...(Array.isArray(waited_on) ? waited_on : [])
-      ]
+      ],
+      restored
     );
     if (!result.ok) {
       recordSkipReason(workspace, prior.bead_id, result.reason);
@@ -31329,7 +31700,7 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {string} bead_id
    * @param {LaneLaunchLease|null} reservation
-   * @param {{ parked_from?:string, stale_work?: StaleResidue, stale_rechecked?: boolean, runner_change?: Attempt, prerequisite_retry?: PrerequisiteRetry, retry_source?: any, retry?: { cause: string, attempts: number, max?: number, origin_attempt_id?: string|null }, force?: boolean, force_request?: string }} [options]
+   * @param {{ parked_from?:string, stale_work?: StaleResidue, stale_rechecked?: boolean, runner_change?: Attempt, prerequisite_retry?: PrerequisiteRetry, retry_source?: any, manual_retry?: boolean, retry?: { cause: string, attempts: number, max?: number, origin_attempt_id?: string|null }, force?: boolean, force_request?: string }} [options]
    * `retry` continues an env backoff ladder (2026-08-28 worker-failure-tiers
    * spec §3.3): the new attempt carries the lineage's origin and rung count.
    * `force` is a person's forced start (worker-force-api §3): prerequisites, a
@@ -31387,6 +31758,7 @@ export function createScheduler(deps) {
     const retry_context = options.retry ?? source?.retry ?? null;
     const retry_options = {
       retry: options.retry,
+      manual_retry: options.manual_retry,
       prerequisite_retry: options.prerequisite_retry,
       retry_source: options.retry_source
     };
@@ -31480,7 +31852,11 @@ export function createScheduler(deps) {
       const waiting =
         recovery?.wait ??
         latestImplementationAttempt(dispatch_snapshot, bead_id);
-      const returning = !forced && requiresPrerequisites(waiting);
+      const restored_wait =
+        isPrerequisiteWaitAttempt(waiting) &&
+        hasRestoredWindow(workspace, waiting);
+      const returning =
+        !forced && (requiresPrerequisites(waiting) || restored_wait);
       const prerequisite_source = returning
         ? waiting
         : (options.retry_source ?? source);
@@ -31495,12 +31871,31 @@ export function createScheduler(deps) {
           claimed.delete(bead_id);
           return;
         }
-        const checked = await checkPrerequisiteReturn(workspace, waiting);
+        const checked = await checkPrerequisiteReturn(
+          workspace,
+          waiting,
+          restored_wait
+        );
         if (!checked.ok) {
           reservation?.release();
           claimed.delete(bead_id);
           return;
         }
+      }
+      if (
+        restored_wait &&
+        (await restoredWindowBlocks(
+          workspace,
+          waiting,
+          undefined,
+          queue_dispatch && returning && !recovery && !transfer
+            ? 'prerequisite'
+            : undefined
+        ))
+      ) {
+        reservation?.release();
+        waitForPriorWindow(workspace, bead_id, true);
+        return;
       }
       if (
         !forced &&
@@ -32243,6 +32638,20 @@ export function createScheduler(deps) {
         await abortPreparedLaunch(null);
         return;
       }
+      if (
+        restored_wait &&
+        returning &&
+        !(await checkPrerequisiteReturn(workspace, waiting, true)).ok
+      ) {
+        await abortPreparedLaunch(null);
+        return;
+      }
+      if (restored_wait && (await restoredWindowBlocks(workspace, waiting))) {
+        reservation.release();
+        removeGuardHook(workspace, attempt_id);
+        waitForPriorWindow(workspace, bead_id, true);
+        return;
+      }
       const final_queue = deps.store.snapshot(workspace);
       if ((transfer || inherited) && isWorkerIneligible(final_snap.labels)) {
         await abortPreparedLaunch('exec_override_refused');
@@ -32418,7 +32827,12 @@ export function createScheduler(deps) {
         refuseDispatch(workspace, bead_id, 'attempt_prerecord_failed');
         return;
       }
-      if (retry_context) {
+      const restored_source = restored_wait
+        ? waiting
+        : hasRestoredWindow(workspace, options.retry_source)
+          ? options.retry_source
+          : undefined;
+      if (retry_context && !restored_source) {
         // ONE live rung per bead: the earlier `retry_wait` records become
         // `superseded` so the board shows the attempt that is actually running
         // rather than a column of waiting ones (spec §6).
@@ -32570,6 +32984,9 @@ export function createScheduler(deps) {
         ...(fork_id ? { resume_session_id: fork_id, fork_session: true } : {}),
         ...(options.parked_from ? { parked_from: options.parked_from } : {}),
         session_lane,
+        restored_source,
+        restored_automatic:
+          !!restored_source && !forced && !options.manual_retry,
         defer_prior_window: defer_prior_window && stale_context !== null,
         model: exec.orchestration_model ?? null,
         requested_model_id: requested_model.id,
@@ -33279,7 +33696,7 @@ export function createScheduler(deps) {
    * @param {string} cut_base
    * @param {boolean} [rechecked]
    * @param {(residue: StaleResidue|null) => Promise<void>} [continue_dispatch] - Preserve an external-wait reservation and completion prompt.
-   * @param {{ retry?: any, prerequisite_retry?: PrerequisiteRetry, retry_source?: any, external_wait?: StaleResidueReplay }} [retry_options] - The
+   * @param {{ retry?: any, manual_retry?:boolean, prerequisite_retry?: PrerequisiteRetry, retry_source?: any, external_wait?: StaleResidueReplay }} [retry_options] - The
    * ladder rung, and in `external_wait` the external-wait resume
    * `continue_dispatch` belongs to, recorded on a failure so its rerun
    * replays that resume.
@@ -33344,6 +33761,7 @@ export function createScheduler(deps) {
       } else if (residue.can_resume && resume_attempt) {
         const result = await resume(workspace, resume_attempt.attempt_id, {
           preclaimed: true,
+          manual_retry: retry_options.manual_retry,
           prerequisite_retry: retry_options.prerequisite_retry,
           before_registration_retry: async () => {
             if (!deps.worktree.removeIfDiscardable) {
@@ -33856,9 +34274,13 @@ export function createScheduler(deps) {
       runner_name !== 'agy' ||
       input.agy_pin?.isolated ||
       (await (deps.agyModels || agyModelList()).confirmIdentity?.()) !== false;
-    if (input.before_spawn) {
+    if (input.before_spawn || input.restored_source) {
       const reason =
-        (await input.before_spawn()) ?? input.before_spawn_sync?.();
+        (await input.before_spawn?.()) ??
+        (input.restored_source
+          ? await launchWindowRefusal(input, input.restored_source)
+          : null) ??
+        input.before_spawn_sync?.();
       if (reason) {
         await finalizeLaunchRefusal(input, reason, false);
         return { ok: false, reason };
@@ -34310,6 +34732,8 @@ export function createScheduler(deps) {
    *   before_spawn?: () => Promise<string|null>,
    *   before_spawn_sync?: () => string|null,
    *   defer_prior_window?: boolean,
+   *   restored_source?: Attempt,
+   *   restored_automatic?: boolean,
    *   failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation,
    *   initial_head_oid?: string,
    *   disposition?: string|null,
@@ -34489,6 +34913,41 @@ export function createScheduler(deps) {
         agy.pin?.release?.();
       }
     }
+  }
+
+  /**
+   * Recheck on the actual launch boundary, after any awaited account and
+   * worktree preparation. The claim and the prerecord protect this opening.
+   *
+   * @param {Parameters<typeof launchSession>[0]} input
+   * @param {Attempt} prior
+   */
+  async function launchWindowRefusal(input, prior) {
+    const { workspace, bead_id } = input;
+    if (await restoredWindowBlocks(workspace, prior)) {
+      return PRIOR_WINDOW_ACTIVE;
+    }
+    const q = deps.store.snapshot(workspace);
+    const source = q.attempts[prior.attempt_id];
+    if (
+      !source ||
+      source.withdrawn ||
+      (input.restored_automatic && !q.auto_advance) ||
+      source.session_id !== prior.session_id ||
+      (isPrerequisiteWaitAttempt(prior) &&
+        (!waitingEntryOf(q, bead_id) || !serialHeadOf(q, bead_id).ok)) ||
+      (input.launch_origin === 'auto_retry' &&
+        prior.status === 'retry_wait' &&
+        !dueRetries(q, now()).some(
+          (item) =>
+            item.bead_id === bead_id &&
+            item.origin_attempt_id === prior.retry?.origin_attempt_id &&
+            item.attempts === prior.retry?.attempts
+        ))
+    ) {
+      return PRIOR_WINDOW_ACTIVE;
+    }
+    return null;
   }
 
   /** @param {Parameters<typeof launchPreparedSession>[0]} input */
@@ -34943,9 +35402,13 @@ export function createScheduler(deps) {
       deps.store.snapshot(workspace).attempts[attempt_id]?.exec_origin !==
         'handoff';
     try {
-      if (input.before_spawn && !use_hub) {
+      if ((input.before_spawn || input.restored_source) && !use_hub) {
         const reason =
-          (await input.before_spawn()) ?? input.before_spawn_sync?.();
+          (await input.before_spawn?.()) ??
+          (input.restored_source
+            ? await launchWindowRefusal(input, input.restored_source)
+            : null) ??
+          input.before_spawn_sync?.();
         if (reason) {
           release_launch?.();
           await finalizeLaunchRefusal(input, reason, false);
@@ -35520,7 +35983,8 @@ export function createScheduler(deps) {
     cause_detail = null
   ) {
     const window_wait =
-      input.defer_prior_window === true && cause === PRIOR_WINDOW_ACTIVE;
+      (input.defer_prior_window === true || !!input.restored_source) &&
+      cause === PRIOR_WINDOW_ACTIVE;
     // Once either launcher has been called, an absent process or pane is
     // insufficient evidence that the delegated review never ran.
     const agy_prelaunch =
@@ -35621,7 +36085,7 @@ export function createScheduler(deps) {
       if (!agy_prelaunch && !childLaunchCancelled(workspace, attempt_id)) {
         deps.store.rollbackUnstartedAttempt(workspace, attempt_id);
       }
-      waitForPriorWindow(workspace, bead_id);
+      waitForPriorWindow(workspace, bead_id, !!input.restored_source);
     } else {
       claimed.delete(input.bead_id);
     }
@@ -36902,7 +37366,7 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {string} attempt_id - The prior (paused/failed/orphaned) attempt.
-   * @param {{ technical_recovery?: { at:number, target:string }, continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, prerequisite_retry?: PrerequisiteRetry, before_registration_retry?: () => Promise<boolean>, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, preferred_agy?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', resumed_by_hand?: boolean, auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation, hub_account_handoff?: boolean, hub_account_refusal?: boolean, relaunch_child_id?: string, force?: boolean, force_request?: string, agy_review?: { review: AgyReviewRecovery, generation: number }, stop_id?: string, grant?: string, closed_wait?: { grant: import('./worker-session.js').ResumeGrant|null, refusal: () => string|null } }} [continuation]
+   * @param {{ manual_retry?: boolean, technical_recovery?: { at:number, target:string }, continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, prerequisite_retry?: PrerequisiteRetry, before_registration_retry?: () => Promise<boolean>, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, preferred_agy?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', resumed_by_hand?: boolean, auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation, hub_account_handoff?: boolean, hub_account_refusal?: boolean, relaunch_child_id?: string, force?: boolean, force_request?: string, agy_review?: { review: AgyReviewRecovery, generation: number }, stop_id?: string, grant?: string, closed_wait?: { grant: import('./worker-session.js').ResumeGrant|null, refusal: () => string|null } }} [continuation]
    * `closed_wait` is a person's resume of a closed wait, set by
    * {@link resumeClosedWait}: it continues the original conversation or
    * nothing, and `refusal` judges the stop again right before the child is
@@ -36935,7 +37399,8 @@ export function createScheduler(deps) {
     }
     // Check before a person's click can clear an automatic reservation.
     if (
-      subject?.restored_window &&
+      subject &&
+      hasRestoredWindow(workspace, subject) &&
       (await restoredWindowBlocks(workspace, subject))
     ) {
       return { ok: false, reason: PRIOR_WINDOW_ACTIVE };
@@ -37840,6 +38305,7 @@ export function createScheduler(deps) {
       continuation: continuation.continuation,
       decision_token: continuation.decision_token,
       retry: continuation.retry,
+      manual_retry: continuation.manual_retry,
       defer_prior_window: continuation.defer_prior_window,
       manual_resume: continuation.job_retry_authorized === true,
       provider_auto_resume: continuation.provider_auto_resume === true,
@@ -38210,7 +38676,7 @@ export function createScheduler(deps) {
       return waitForRoom();
     }
     if (
-      prior.restored_window &&
+      hasRestoredWindow(workspace, prior) &&
       (await restoredWindowBlocks(workspace, prior))
     ) {
       return refuse(PRIOR_WINDOW_ACTIVE, true);
@@ -42918,6 +43384,12 @@ export function createScheduler(deps) {
         prompt
       },
       verify_worktree: true,
+      restored_source: hasRestoredWindow(workspace, prior) ? prior : undefined,
+      restored_automatic: !!(
+        failure_resume ||
+        (options.retry && !options.manual_retry) ||
+        (options.defer_prior_window && isPrerequisiteWaitAttempt(prior))
+      ),
       defer_prior_window: options.defer_prior_window,
       agy_review_launch,
       ...(options.technical_recovery
@@ -44663,8 +45135,14 @@ export function createScheduler(deps) {
       : 'attempt_not_found';
     try {
       if (
-        prior?.restored_window &&
-        (await restoredWindowBlocks(workspace, prior))
+        prior &&
+        hasRestoredWindow(workspace, prior) &&
+        (await restoredWindowBlocks(
+          workspace,
+          prior,
+          undefined,
+          reason === null ? 'failure_resume' : undefined
+        ))
       ) {
         return;
       }
@@ -45504,7 +45982,7 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {string} bead_id
-   * @param {{ retry: any, retry_source: any }} options
+   * @param {{ retry: any, retry_source: any, manual_retry?:boolean }} options
    * @returns {Promise<string|null>}
    */
   async function dispatchForRetry(workspace, bead_id, options) {
@@ -45701,6 +46179,38 @@ export function createScheduler(deps) {
   }
 
   /**
+   * Decide the actual retry route both before closing and before dispatch.
+   *
+   * @param {Attempt|null} attempt
+   */
+  async function retryContinuation(attempt) {
+    const base_moved = attempt?.cause === 'base_moved';
+    const session_retry =
+      base_moved ||
+      attempt?.cause === 'session_ended_unresolved' ||
+      attempt?.cause === 'session_ended_unresolved:background_shell' ||
+      attempt?.cause === 'session_hard_stop:environment' ||
+      !!attempt?.cause?.startsWith('session_failed:');
+    const runner = attempt?.runner;
+    const local_session =
+      !!attempt?.session_id &&
+      (runner === 'claude' || runner === 'codex' || runner === 'agy') &&
+      transcriptPresent(runner, attempt.session_id, attempt);
+    const keep_prior_attempt =
+      !!attempt &&
+      !session_retry &&
+      (attempt.continuation_choice === 'prior_attempt' ||
+        (await attemptHasPreservedWork(attempt)));
+    return {
+      session_retry,
+      base_moved,
+      keep_prior_attempt,
+      resume:
+        base_moved || (session_retry && local_session) || keep_prior_attempt
+    };
+  }
+
+  /**
    * Dispatch every lineage whose backoff has elapsed (spec §3.3). The retry is a
    * NEW attempt of the same bead carrying the lineage's origin, and it bypasses
    * the candidate fence {@link runPass} applies — the whole point of the ladder
@@ -45721,8 +46231,9 @@ export function createScheduler(deps) {
    * person ends a ladder are [폐기] and ✕, and both close the lineage.
    *
    * @param {string} workspace
+   * @param {string|null} [clicked_bead] - A click only authorizes its own rung.
    */
-  async function runDueRetries(workspace) {
+  async function runDueRetries(workspace, clicked_bead = null) {
     const at = now();
     /** @type {import('./queue-hold.js').RetryState} */
     let state;
@@ -45737,13 +46248,22 @@ export function createScheduler(deps) {
     let dispatched = false;
     for (const lineage of dueRetries(state, at)) {
       const bead_id = lineage.bead_id;
+      if (clicked_bead !== null && clicked_bead !== bead_id) {
+        continue;
+      }
+      const manual_retry = clicked_bead === bead_id;
       const latest_attempt = latestImplementationAttempt(q, bead_id);
       if (windowHeld(latest_attempt || { bead_id })) {
         continue;
       }
       if (
-        latest_attempt?.restored_window &&
-        (await restoredWindowBlocks(workspace, latest_attempt))
+        hasRestoredWindow(workspace, latest_attempt) &&
+        (await restoredWindowBlocks(
+          workspace,
+          latest_attempt,
+          undefined,
+          manual_retry ? undefined : 'retry'
+        ))
       ) {
         continue;
       }
@@ -45852,29 +46372,12 @@ export function createScheduler(deps) {
           ? { base_moved_count: lineage.base_moved_count }
           : {})
       };
-      const session_retry =
-        latest_attempt &&
-        (latest_attempt.cause === 'base_moved' ||
-          latest_attempt.cause === 'session_ended_unresolved' ||
-          latest_attempt.cause ===
-            'session_ended_unresolved:background_shell' ||
-          latest_attempt.cause === 'session_hard_stop:environment' ||
-          latest_attempt.cause?.startsWith('session_failed:'));
-      const local_session =
-        latest_attempt &&
-        typeof latest_attempt.session_id === 'string' &&
-        latest_attempt.session_id.length > 0 &&
-        transcriptPresent(
-          latest_attempt.runner,
-          latest_attempt.session_id,
-          latest_attempt
-        );
-      const base_moved = latest_attempt?.cause === 'base_moved';
-      const keep_prior_attempt =
-        before_attempt_id !== null &&
-        !session_retry &&
-        (latest_attempt?.continuation_choice === 'prior_attempt' ||
-          (await attemptHasPreservedWork(latest_attempt)));
+      const {
+        session_retry,
+        base_moved,
+        keep_prior_attempt,
+        resume: resume_retry
+      } = await retryContinuation(latest_attempt);
       /**
        * What turned this rung away when nothing launched: the resume's own
        * reason, or the skip the dispatch recorded for the bead (D3).
@@ -45913,16 +46416,12 @@ export function createScheduler(deps) {
             retry,
             retry_source
           });
-        } else if (
-          base_moved ||
-          (session_retry && local_session) ||
-          keep_prior_attempt ||
-          stale_replay
-        ) {
+        } else if (resume_retry || stale_replay) {
           const resumed = await resume(workspace, before_attempt_id, {
             continuation: keep_prior_attempt ? 'prior_attempt' : 'auto',
             ...(keep_prior_attempt ? { provider_auto_resume: true } : {}),
             retry,
+            manual_retry,
             preclaimed: true
           });
           if (!resumed.ok) {
@@ -45934,6 +46433,7 @@ export function createScheduler(deps) {
               claimed.add(bead_id);
               refusal = await dispatchForRetry(workspace, bead_id, {
                 retry,
+                manual_retry,
                 retry_source
               });
             } else {
@@ -45945,6 +46445,7 @@ export function createScheduler(deps) {
         } else {
           refusal = await dispatchForRetry(workspace, bead_id, {
             retry,
+            manual_retry,
             retry_source
           });
         }
@@ -45954,6 +46455,12 @@ export function createScheduler(deps) {
         feedback.update(progress, {
           stage: 'failed'
         });
+      }
+      if (
+        refusal === PRIOR_WINDOW_ACTIVE &&
+        hasRestoredWindow(workspace, latest_attempt)
+      ) {
+        continue;
       }
       const after_queue = deps.store.snapshot(workspace);
       const after_attempt = latest_attempt?.conflict_resolution
@@ -45970,6 +46477,12 @@ export function createScheduler(deps) {
         });
         // A synchronous launch failure may already have scheduled the next rung.
         if (after_attempt?.status === 'running') {
+          if (hasRestoredWindow(workspace, latest_attempt)) {
+            deps.store.supersedeRetryAttempts(workspace, {
+              bead_id,
+              except_attempt_id: after_attempt_id
+            });
+          }
           deps.store.applyRetryEvent(workspace, {
             event: { kind: 'retry_dispatched', bead_id, at },
             now: at
@@ -48085,6 +48598,20 @@ export function createScheduler(deps) {
       return { ok: false, reason: 'other_operation' };
     }
     if (
+      source &&
+      hasRestoredWindow(workspace, source) &&
+      predatesBoot(
+        readHubRecord(
+          hubAttemptDirectory(workspace, source.attempt_id),
+          'owner.json',
+          source.attempt_id
+        )?.bootstrap_started_at
+      ) &&
+      (await restoredWindowBlocks(workspace, source))
+    ) {
+      return { ok: false, reason: PRIOR_WINDOW_ACTIVE };
+    }
+    if (
       source?.conflict_resolution &&
       (claimed.has(bead_id) ||
         source.status !== 'retry_wait' ||
@@ -48133,7 +48660,7 @@ export function createScheduler(deps) {
       source?.attempt_id
     );
     try {
-      await runDueRetries(workspace);
+      await runDueRetries(workspace, bead_id);
       feedback.update(progress, { stage: 'waiting', reason: 'admission' });
     } finally {
       feedback.update(progress, { stage: 'failed' });

@@ -10069,6 +10069,27 @@ describe('점유 행 배지 (UI-ey6v §3.2)', () => {
     expect(lanes.running[0].wait_reasons).toHaveLength(1);
   });
 
+  test.each(['failed', 'retry_wait'])(
+    'W4 identifies an unanswered question without asking to close a %s conversation',
+    (status) => {
+      const attempts = attemptOf({
+        status,
+        cause: 'session_failed:session_exited',
+        restored_window: 'blocked',
+        restored_window_reason: 'question_pending',
+        retry: { attempts: 1, max: 3, next_at: 5000 },
+        attempt_failure_resume_pending: status === 'failed'
+      });
+      const lanes = buildLanes([workspace({ attempts })], [state()]);
+      const host = document.createElement('div');
+
+      render(runningTile(runningTileInput(lanes.running[0]), 5000), host);
+
+      expect(host.textContent).toMatch(/질문[\s\S]*답/);
+      expect(host.textContent).not.toContain('닫아 주세요');
+    }
+  );
+
   test.each([
     ['hub_unconfirmed', '세션 연결 확인 필요'],
     ['session_unconfirmed', '세션 연결 확인 필요'],
