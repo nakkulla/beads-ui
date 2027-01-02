@@ -11,6 +11,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { restoredWindowReason } from '../../app/utils/failure-sentences.js';
 import {
   hubAttemptDirectory,
@@ -20,8 +21,8 @@ import {
   writeHubRecord
 } from './hub-attempt.js';
 import { workspaceStateDir } from './state-paths.js';
-import { privateRecord, savePrivate } from './verification-queue.js';
-import { supportsRestoredWindow } from './worker-delivery.js';
+import { digest, privateRecord, savePrivate } from './verification-queue.js';
+import { restoredWindowSupport } from './worker-delivery.js';
 
 const REQUEST = 'restored-close.json';
 const NOTICES = 'restored-notices.json';
@@ -97,6 +98,21 @@ export function restoredCandidates(store, workspace, rows) {
     }
   }
   return found.values();
+}
+
+/**
+ * The index is published first, so a close that stopped between its two
+ * records is outstanding even without the request file.
+ *
+ * @param {string} workspace
+ * @param {string} attempt_id
+ */
+export function restoredClosePending(workspace, attempt_id) {
+  const dir = hubAttemptDirectory(workspace, attempt_id);
+  return (
+    !hubRecordAbsent(dir, REQUEST) ||
+    !hubRecordAbsent(pendingDirectory(workspace), path.basename(dir))
+  );
 }
 
 /**
@@ -205,6 +221,8 @@ export async function deliveryWindowState(workspace, attempt, hub) {
  *   legacyGone:(pane:string,owner:any)=>Promise<boolean>,
  *   changed:()=>void,notify:(pane:string,reason?:string)=>void,
  *   authority:(q:Queue)=>Authority|null,verify:()=>Promise<boolean>,
+ *   completionRevision:(q:Queue)=>string|null,
+ *   completed:(turn:string,control:any,owner:any)=>Promise<string|null>,
  *   workspace:string,attempt:Attempt,rows?:PaneRow[]|null,basis?:Basis}} input
  */
 export async function checkRestoredWindow(input) {
@@ -389,12 +407,35 @@ export async function checkRestoredWindow(input) {
     }
     return true;
   }
+  /**
+   * A confirmed refusal ends the number at the hub, so it must no longer hold
+   * launches, checks or messages here. The request file keeps its history and
+   * still denies a second attempt.
+   *
+   * @param {any} request
+   * @param {any} reply
+   */
+  function retire(request, reply) {
+    if (
+      request.completed_evidence === 1 &&
+      ['present', 'blocked'].includes(reply.state) &&
+      reply.reason !== 'reconcile_request'
+    ) {
+      cancel(request);
+      if (privateRecord(index)?.request_id === request.request_id) {
+        fs.rmSync(index, { force: true });
+      }
+    }
+  }
   /** @param {any} result */
-  async function refused(result) {
+  async function refused(result, extended = false) {
     if (result.state === 'absent') {
       // A person can close the pane after inspection. Confirm the current
       // conversation and process before releasing that person's window wait.
-      const inspected = await hub?.('worker-restored inspect', body);
+      const inspected = await hub?.(
+        'worker-restored inspect',
+        extended ? { ...body, completed_evidence: 1 } : body
+      );
       if (!valid(inspected) || inspected.state !== 'absent') {
         return hold(inspected?.reason || 'awaiting_exit');
       }
@@ -432,6 +473,11 @@ export async function checkRestoredWindow(input) {
     }
     const control = privateRecord(path.join(dir, 'control.json'));
     const conversation = privateRecord(path.join(dir, 'conversation.json'));
+    const short =
+      runner === 'claude' &&
+      (input.basis === 'completed' || prior?.completed_evidence === 1) &&
+      conversation?.attempt_id === attempt_id &&
+      Object.keys(conversation).length === 2;
     if (
       !session_id ||
       !runner ||
@@ -440,7 +486,7 @@ export async function checkRestoredWindow(input) {
       owner.mux !== 'herdr' ||
       gone?.restored !== true ||
       !matchesHubBootstrap(gone, owner) ||
-      !matchesHubBootstrap(conversation, owner) ||
+      (!matchesHubBootstrap(conversation, owner) && !short) ||
       conversation?.session_id !== session_id ||
       !hubRecordAbsent(dir, 'exit.json') ||
       control?.root_dir !== workspace ||
@@ -453,10 +499,11 @@ export async function checkRestoredWindow(input) {
     ) {
       return hold('unreadable');
     }
-    if (prior && input.basis && !current(prior)) {
+    if (prior && !prior.completed_evidence && input.basis && !current(prior)) {
       cancel(prior);
     }
-    if (!hub || !(await supportsRestoredWindow(hub, runner))) {
+    const support = hub && (await restoredWindowSupport(hub, runner));
+    if (!hub || !support?.basic) {
       if (
         !prior &&
         live?.length === 0 &&
@@ -467,7 +514,14 @@ export async function checkRestoredWindow(input) {
       return hold(prior ? 'awaiting_exit' : 'unsupported');
     }
     if (prior) {
+      const extended =
+        Object.hasOwn(prior, 'completed_evidence') ||
+        Object.hasOwn(prior, 'turn_state');
       if (
+        (extended &&
+          (prior.completed_evidence !== 1 ||
+            prior.basis !== 'completed' ||
+            !['ended', 'interrupted'].includes(prior.turn_state))) ||
         prior.attempt_id !== attempt_id ||
         prior.session_id !== session_id ||
         prior.bead_id !== bead_id ||
@@ -483,6 +537,9 @@ export async function checkRestoredWindow(input) {
         ...body,
         request_id: prior.request_id
       });
+      if (extended && !support.completed) {
+        return hold('awaiting_exit');
+      }
       if (
         !matches(prior, status) ||
         !['completed', 'refused'].includes(status.outcome)
@@ -496,12 +553,40 @@ export async function checkRestoredWindow(input) {
           ? absent()
           : hold(status.state_reason || 'awaiting_exit');
       }
+      retire(prior, status);
       if (
         status.state === 'absent' ||
         status.attempted ||
         ['already_attempted', 'reconcile_request'].includes(status.reason)
       ) {
-        return refused(status);
+        return refused(status, extended);
+      }
+      if (extended && !['present', 'blocked'].includes(status.state)) {
+        return hold(status.state_reason || 'awaiting_exit');
+      }
+      if (
+        indexed &&
+        indexed.request_id !== prior.request_id &&
+        (Object.hasOwn(indexed, 'completed_evidence') ||
+          Object.hasOwn(indexed, 'turn_state'))
+      ) {
+        // Recovery after a replacement was indexed but not yet published.
+        // The previous number has now been fenced by its unattempted refusal.
+        // A basic replacement is simply overwritten by the next request.
+        if (
+          indexed.attempt_id === attempt_id &&
+          indexed.root_dir === workspace &&
+          indexed.bead_id === bead_id &&
+          indexed.session_id === session_id &&
+          indexed.window_id === control.window_id &&
+          TOKEN.test(indexed.request_id) &&
+          indexed.completed_evidence === 1 &&
+          support.completed &&
+          isDeepStrictEqual(privateRecord(index), indexed)
+        ) {
+          writeHubRecord(dir, REQUEST, { ...indexed, state: 'cancelled' });
+        }
+        return hold('awaiting_exit');
       }
     }
     if (!rows) {
@@ -518,8 +603,39 @@ export async function checkRestoredWindow(input) {
     ) {
       return hold('reboot_unconfirmed');
     }
-    const decision = authority(snapshot());
-    const observed = await hub('worker-restored inspect', body);
+    const initial = snapshot();
+    const decision = authority(initial);
+    let observed = await hub('worker-restored inspect', body);
+    const extended =
+      valid(observed) &&
+      ['blocked', 'unknown'].includes(observed.state) &&
+      input.basis === 'completed' &&
+      support.completed;
+    let invalidated = false;
+    const completion = extended ? input.completionRevision(initial) : null;
+    if (extended) {
+      const fallback = observed.reason;
+      const stop = store.guardRestoredClose(workspace, (next) => {
+        try {
+          invalidated ||=
+            authority(next)?.revision !== decision?.revision ||
+            input.completionRevision(next) !== completion;
+        } catch {
+          invalidated = true;
+        }
+      });
+      try {
+        observed = await hub('worker-restored inspect', {
+          ...body,
+          completed_evidence: 1
+        });
+      } finally {
+        stop();
+      }
+      if (valid(observed) && ['blocked', 'unknown'].includes(observed.state)) {
+        return hold(observed.reason || fallback || 'unreadable');
+      }
+    }
     if (!valid(observed) || observed.state === 'unknown') {
       return hold('unreadable');
     }
@@ -531,6 +647,10 @@ export async function checkRestoredWindow(input) {
     }
     if (
       observed.state !== 'present' ||
+      (extended &&
+        (!['ended', 'interrupted'].includes(observed.turn_state) ||
+          observed.reason)) ||
+      (short && !extended) ||
       observed.window_id !== control.window_id ||
       typeof observed.target !== 'string' ||
       !TARGET.test(observed.target)
@@ -551,43 +671,119 @@ export async function checkRestoredWindow(input) {
       !input.basis ||
       !decision ||
       !current(decision) ||
-      !(await input.verify()) ||
+      (!extended && !(await input.verify())) ||
       !current(decision)
     ) {
       return project('unconfirmed');
     }
-    const request = {
-      ...body,
-      ...decision,
-      bead_id,
-      session_id,
-      window_id: control.window_id,
-      target: observed.target,
-      request_id: randomUUID(),
-      state: 'pending'
-    };
-    if (
-      privateRecord(request_file)?.request_id !== prior?.request_id ||
-      !savePrivate(index, request, !prior)
-    ) {
-      return hold('awaiting_exit');
+    const revision = extended ? completion : decision.revision;
+    if (!revision || invalidated) {
+      return project('unconfirmed');
     }
-    writeHubRecord(dir, REQUEST, request);
-    const release = store.guardRestoredClose(workspace, (next) => {
-      const changed = authority(next);
+    /** @type {any} */
+    let published = null;
+    /** @param {Queue} q */
+    function unchanged(q) {
+      const changed = authority(q);
+      return (
+        !invalidated &&
+        changed?.basis === decision?.basis &&
+        changed?.revision === decision?.revision &&
+        (!extended || input.completionRevision(q) === revision)
+      );
+    }
+    async function proof() {
+      const evidence = await input.completed(
+        observed.turn_state,
+        control,
+        owner
+      );
       if (
-        changed?.revision !== request.revision ||
-        changed.basis !== request.basis
+        !evidence ||
+        !unchanged(snapshot()) ||
+        !isDeepStrictEqual(
+          control,
+          privateRecord(path.join(dir, 'control.json'))
+        ) ||
+        !isDeepStrictEqual(
+          owner,
+          privateRecord(path.join(dir, 'owner.json'))
+        ) ||
+        !isDeepStrictEqual(gone, privateRecord(path.join(dir, 'gone.json'))) ||
+        !isDeepStrictEqual(
+          conversation,
+          privateRecord(path.join(dir, 'conversation.json'))
+        ) ||
+        !hubRecordAbsent(dir, 'exit.json')
       ) {
+        return null;
+      }
+      return digest([
+        decision?.revision,
+        revision,
+        evidence,
+        control,
+        owner,
+        gone,
+        conversation,
+        observed.turn_state
+      ]);
+    }
+    const release = store.guardRestoredClose(workspace, (next) => {
+      try {
+        if (unchanged(next)) {
+          return;
+        }
+      } catch {
+        // A failed read also withdraws the reservation.
+      }
+      invalidated = true;
+      if (published) {
         try {
-          cancel(request);
+          cancel(published);
         } catch {
-          // A lost ticket cannot be read by the hub. Do not prevent
-          // independent queue changes from reaching disk.
+          // Never prevent independent queue changes from reaching disk.
         }
       }
     });
     try {
+      const verified = extended ? await proof() : revision;
+      if (!verified || (extended && (await proof()) !== verified)) {
+        return project('unconfirmed');
+      }
+      const request = {
+        ...body,
+        ...decision,
+        revision: verified,
+        ...(extended
+          ? { completed_evidence: 1, turn_state: observed.turn_state }
+          : {}),
+        bead_id,
+        session_id,
+        window_id: control.window_id,
+        target: observed.target,
+        request_id: randomUUID(),
+        state: 'pending'
+      };
+      if (
+        privateRecord(request_file)?.request_id !== prior?.request_id ||
+        (extended && !unchanged(snapshot())) ||
+        !savePrivate(index, request, !prior)
+      ) {
+        return hold('awaiting_exit');
+      }
+      published = request;
+      writeHubRecord(dir, REQUEST, request);
+      if (
+        extended &&
+        ((await proof()) !== verified ||
+          !unchanged(snapshot()) ||
+          !isDeepStrictEqual(request, privateRecord(request_file)) ||
+          !isDeepStrictEqual(request, privateRecord(index)))
+      ) {
+        cancel(request);
+        return hold('awaiting_exit');
+      }
       const result = await hub('worker-restored close', {
         ...body,
         request_id: request.request_id
@@ -601,14 +797,17 @@ export async function checkRestoredWindow(input) {
           return absent();
         }
         if (result.outcome === 'refused') {
-          return refused(result);
+          retire(request, result);
+          return refused(result, extended);
         }
       }
       return hold('awaiting_exit');
     } catch (error) {
       // No retry follows a lost response. If a late invocation has not
       // executed yet, invalidate the ticket before dropping the guard.
-      cancel(request);
+      if (published) {
+        cancel(published);
+      }
       throw error;
     } finally {
       release();

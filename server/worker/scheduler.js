@@ -251,7 +251,8 @@ import {
   bindForeignTarget,
   judgeForeignPinShape,
   parsePrUrlStrict,
-  readForeignTarget
+  readForeignTarget,
+  sameRepository
 } from './foreign-target.js';
 import {
   GH_CALL_TIMEOUT_MS,
@@ -299,6 +300,11 @@ import {
 } from './interactive-progress.js';
 import { createLaunchFeedback } from './launch-feedback.js';
 import { resolutionLineage } from './merge-queue.js';
+import {
+  POST_MERGE_JOB_DIR,
+  parsePostMergeJobEntries,
+  postMergeJobOperationMatches
+} from './post-merge-job.js';
 import { resolvePrRef } from './pr-poller.js';
 import {
   hasCurrentVerification,
@@ -392,7 +398,8 @@ import {
   checkRestoredWindow,
   deliveryWindowState,
   hasRestoredWindow,
-  restoredCandidates
+  restoredCandidates,
+  restoredClosePending
 } from './restored-window.js';
 import {
   RESULT_DEFER_TEXT,
@@ -526,6 +533,7 @@ import {
 import {
   hasVerificationOffer,
   inspectHandoffs,
+  restoredVerification,
   resumeVerification,
   verificationSlots
 } from './verification-handoff.js';
@@ -27634,10 +27642,7 @@ export function createScheduler(deps) {
       }
       /** @type {import('./queue-store.js').Queue} */
       const q = deps.store.snapshot(workspace);
-      const pending = !hubRecordAbsent(
-        hubAttemptDirectory(workspace, attempt_id),
-        'restored-close.json'
-      );
+      const pending = restoredClosePending(workspace, attempt_id);
       const prerequisite =
         isPrerequisiteWaitAttempt(attempt) && !!waitingEntryOf(q, bead_id);
       if (prerequisite) {
@@ -27753,7 +27758,7 @@ export function createScheduler(deps) {
       hubOwner(q, bead_id) ||
       q.session_handoffs[bead_id] ||
       deps.store.humanWaitBlocked?.(workspace, bead_id) ||
-      deps.store.launchBlocked?.(workspace, bead_id) ||
+      deps.store.launchBlocked?.(workspace, bead_id, undefined, attempt_id) ||
       Object.values(q.interactive_sessions).some(
         (record) =>
           record.settled_at === null &&
@@ -27925,6 +27930,474 @@ export function createScheduler(deps) {
   }
 
   /**
+   * Compare only this completion. Progress on a different Bead must not
+   * invalidate a ticket. Also checked by the queue's pre-publication guard.
+   *
+   * @param {Attempt} attempt
+   * @param {import('./queue-store.js').Queue} q
+   */
+  function restoredCompletionRevision(attempt, q) {
+    const { bead_id, attempt_id } = attempt;
+    const source = q.attempts[attempt_id] ?? attempt;
+    const intent = q.completion_intents[bead_id];
+    const done = q.done.filter((row) => row.bead_id === bead_id);
+    const landing = source.quickfix_landing;
+    const operations = Object.entries(q.repo_operations).filter(([, op]) =>
+      op.subjects.some((subject) => subject.bead_id === bead_id)
+    );
+    if (
+      source.hub_close_hold ||
+      source.session_unconfirmed ||
+      source.hub_unconfirmed ||
+      !source.repo ||
+      source.repo !== attempt.repo ||
+      source.late_delivery ||
+      source.status === 'discarded' ||
+      source.status === 'superseded' ||
+      source.status === 'failed' ||
+      source.status === 'stopped' ||
+      source.status === 'parked' ||
+      source.retry?.next_at != null ||
+      source.continuity?.reserved ||
+      source.continuity?.question ||
+      source.resume_reserved ||
+      // The reading outlives its wait, so it counts only at the same stop.
+      (source.prerequisite_wait &&
+        source.continuity?.phase === 'waiting' &&
+        source.continuity.stop_id === source.prerequisite_wait.stop_id) ||
+      window_inputs.has(attempt_id) ||
+      window_operations.has(attempt_id) ||
+      launching_children.has(attempt_id) ||
+      settling.has(attempt_id) ||
+      pausing.has(attempt_id) ||
+      closed_wait_turns.has(attempt_id) ||
+      resume_in_flight.has(attempt_id) ||
+      discard_fenced.has(attempt_id) ||
+      running.has(attempt_id) ||
+      waitingEntryOf(q, bead_id) ||
+      q.pr_wait.some((row) => row.bead_id === bead_id) ||
+      q.merge_queue.some((row) => row.bead_id === bead_id) ||
+      q.attempt_failure_resumes[bead_id]?.reservation ||
+      q.lineages.some(
+        (row) => row.bead_id === bead_id && row.next_at !== null
+      ) ||
+      q.fix_waits[bead_id]?.state === 'waiting' ||
+      q.cleanup_failed[bead_id] ||
+      q.unconfirmed_acceptances[bead_id] ||
+      q.followup_requests[bead_id]?.state === 'pending' ||
+      (intent &&
+        (intent.phase !== 'completed' ||
+          intent.active_op ||
+          intent.terminal_reason)) ||
+      done.length > 1 ||
+      done[0]?.other_merge_shas?.length ||
+      // A settled intent ends the merge even when its row kept an earlier step.
+      (!intent &&
+        done[0]?.cleanup_cursor &&
+        done[0].cleanup_cursor !== 'parent_close') ||
+      (landing &&
+        (landing.reason ||
+          landing.incident ||
+          landing.failed_step ||
+          landing.deploy_submitting ||
+          landing.deploy_operation_id ||
+          landing.deploy_skip_request_id ||
+          (landing.deploy_wait && landing.deploy_wait.state !== 'succeeded') ||
+          !['parent_close', 'no_change_close'].includes(
+            landing.cursor ?? ''
+          ))) ||
+      operations.some(
+        ([, op]) =>
+          op.execution_hold ||
+          !['succeeded', 'cancelled', 'failed'].includes(op.state)
+      )
+    ) {
+      return null;
+    }
+    // Notification projection and private role display data are not part
+    // of the settlement and can differ between the live and exported row.
+    const settlement = { ...source };
+    delete settlement.restored_window;
+    delete settlement.restored_window_reason;
+    delete settlement.role_evidence;
+    return continuationDigest({ settlement, done, intent, operations });
+  }
+
+  /**
+   * The landing cursor is durable only after the preceding steps. Confirm
+   * the remote and the receipts for the actual landing tree without running
+   * any of those steps again.
+   *
+   * @param {Attempt} source
+   * @param {import('./queue-store.js').Queue} q
+   * @param {string} head
+   * @param {string} landed
+   * @param {string|undefined} remote
+   */
+  async function restoredLanding(source, q, head, landed, remote) {
+    const { repo, bead_id, target_base } = source;
+    const gitRun = deps.gitRun;
+    if (!gitRun || !repo || !target_base || !/^[a-f0-9]{40}$/u.test(landed)) {
+      return null;
+    }
+    const tip = await remoteRef(
+      gitRun,
+      repo,
+      'origin',
+      'refs/heads/' + target_base
+    );
+    if (
+      !tip?.sha ||
+      !(await remoteContains(gitRun, repo, 'origin', landed, tip.sha, true))
+    ) {
+      return null;
+    }
+    if (remote) {
+      const origin = await gitRun(['remote', 'get-url', '--push', 'origin'], {
+        cwd: repo
+      });
+      if (
+        origin.code !== 0 ||
+        (origin.stdout.trim() !== remote &&
+          !sameRepository(origin.stdout.trim(), remote))
+      ) {
+        return null;
+      }
+    }
+    const policy = await resolveRepoOps({ repo, sha: landed, gitRun });
+    if ('ok' in policy) {
+      return null;
+    }
+    const operations = Object.entries(q.repo_operations).filter(
+      ([, op]) =>
+        op.repo_id === repo &&
+        op.target_base === target_base &&
+        provenSuccess(op) &&
+        !op.execution_hold &&
+        op.subjects.some(
+          (subject) =>
+            subject.bead_id === bead_id &&
+            (subject.merged_sha === landed ||
+              (op.kind === 'verify' &&
+                op.verify_stage === 'pre_merge' &&
+                subject.merged_sha === head))
+        )
+    );
+    const wait = source.quickfix_landing?.deploy_wait;
+    if (policy.deploy || wait) {
+      const deployment = operations.find(
+        ([id, op]) =>
+          op.kind === 'deploy' &&
+          (!wait || id === wait.operation_id) &&
+          (!policy.deploy || op.script_blob_sha === policy.deploy.blob_sha)
+      );
+      const target = deployment?.[1].target_sha;
+      if (
+        !target ||
+        !(await remoteContains(gitRun, repo, 'origin', landed, target, true))
+      ) {
+        return null;
+      }
+    }
+    if (
+      !source.quickfix_lane &&
+      policy.verify &&
+      !operations.some(
+        ([, op]) =>
+          op.kind === 'verify' &&
+          op.source !== 'manual' &&
+          op.verify_head_shas.includes(head)
+      )
+    ) {
+      return null;
+    }
+    const listed = await gitRun(
+      ['ls-tree', '-z', landed, '--', POST_MERGE_JOB_DIR + '/'],
+      { cwd: repo }
+    );
+    const jobs =
+      listed.code === 0 ? parsePostMergeJobEntries(listed.stdout) : null;
+    if (!jobs) {
+      return null;
+    }
+    const applied = jobs.map((entry) => {
+      const ledger = q.post_merge_jobs[entry.key];
+      const op = ledger && q.repo_operations[ledger.operation_id];
+      return ledger?.state === 'applied' &&
+        ledger.repo_id === repo &&
+        !ledger.forced &&
+        postMergeJobOperationMatches(entry.key, op, repo, true)
+        ? { ledger, op }
+        : null;
+    });
+    return applied.includes(null)
+      ? null
+      : { head, landed, tip: tip.sha, policy, applied };
+  }
+
+  /**
+   * A PR submission and the merge have different lifetimes. The done row
+   * joins the original head to the merge commit even for a squash.
+   *
+   * @param {string} workspace
+   * @param {Attempt} source
+   * @param {Record<string,any>} issue
+   * @param {import('./queue-store.js').Queue} q
+   * @param {import('./verification-handoff.js').RestoredVerification} check
+   */
+  async function independentCompletion(workspace, source, issue, q, check) {
+    const { attempt_id, bead_id, quickfix_landing: landing } = source;
+    const metadata = issue.metadata ?? {};
+    const closed = Date.parse(issue.closed_at);
+    const kind = noChangeCloseKind(issue.close_reason);
+    const reviewed = reviewSha(metadata.impl_review);
+    const done = q.done.find((row) => row.bead_id === bead_id);
+    const pins = judgeForeignPinShape(metadata);
+    const log = guardHook.readPushLog?.({
+      workspace,
+      attempt_id,
+      strict: true
+    });
+    if (
+      !pins.ok ||
+      pins.foreign ||
+      source.hub_initial_delivery?.target ||
+      !log ||
+      (!log.ok && log.reason !== 'absent') ||
+      !Number.isFinite(closed) ||
+      closed < (source.started_at ?? Infinity) ||
+      (metadata.route &&
+        (metadata.route === 'quick_fix') !== !!source.quickfix_lane)
+    ) {
+      return null;
+    }
+    const pushes = log.ok ? log.entries : [];
+    if (kind || landing?.cursor === 'no_change_close') {
+      if (
+        !source.quickfix_lane ||
+        !kind ||
+        source.done_kind !== kind ||
+        landing?.cursor !== 'no_change_close' ||
+        landing.reason !== null ||
+        landing.head_sha !== null ||
+        done?.merge_sha ||
+        metadata.pr_url ||
+        metadata.impl_review ||
+        metadata.exec_receipt ||
+        pushes.length ||
+        check.state !== 'ended' ||
+        check.candidate !== source.base_oid
+      ) {
+        return null;
+      }
+      return { kind, base: source.base_oid };
+    }
+    const history = metadata.review_authorship?.implementation;
+    if (
+      !reviewed ||
+      (history &&
+        (!Array.isArray(history) || history.at(-1)?.anchor !== reviewed)) ||
+      (metadata.exec_receipt &&
+        recordedLandingCommits(metadata.exec_receipt, null)?.at(-1) !==
+          reviewed) ||
+      (check.state !== 'none' && (check.head ?? check.candidate) !== reviewed)
+    ) {
+      return null;
+    }
+    let landed;
+    let remote = check.remote;
+    if (source.quickfix_lane) {
+      if (
+        landing?.cursor !== 'parent_close' ||
+        landing.head_sha !== reviewed ||
+        landing.reason !== null ||
+        done?.merge_sha ||
+        done?.pr_url ||
+        metadata.pr_url ||
+        source.done_kind
+      ) {
+        return null;
+      }
+      landed = reviewed;
+    } else {
+      const verified = /** @type {any} */ (source.verify_result);
+      const url = metadata.pr_url;
+      const pr = parsePrUrlStrict(url);
+      const intent = q.completion_intents[bead_id];
+      if (
+        landing ||
+        !pr ||
+        verified?.ok !== true ||
+        !['OPEN', 'MERGED'].includes(verified.pr_state) ||
+        (!pushes.length && check.candidate !== reviewed) ||
+        verified.pr_url !== url ||
+        verified.pr_number !== pr.number ||
+        (source.pr_url && source.pr_url !== url) ||
+        !done?.merge_sha ||
+        done.pr_url !== url ||
+        done.cleanup_cursor !== 'parent_close' ||
+        (done.cleanup_head_sha ?? intent?.merge_head_sha) !== reviewed ||
+        (done.head_ref && done.head_ref !== branchForBead(bead_id)) ||
+        (intent &&
+          (intent.target_base !== source.target_base ||
+            intent.subject.pr_url !== url ||
+            (intent.subject.head_sha && intent.subject.head_sha !== reviewed) ||
+            (intent.merge_head_sha && intent.merge_head_sha !== reviewed) ||
+            (intent.subject.merged_sha &&
+              intent.subject.merged_sha !== done.merge_sha)))
+      ) {
+        return null;
+      }
+      landed = done.merge_sha;
+      remote = url;
+    }
+    const last = pushes.at(-1);
+    const ref = source.quickfix_lane
+      ? source.target_base
+      : branchForBead(bead_id);
+    const commits = recordedLandingCommits(null, issue.close_reason);
+    if (
+      (last &&
+        (last.local_oid !== reviewed ||
+          last.remote_oid === reviewed ||
+          last.remote_ref !== 'refs/heads/' + ref)) ||
+      (commits?.length && commits.at(-1) !== landed)
+    ) {
+      return null;
+    }
+    const result = await restoredLanding(source, q, reviewed, landed, remote);
+    return result && { result, pushes };
+  }
+
+  /**
+   * Re-read the original settlement, including transferred attempts. Only
+   * the live suffix has insertion order. Archived intervals must establish
+   * their order without ties or overlapping implementations.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {string} turn
+   * @param {any} control
+   * @param {any} owner
+   */
+  async function restoredCompletion(workspace, attempt, turn, control, owner) {
+    const { bead_id, attempt_id, repo, runner, session_id } = attempt;
+    /** @type {import('./queue-store.js').Queue} */
+    const q = deps.store.snapshot(workspace);
+    /** @type {Attempt|null} */
+    const source = deps.store.readAttempt(workspace, bead_id, attempt_id);
+    if (
+      !source ||
+      !repo ||
+      source.attempt_id !== attempt_id ||
+      source.bead_id !== bead_id ||
+      source.runner !== runner ||
+      source.session_id !== session_id ||
+      source.repo !== repo ||
+      !automaticImplementationHub(source) ||
+      source.hub_phase !== 'closed' ||
+      !source.started_at ||
+      !Number.isSafeInteger(source.started_at) ||
+      !source.finished_at ||
+      !Number.isSafeInteger(source.finished_at) ||
+      source.finished_at < source.started_at ||
+      source.interactive?.pane_id !== owner.pane_id ||
+      source.status !== attempt.status ||
+      source.started_at !== attempt.started_at ||
+      source.finished_at !== attempt.finished_at ||
+      source.target_base !== attempt.target_base ||
+      !restoredCompletionRevision(source, q) ||
+      !restoredAuthority(workspace, source, q, 'completed') ||
+      typeof control.shared_operation !== 'boolean' ||
+      typeof control.interruptible !== 'boolean' ||
+      control.active !== true ||
+      control.phase !== 'work' ||
+      control.state !== 'running' ||
+      control.commands_stopped !== false ||
+      control.children_stopped !== false ||
+      control.edits_stopped !== false ||
+      control.request ||
+      control.pending_resume ||
+      control.decision ||
+      control.queued_decision ||
+      control.cancelled ||
+      control.paused ||
+      !control.worktree ||
+      deps.worktree.pathFor?.(repo, bead_id) !== control.worktree
+    ) {
+      return null;
+    }
+    if (!q.attempts[attempt_id]) {
+      /** @type {Attempt[]} */
+      const history = deps.store.readAttemptsForBead(workspace, bead_id, true);
+      const start = source.started_at;
+      if (
+        !history.some((row) => row.attempt_id === attempt_id) ||
+        history.some(
+          (row) =>
+            row.attempt_id !== attempt_id &&
+            isImplementationSource(row) &&
+            (!row.finished_at ||
+              row.finished_at >= start ||
+              row.resumed_from === attempt_id)
+        )
+      ) {
+        return null;
+      }
+    }
+    const [issue, snap] = await Promise.all([
+      deps.bd.readIssue?.(bead_id),
+      deps.bd.snapshotBead(bead_id)
+    ]);
+    if (
+      issue?.id !== bead_id ||
+      issue.status !== 'closed' ||
+      snap.status !== 'closed' ||
+      (snap.bead_id && snap.bead_id !== bead_id) ||
+      snap.repo !== repo ||
+      (snap.target_base && snap.target_base !== source.target_base) ||
+      Object.hasOwn(snap, 'awaiting_user') ||
+      Object.hasOwn(issue.metadata ?? {}, 'awaiting_user') ||
+      (issue.assignee && issue.assignee !== source.claim_actor) ||
+      !(Date.parse(issue.closed_at) >= source.started_at)
+    ) {
+      return null;
+    }
+    const check = await restoredVerification(
+      workspace,
+      source,
+      control.worktree
+    );
+    if (
+      check.state === 'unknown' ||
+      check.state === 'active' ||
+      (check.state === 'none' && control.shared_operation) ||
+      (check.state === 'push' &&
+        (!source.quickfix_lane || originalHubProcessHold(owner) !== null))
+    ) {
+      return null;
+    }
+    const independent =
+      turn === 'interrupted' ||
+      source.status !== 'done' ||
+      check.state === 'push';
+    const result = independent
+      ? await independentCompletion(workspace, source, issue, q, check)
+      : 'done';
+    if (
+      !result ||
+      !isDeepStrictEqual(issue, await deps.bd.readIssue?.(bead_id)) ||
+      !isDeepStrictEqual(
+        source,
+        deps.store.readAttempt(workspace, bead_id, attempt_id)
+      )
+    ) {
+      return null;
+    }
+    return continuationDigest({ issue, repo, turn, source, result, check });
+  }
+
+  /**
    * Only an existing automatic path supplies a basis. A person's resume
    * can observe absence, never issue a close.
    *
@@ -27954,6 +28427,9 @@ export function createScheduler(deps) {
         basis,
         authority: (q) =>
           basis ? restoredAuthority(workspace, attempt, q, basis) : null,
+        completionRevision: (q) => restoredCompletionRevision(attempt, q),
+        completed: (turn, control, owner) =>
+          restoredCompletion(workspace, attempt, turn, control, owner),
         verify: async () =>
           !!basis && verifyRestoredReturn(workspace, attempt, basis),
         list: async () => {

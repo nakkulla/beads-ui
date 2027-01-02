@@ -47,6 +47,7 @@ import {
 import { createScheduler } from './scheduler.js';
 import { specAuthoringEvidence } from './spec-authoring.js';
 import {
+  attemptRecordPath,
   beadTimelinePath,
   directPrerequisitesPath,
   queueFilePath,
@@ -3189,6 +3190,440 @@ rc = pytest.main(["-v","--tb=short","-p","no:cacheprovider",repo + "/tests/sessi
 assert rc == 0 and len(plugin.passed) == (13 if dialog else 14) and plugin.passed == plugin.expected, (provider, rc, plugin.expected - plugin.passed)
 print(suite,"verified",provider,len(plugin.passed))
 `;
+
+// Keep the pane, process checks, opening ledger, conditional close and status
+// on the installed hub. The child speaks one JSON line at a time to this Worker.
+const RESTORED_DRIVER = String.raw`
+import contextlib, hashlib, json, os, re, subprocess, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+import pytest
+release, repo, state, node = sys.argv[1:]
+sys.path[:0] = [release, repo + "/tests/session_hub", repo + "/tests", repo + "/src/claude/scripts/discord-bridge", repo + "/src"]
+import shell.lib
+shell.lib.__path__.append(repo + "/src/shell/lib")
+from shell.lib.session_hub import mux as mapping, api_v1, claude, delivery, env, herdr, procs, window_handoff, worker_restored, worker_session, worker_text
+from session_hub.test_worker_restored_herdr import RUNNER, server, until, save
+from session_hub.test_worker_restored import FIXTURES, IDLE, codex_call
+assert Path(worker_restored.__file__).resolve().is_relative_to(Path(release).resolve())
+caps = api_v1.capabilities()
+assert caps["worker_restored"]["completed_evidence"] == 1
+root = Path.cwd().resolve()
+original = {os.path.realpath(p) for p in (herdr.default_socket(), os.getenv("HERDR_SOCKET_PATH")) if p}
+launch = time.time_ns() // 1000
+subprocess.run(["cc","-x","c","-","-o","codex"],input=RUNNER,text=True,check=True)
+# The recording is wider and taller than this pane. Keep its input box in view.
+rows = [re.sub("─{40,}","─"*40,row) for row in (FIXTURES / IDLE["claude"]).read_text().split("\n") if "focus-events" not in row]
+while not re.sub(r"\x1b\[[0-9;?]*[A-Za-z]","",rows[-1]).strip():
+    rows.pop()
+screen = "\r\n".join(rows)
+program = RUNNER.replace(r'printf("\033[1m›\033[0m \033[2mReady\033[0m\r\n");',
+                         'fputs(' + json.dumps(screen, ensure_ascii=False).replace(r"\u001b",r"\033") + ',stdout);')
+assert program != RUNNER
+subprocess.run(["cc","-x","c","-","-o","claude"],input=program,text=True,check=True)
+time.sleep(max(0,(launch + 3000000 - time.time_ns() // 1000)/1e6))
+boot = time.time_ns() // 1000
+stamp = datetime.fromtimestamp((boot-100000)/1e6,timezone.utc).isoformat()
+def send(value):
+    print(json.dumps(value),flush=True)
+
+with pytest.MonkeyPatch.context() as patch, contextlib.contextmanager(server.__wrapped__)(patch) as mux:
+    home = Path(mux.socket).parent
+    assert home == Path.home() and home.name.startswith("hwc-") and mux.socket == str(home / "api.sock")
+    assert Path(mux.socket).is_socket() and os.path.realpath(mux.socket) not in original
+    listener = procs.proc_info(mux.server_pid())
+    assert listener and listener.comm == "herdr" and listener.ppid == os.getpid() and listener.start > boot
+    patch.setenv("XDG_STATE_HOME",state)
+    patch.setenv("CLAUDE_BRIDGE_DIR",str(home / "bridge"))
+    patch.setattr(procs,"boot_time_us",lambda: boot)
+    journal = delivery.Journal(home / "journal")
+    config = env.Config(allowed_roots=[str(root)],herdr=env.HerdrConfig(socket=mux.socket),claude_bin=str(root/"claude"))
+    neighbor = mux.open_window("restored",str(root),["/bin/sh"],"neighbor")
+    cases, agents, closed = {}, {}, []
+    patch.setattr(claude.ClaudeRuntime,"list_live",lambda *args:
+                  [dict(sessionId=sid,pid=pid,status="idle",cwd=str(root)) for sid,pid in agents.items() if procs.proc_info(pid)])
+    transport = herdr.call
+    active, injected = None, False
+    def observe(socket,method,params=None,**kwargs):
+        global injected
+        assert socket == mux.socket
+        if active and active["case"] == "input" and method == "pane.list" and not injected:
+            with journal._transaction() as db:
+                injected = bool(worker_restored.pending(db,str(root),active["id"]))
+            if injected:
+                transport(socket,"pane.send_keys",dict(pane_id=active["pane"],keys=["x"]))
+                until(lambda: transport(socket,"fork.window.read",dict(pane_id=active["pane"],action="inspect"))["input_gen"]>0)
+        if method == "fork.window.close_pane":
+            assert active and params["ticket"] and params["pane_id"] == active["pane"]
+            closed.append(active["id"])
+        return transport(socket,method,params,**kwargs)
+    patch.setattr(herdr,"call",observe)
+    def shared_check(key,folder):
+        def digest(value):
+            return hashlib.sha256(json.dumps(value,separators=(",",":")).encode()).hexdigest()
+        host = root/"bin/verification-resources"
+        host.parent.mkdir(exist_ok=True)
+        directory = root/".local/state/bdui/verification-v1"
+        request = dict(version=1,workspace="beads-ui",route="check",kind="test",scope="full",stage="pre-handoff",
+                       owner=key,attempt_id=key,bead_id=key,owner_pid=999991,worktree=str(root),candidate="a"*40,
+                       handoff=True,request_id="check-"+key)
+        name = str(directory/digest(request["request_id"]))
+        output = name+"-fb661680-4582-41c5-bfb2-09524a591006"
+        record = dict(request=request,pid=999993,output=output,worker_control=str(folder/"control.json"),host=str(host))
+        binding = digest(record)
+        save(Path(name+".json"),record)
+        save(Path(name+".request"),request)
+        save(directory/("attempt-"+digest(key)),dict(file=name+".json",journal=name+".json",attempt_id=key,
+             repo=str(root),bead_id=key,worktree=str(root),candidate="a"*40,ticket=3,generation=1,binding=binding,
+             remaining="implementation",wrapper=dict(pid=999993,pgid=999991,started_at=launch//1000+10)))
+        save(Path(output+".accepted"),dict(ticket=3,generation=1,attempts=0,accepted_ms=launch//1000+100))
+        save(Path(output+".capture"),dict(ok=True))
+        save(Path(output+".exit"),dict(binding=binding,exit=0,hash=hashlib.sha256(Path(output+".capture").read_bytes()).hexdigest()))
+        save(Path(name+".json.decision"),dict(accepted=True,binding=binding,ticket=3,owner=dict(pid=999991,pgid=999991,started_at=launch//1000)))
+        save(Path(name+".json.done"),dict(ticket=3,exit=0,at_ms=launch//1000+500))
+        save(Path(name+".json.resume"),dict(ticket=3,binding=binding,at_ms=launch//1000+550,phase="implementation"))
+        status = dict(version=1,ticket=3,generation=1,attempts=1,attempt_limit=1,kind="test",scope="full",
+                      candidate="a"*40,state="finished",child_live=False,exit=0,accepted_ms=launch//1000+100,
+                      started_ms=launch//1000+200,finished_ms=launch//1000+300,confirmed_ms=launch//1000+400)
+        host.write_text("#!"+node+"\nif(process.argv[3]!=='status')process.exit(1);console.log(JSON.stringify("+json.dumps(status)+"))")
+        host.chmod(0o700)
+    def open_case(n,agent,case):
+        sid = f"00000000-0000-4000-8000-{n:012d}"
+        key = f"test-{n}"
+        folder = worker_session.record_path(str(root),key).parent
+        log = root/sid
+        if agent == "codex":
+            prefix = [dict(type="session_meta",payload=dict(id=sid,cwd=str(root))),
+                      dict(type="event_msg",payload=dict(type="task_started",turn_id=key))]
+            tail = []
+            if case == "ended":
+                for i in range([1,10,4,3,3][n-1]):
+                    tail.extend(codex_call("start"+str(i),'await eval(load("run"))()',dict(session_id=101+i)))
+                    tail.extend(codex_call("poll"+str(i),f"text(await tools.write_stdin({{session_id:{101+i}}}))",
+                                           dict(session_id=101+i,chunk_id=str(i),output="",wall_time_seconds=1,original_token_count=0)))
+            if case != "interrupted":
+                tail.append(dict(type="event_msg",payload=dict(type="task_complete",turn_id=key)))
+        else:
+            prefix = [dict(type="user",uuid=key,cwd=str(root),sessionId=sid,message=dict(content="work")),
+                      dict(type="assistant",uuid="answer",sessionId=sid,message=dict(content="ok"))]
+            tail = [] if case=="interrupted" else [
+                dict(type="system",subtype="turn_duration",uuid="end",sessionId=sid),
+                dict(type="system",subtype="compact_boundary",uuid="boundary",logicalParentUuid="end",compactMetadata=dict(trigger="auto")),
+                dict(type="user",uuid="summary",parentUuid="boundary",isCompactSummary=True,isVisibleInTranscriptOnly=True,message=dict(content="sum")),
+                dict(type="attachment",attachment=dict(type="model"))]
+        lines = lambda rows: "".join(json.dumps(dict(row,timestamp=stamp))+"\n" for row in rows)
+        log.write_text(lines(prefix+tail)+('{"type":"cost-state"}\n' if agent=="claude" else ""))
+        owner = dict(attempt_id=key,bead_id=key,mux="herdr",pane_id=f"w99:p{n}",bootstrap_pid=999991,
+                     bootstrap_started_at=launch//1000,pane_group=999991)
+        route = dict(origin="adoptable",agent=agent,root_dir=str(root),cwd=str(root),attempt_id=key,
+                     front_end=dict(option=delivery.WORKER_LANE,value=key),continuity=True,terminal="old-"+key,
+                     pane_id=owner["pane_id"],launch_owner=[999991,launch],worker_owner=[999992,launch+1])
+        window = journal.opened(mux.socket,route["terminal"],key,route,sid,launch+1, since=launch/1e6)
+        journal.bind(window,sid,launch+1,log)
+        basic = case=="basic"
+        save(folder/"control.json",dict(version=1,root_dir=str(root),attempt_id=key,agent=agent,bead_id=key,
+             session_id=sid,window_id=window,owner=route["worker_owner"],generation=launch+1,socket=mux.socket,
+             pane=route["pane_id"],terminal=route["terminal"],worktree=str(root),turn=key,
+             cursor=log.stat().st_size if basic else len(lines(prefix).encode()),active=True,phase="work",
+             state="idle" if basic else "running",position="implementation",commands_stopped=basic,edits_stopped=basic,
+             children_stopped=basic,shared_operation=n==6,interruptible=not basic and n!=6))
+        save(folder/"owner.json",owner)
+        save(folder/"conversation.json",dict(attempt_id=key,session_id=sid) if agent=="claude" else dict(owner,session_id=sid))
+        if n==6:
+            shared_check(key,folder)
+        pane = mux.open_window("restored",str(root),[str(root/agent),"resume" if agent=="codex" else "--resume",sid,case],key)
+        until(lambda: ("Ready" if agent=="codex" else "Claude") in (mux.screen_text(pane.id) or ""))
+        mux.call("pane.report_agent",dict(pane_id=pane.id,source="herdr:"+agent,agent=agent,state="idle",agent_session_id=sid))
+        for marker,value in (("@hub_opened","1"),("@bdui_continuity","1"),("@bdui_worker_attempt",key)):
+            assert mux.set_pane_option(pane.id,marker,value)
+        if agent=="claude":
+            agents[sid] = pane.pid
+        save(folder/"gone.json",dict(owner,code=None,restored=True,at=time.time_ns()//1000000))
+        if case=="question":
+            journal.publish(window,"question","pending",question_state="closed_unanswered")
+        if case=="draft":
+            (root/"draft").touch()
+            until(lambda:"unsent" in (mux.screen_text(pane.id) or ""))
+        if case=="text":
+            with journal._transaction() as db:
+                worker_text.schema(db)
+                db.execute("INSERT INTO worker_texts(message_id,session_id,state) VALUES ('51',?,'queued')",(sid,))
+        if case=="reservation":
+            with journal._transaction() as db:
+                window_handoff._schema(db)
+                db.execute("INSERT INTO window_requests(root,attempt,id,stage,request) VALUES (?,?,?,?,?)",
+                           (str(root),key,"human","reserved","{}"))
+        cases[key]=dict(id=key,agent=agent,sid=sid,case=case,pane=pane.id,pid=pane.pid)
+    for n,case in enumerate(["ended"]*9+["interrupted"]*2+["input","draft","question","text","reservation","owner","reopened"],1):
+        open_case(n,"claude" if n in (6,7,8,9,11) else "codex",case)
+    send(dict(boot=boot//1000,launch=launch//1000,root=str(root),caps=caps))
+    for line in sys.stdin:
+        op,body = json.loads(line)
+        assert mux.server_pid()==listener.pid and mux._pane(neighbor.id)["terminal_id"]==neighbor.terminal
+        if op=="prepare":
+            open_case(19+body,"codex","basic")
+            send(list(cases.values()))
+        elif op=="list":
+            send([dict(pane=p["pane_id"],dead="0",mux="herdr",attempt_id=mapping.row_tokens(p).get("bdui_worker_attempt"),
+                       session_id=mapping.row_session_id(p)) for p in mux.call("pane.list")["panes"]])
+        elif op=="check":
+            assert all(mux._pane(c["pane"]) and procs.proc_info(c["pid"]) for key,c in cases.items() if key not in closed)
+            assert injected == body
+            send(closed)
+        elif op=="stop":
+            break
+        else:
+            active=cases[body["attempt_id"]]
+            result=worker_restored.command(journal,op,body,config)
+            if op=="close" and active["id"] in closed:
+                until(lambda: mux._pane(active["pane"]) is None and procs.proc_info(active["pid"]) is None)
+            send(result)
+            active=None
+`;
+
+test.skipIf(process.env.SESSION_HUB_LIVE_HERDR !== '1')(
+  'C1 discovers completed panes on an isolated Herdr and reconciles each close once after restart',
+  async () => {
+    const { spawn } = await import('node:child_process');
+    const { createInterface } = await import('node:readline');
+    const home = process.env.SESSION_HUB_TEST_HOME || os.homedir();
+    const release = fs.realpathSync(
+      path.join(home, '.local/share/session-hub/current')
+    );
+    const dotfiles = path.join(home, 'GitHub/dotfiles');
+    const sandbox = fs.realpathSync(
+      fs.mkdtempSync(path.join(os.tmpdir(), 'restored-c1-'))
+    );
+    const state = path.join(sandbox, 'state');
+    vi.stubEnv('XDG_STATE_HOME', state);
+    vi.stubEnv('HOME', sandbox);
+    fs.mkdirSync(path.join(sandbox, '.local/bin'), { recursive: true });
+    fs.symlinkSync(
+      path.join(home, '.local/bin/herdr'),
+      path.join(sandbox, '.local/bin/herdr')
+    );
+    const child = spawn(
+      path.join(dotfiles, '.venv/bin/python'),
+      [
+        '-B',
+        '-u',
+        '-c',
+        RESTORED_DRIVER,
+        release,
+        path.join(dotfiles, '.worktrees/.repo-ops-deploy'),
+        state,
+        process.execPath
+      ],
+      {
+        cwd: sandbox,
+        env: {
+          HOME: sandbox,
+          TMPDIR: sandbox,
+          PATH: process.env.PATH,
+          XDG_STATE_HOME: state,
+          XDG_CACHE_HOME: path.join(sandbox, 'cache'),
+          XDG_CONFIG_HOME: path.join(sandbox, 'config'),
+          XDG_DATA_HOME: path.join(sandbox, 'data'),
+          SESSION_HUB_LIVE_HERDR: '1',
+          PYTHONDONTWRITEBYTECODE: '1'
+        }
+      }
+    );
+    let errors = '';
+    child.stderr.on('data', (chunk) => {
+      errors += chunk;
+    });
+    const exit = new Promise((resolve) => {
+      child.once('error', (error) => {
+        errors += error.message;
+        resolve(-1);
+      });
+      child.once('close', resolve);
+    });
+    const lines = createInterface({ input: child.stdout })[
+      Symbol.asyncIterator
+    ]();
+    /** @param {string} [op]
+     * @param {any} [body] */
+    async function exchange(op, body) {
+      if (op) {
+        child.stdin.write(JSON.stringify([op, body]) + '\n');
+      }
+      const line = await lines.next();
+      if (line.done) {
+        throw new Error(errors || 'missing isolated hub response');
+      }
+      return JSON.parse(line.value);
+    }
+    const launch = vi.fn();
+    const sha = 'a'.repeat(40);
+    try {
+      const { root, boot, launch: started, caps } = await exchange();
+      expect(root).toBe(sandbox);
+      const uptime = vi
+        .spyOn(os, 'uptime')
+        .mockImplementation(() => (Date.now() - boot) / 1000);
+      onTestFinished(() => uptime.mockRestore());
+      const expected = /** @type {string[]} */ ([]);
+      const modes = [
+        [false, false],
+        [true, false],
+        [false, true],
+        [true, true]
+      ];
+      for (const [i, [worker, hub]] of modes.entries()) {
+        const cases = await exchange('prepare', i);
+        expect(cases).toHaveLength(19 + i);
+        const store = createQueueStore();
+        for (const item of cases) {
+          const attempt = {
+            bead_id: item.id,
+            attempt_id: item.id,
+            runner: item.agent,
+            session_id: item.sid,
+            repo: root,
+            status: 'done',
+            transport: 'hub',
+            hub_phase: 'closed',
+            started_at: started,
+            finished_at: boot - 1,
+            target_base: 'main',
+            interactive: {
+              pane_id: readHubRecord(
+                hubAttemptDirectory(root, item.id),
+                'owner.json',
+                item.id
+              ).pane_id,
+              mux: 'herdr'
+            },
+            ...(item.case === 'interrupted'
+              ? {
+                  quickfix_lane: true,
+                  quickfix_landing: {
+                    cursor: 'parent_close',
+                    head_sha: sha,
+                    reason: null
+                  }
+                }
+              : {})
+          };
+          const archive = attemptRecordPath(root, item.id, item.id);
+          fs.mkdirSync(path.dirname(archive), { recursive: true });
+          fs.writeFileSync(archive, JSON.stringify(attempt));
+        }
+        // A legacy peer has only the base protocol. Restrict the corresponding
+        // boundary and reject any extended call that escapes it.
+        const supported = structuredClone(caps);
+        if (!hub) {
+          delete supported.worker_restored.completed_evidence;
+        }
+        const statuses = /** @type {string[]} */ ([]);
+        const calls = /** @type {string[]} */ ([]);
+        const driver = async (
+          /** @type {string} */ operation,
+          /** @type {any} */ body
+        ) => {
+          if (operation === 'capabilities') {
+            const result = structuredClone(supported);
+            if (!worker) {
+              delete result.worker_restored.completed_evidence;
+            }
+            return { ...result, ok: true };
+          }
+          if (!operation.startsWith('worker-restored ')) {
+            throw new Error(operation);
+          }
+          if (body.completed_evidence && !(worker && hub)) {
+            throw new Error('unsupported evidence');
+          }
+          const op = operation.split(' ')[1];
+          const result = await exchange(op, body);
+          if (op === 'close') {
+            calls.push(body.attempt_id);
+          }
+          if (
+            op === 'status' &&
+            result.outcome === 'completed' &&
+            result.state === 'absent'
+          ) {
+            statuses.push(body.attempt_id);
+          }
+          return { ...result, ok: true, mux: 'herdr' };
+        };
+        const restart = () =>
+          createScheduler(
+            /** @type {any} */ ({
+              store,
+              workerDelivery: { hub: driver, connect: () => {} },
+              interactiveLauncher: {
+                launch,
+                listPanesExtended: async (
+                  /** @type {string} */ _marker,
+                  extended = false
+                ) => ({
+                  ok: true,
+                  rows: extended ? await exchange('list') : []
+                })
+              },
+              bd: {
+                snapshotBead: async () => ({
+                  repo: root,
+                  target_base: 'main',
+                  status: 'closed'
+                }),
+                readIssue: async (/** @type {string} */ id) => ({
+                  id,
+                  status: id === 'test-18' ? 'open' : 'closed',
+                  ...(id === 'test-17' ? { assignee: 'another-owner' } : {}),
+                  closed_at: new Date(boot - 2).toISOString(),
+                  ...(['test-10', 'test-11'].includes(id)
+                    ? {
+                        close_reason: 'landed: ' + sha,
+                        metadata: { impl_review: 'codex@' + sha }
+                      }
+                    : {})
+                })
+              },
+              gitRun: async (/** @type {string[]} */ args) => ({
+                code: args[0] === 'show' ? 1 : 0,
+                stdout:
+                  args[0] === 'ls-remote' ? sha + '\trefs/heads/main' : '',
+                stderr: ''
+              }),
+              worktree: { pathFor: () => root }
+            })
+          );
+        const targets = ['test-' + (19 + i)];
+        if (worker && hub) {
+          targets.push(
+            ...Array.from({ length: 11 }, (_, k) => 'test-' + (k + 1))
+          );
+        }
+        expected.push(...targets);
+
+        await restart().reconcileInteractiveSessions(root);
+        await restart().reconcileInteractiveSessions(root);
+        const effects = await exchange('check', worker && hub);
+
+        expect(effects.sort()).toEqual([...expected].sort());
+        expect(statuses.sort()).toEqual([...targets].sort());
+        expect(calls.filter((id) => id !== 'test-12').sort()).toEqual(
+          [...targets].sort()
+        );
+        expect(launch).not.toHaveBeenCalled();
+      }
+      child.stdin.end(JSON.stringify(['stop', null]) + '\n');
+      expect(await exit, errors).toBe(0);
+    } finally {
+      if (!child.stdin.writableEnded) {
+        child.stdin.end();
+      }
+      await exit;
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  },
+  540000
+);
 
 test.skipIf(process.env.SESSION_HUB_LIVE_HERDR !== '1').each(['C1', 'C2'])(
   '%s submits through the installed hub and a disposable Herdr for all provider cases',
