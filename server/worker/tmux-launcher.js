@@ -241,6 +241,7 @@ const EXIT_WAIT_S = 10;
  * @property {string} [attempt_id]
  * @property {string} [attempt_dir]
  * @property {Record<string,any>} [worker_control]
+ * @property {string} [conversation_root]
  * @property {boolean} [automatic]
  * @property {boolean} [restore_only] - Open an existing conversation without a prompt, trust changes or new permission flags.
  * @property {boolean} [stream_job]
@@ -566,6 +567,17 @@ function defaultLaunchFlags(runner) {
  * @typedef {{ ok: true, result: Record<string, any> } | { ok: false, error: 'no_server'|'timeout'|'closed'|'invalid_response', lost: boolean }} HerdrWindowReply
  */
 
+function herdrSocket() {
+  return (
+    process.env.HERDR_SOCKET_PATH ||
+    path.join(
+      process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'),
+      'herdr',
+      'herdr.sock'
+    )
+  );
+}
+
 /**
  * @param {string} method
  * @param {Record<string, unknown>} params
@@ -573,13 +585,7 @@ function defaultLaunchFlags(runner) {
  * @returns {Promise<HerdrWindowReply>}
  */
 export function requestHerdrWindow(method, params, limits = {}) {
-  const socket_path =
-    process.env.HERDR_SOCKET_PATH ||
-    path.join(
-      process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'),
-      'herdr',
-      'herdr.sock'
-    );
+  const socket_path = herdrSocket();
   const id = randomUUID();
   return new Promise((resolve) => {
     const socket = net.createConnection(socket_path);
@@ -1475,7 +1481,13 @@ export function createTmuxLauncher(deps = {}) {
                   'BDUI_SESSION_CONTROL'
                 ].map((name) => [name, extra_env[name]])
               )
-            : {}
+            : input.conversation_root
+              ? {
+                  WORKFLOW_REPO_ROOT: input.conversation_root,
+                  WORKFLOW_BEAD_ID: input.key,
+                  BDUI_ATTEMPT_ID: input.attempt_id
+                }
+              : {}
           : extra_env
       )
         .filter(([name]) => name !== 'CODEX_HOME' || codex_home === null)
@@ -1541,6 +1553,27 @@ export function createTmuxLauncher(deps = {}) {
           ? { opening_uncertain: value.status === 'launched' }
           : {})
       };
+    }
+    // Continuous launches use the attempt as their main marker. The
+    // startup policy reads the separate issue marker, just like the hub
+    // opening's front_end. An older server may lack this optional surface.
+    if (
+      value.status === 'launched' &&
+      input.worker_control &&
+      input.marker === ATTEMPT_PANE_MARKER &&
+      input.attempt_id === input.key &&
+      muxOf(value.mux) === 'herdr'
+    ) {
+      const marked = await herdrRequest('pane.report_metadata', {
+        pane_id: location.pane,
+        source: 'beads-ui',
+        tokens: {
+          [SESSION_LANE_PANE_MARKER.slice(1)]: input.worker_control.bead_id
+        }
+      }).catch(() => null);
+      if (!marked?.ok) {
+        log('startup marker unavailable for %s', input.key);
+      }
     }
     /** @type {LaunchPlacement} */
     const placement =
@@ -1839,6 +1872,50 @@ export function createTmuxLauncher(deps = {}) {
     return herdrRequest('fork.window.capabilities', {});
   }
 
+  /**
+   * @param {string} pane_id
+   * @param {string} attempt_id
+   */
+  async function markAttempt(pane_id, attempt_id) {
+    const reply = await herdrRequest('pane.report_metadata', {
+      pane_id,
+      source: 'beads-ui',
+      tokens: { [ATTEMPT_PANE_MARKER.slice(1)]: attempt_id }
+    });
+    return reply.ok;
+  }
+
+  /** @param {string} pane */
+  async function dialogTarget(pane) {
+    const reply = await herdrRequest('fork.window.read', {
+      pane_id: pane,
+      action: 'inspect'
+    });
+    if (!reply.ok) {
+      return null;
+    }
+    const { code, action, target, foreground } = reply.result;
+    if (
+      code !== 'applied' ||
+      action !== 'inspect' ||
+      target?.pane_id !== pane ||
+      typeof target.terminal_id !== 'string' ||
+      !target.terminal_id ||
+      !Number.isSafeInteger(foreground?.pgid) ||
+      foreground.pgid <= 0 ||
+      !Number.isSafeInteger(foreground.start) ||
+      foreground.start <= 0
+    ) {
+      return null;
+    }
+    return {
+      pane,
+      socket: herdrSocket(),
+      terminal: target.terminal_id,
+      owner: [foreground.pgid, foreground.start]
+    };
+  }
+
   /** @param {string} pane_id */
   function herdrWindowRead(pane_id) {
     return herdrRequest('fork.window.read', { pane_id, action: 'close_pane' });
@@ -1889,6 +1966,8 @@ export function createTmuxLauncher(deps = {}) {
     listPanesExtended,
     paneAlive,
     herdrWindowCapabilities,
+    markAttempt,
+    dialogTarget,
     herdrWindowRead,
     herdrWindowClosePane,
     terminalProcesses,

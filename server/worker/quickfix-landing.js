@@ -219,7 +219,9 @@ function isHygieneBead(issue) {
  */
 
 /**
- * @typedef {{ attempt_id: string, bead_id: string, target_base: string, job_retry?: boolean, automatic_retry?: boolean, confirmed_push?: import('./hub-delivery.js').ConfirmedPush, observe_current?: () => boolean, before_effect?: () => Promise<boolean> }} QuickfixLandingInput
+ * @typedef {{ attempt_id: string, bead_id: string, target_base: string, job_retry?: boolean, automatic_retry?: boolean, confirmed_push?: import('./hub-delivery.js').ConfirmedPush, observe_current?: () => boolean, before_effect?: () => Promise<boolean>, ended_attempt?: Attempt, keep_worktree?: () => boolean }} QuickfixLandingInput
+ * `keep_worktree` says a person's window still works in the folder. The
+ * landing then stops short of its cleanup and goes on once the window is gone.
  * @typedef {{ ok: true, pending?: true }|{ ok: false, reason: string, step: string|null, incident?: string, detail?: any }} QuickfixLandingResult
  */
 
@@ -257,7 +259,7 @@ function cleanupBackupReceipt(value) {
  *   repo: string,
  *   store: {
  *     updateAttempt: (workspace: string, input: { attempt_id: string, patch: Partial<Attempt> }) => unknown,
- *     moveToDone: (workspace: string, input: { bead_id: string, attempt_id: string, patch: Partial<Attempt> }) => unknown,
+ *     moveToDone: (workspace: string, input: { bead_id: string, attempt_id: string, patch: Partial<Attempt>, delivered_attempt?: Attempt }) => {ok:boolean},
  *     snapshot: (workspace: string) => unknown,
  *     recordPostMergeJobIntent?: (workspace: string, input: any) => unknown,
  *     applyPostMergeJob?: (workspace: string, input: any) => unknown
@@ -743,23 +745,21 @@ export function createQuickfixLanding(deps) {
   }
 
   /**
-   * @param {string} attempt_id
+   * @param {QuickfixLandingInput} input
    * @param {QuickfixLandingReason|string} reason
    * @param {'base_containment'|'repo_operations'|'post_merge_jobs'|'branch_cleanup'|'parent_close'|'no_change_close'|null} step
    * @param {string|null} head_sha
    * @param {LandingExtra} [extra]
    * @param {BoundPosition|null} [bound] - The head-bound cursor this pass
    * resumed from; see {@link storedPosition}.
-   * @returns {{ ok: false, reason: string, step: string|null, incident: string, detail?: { manager_reason: string|null, worktree_removed: boolean, branch_removed: boolean, backup?: CleanupBackupReceipt } }}
+   * @returns {{ ok: false, reason: string, step: string|null, incident?: string, detail?: { manager_reason: string|null, worktree_removed: boolean, branch_removed: boolean, backup?: CleanupBackupReceipt } }}
    */
-  function fail(
-    attempt_id,
-    reason,
-    step,
-    head_sha,
-    extra = null,
-    bound = null
-  ) {
+  function fail(input, reason, step, head_sha, extra = null, bound = null) {
+    if (input.ended_attempt && step === null) {
+      // A failed lookup has no new landing to attach to the ended attempt.
+      return { ok: false, reason, step };
+    }
+    const { attempt_id } = input;
     // One incident per failure (UI-lx9o §4.2): a failure a repo operation
     // settled — a post-merge job run, a deploy — joins that operation's lines
     // through its id; any other failure gets an id of its own for this
@@ -1052,7 +1052,8 @@ export function createQuickfixLanding(deps) {
       }
       if (
         (input.before_effect && !(await input.before_effect())) ||
-        input.observe_current?.() === false
+        input.observe_current?.() === false ||
+        input.keep_worktree?.()
       ) {
         return null;
       }
@@ -1374,9 +1375,8 @@ export function createQuickfixLanding(deps) {
    * fail-closed by construction — anything that would be lost stays, and the
    * attempt records that instead of forcing.
    *
-   * @param {string} attempt_id
-   * @param {string} bead_id
-   * @param {string} target_base
+   * @param {QuickfixLandingInput} input
+   * @param {Attempt|undefined} delivered_attempt
    * @param {'refuted'|'no_delta'} kind
    * @param {LandingExtra} [extra] - What every record of this attempt carries
    * (a backup receipt restored from an earlier run, UI-w2ou §3.4).
@@ -1385,21 +1385,21 @@ export function createQuickfixLanding(deps) {
    * @param {string|null} [hygiene_close_reason] - The `close_reason` of a
    * hygiene Bead, handed to the notifier so it can keep an idle close quiet;
    * `null` for every other bead.
-   * @returns {Promise<{ ok: true }|{ ok: false, reason: string, step: string|null }>}
+   * @returns {Promise<QuickfixLandingResult>}
    */
   async function settleNoChangeClose(
-    attempt_id,
-    bead_id,
-    target_base,
+    input,
+    delivered_attempt,
     kind,
     extra = null,
     self_improvement_auto = false,
     hygiene_close_reason = null
   ) {
+    const { attempt_id, bead_id, target_base } = input;
     const fetched = await fetchBase(target_base);
     if (!fetched.ok) {
       return fail(
-        attempt_id,
+        input,
         'containment_unobservable',
         'no_change_close',
         null,
@@ -1408,13 +1408,9 @@ export function createQuickfixLanding(deps) {
     }
     let residue;
     try {
-      residue = await cleanupBranch(bead_id, fetched.sha, {
-        attempt_id,
-        bead_id,
-        target_base
-      });
+      residue = await cleanupBranch(bead_id, fetched.sha, input);
       if (!residue) {
-        throw new Error('no-change cleanup unavailable');
+        return { ok: true, pending: true };
       }
     } catch (err) {
       log(
@@ -1423,7 +1419,7 @@ export function createQuickfixLanding(deps) {
         err
       );
       return fail(
-        attempt_id,
+        input,
         'worktree_remove_failed',
         'no_change_close',
         null,
@@ -1438,7 +1434,7 @@ export function createQuickfixLanding(deps) {
         residue.reason
       );
       return fail(
-        attempt_id,
+        input,
         residue.reason,
         'no_change_close',
         null,
@@ -1450,9 +1446,17 @@ export function createQuickfixLanding(deps) {
     const done_extra = residue.backup
       ? { ...(extra || {}), cleanup_backup: residue.backup }
       : extra;
-    deps.store.moveToDone(workspace, {
+    if (
+      input.ended_attempt &&
+      ((input.before_effect && !(await input.before_effect())) ||
+        input.observe_current?.() === false)
+    ) {
+      return { ok: true, pending: true };
+    }
+    const moved = deps.store.moveToDone(workspace, {
       bead_id,
       attempt_id,
+      ...(delivered_attempt ? { delivered_attempt } : {}),
       patch: {
         status: 'done',
         finished_at: now(),
@@ -1463,6 +1467,9 @@ export function createQuickfixLanding(deps) {
         )
       }
     });
+    if (input.ended_attempt && !moved.ok) {
+      return { ok: true, pending: true };
+    }
     notifyChanged(workspace);
     const close_kind = kind === 'no_delta' ? 'no-delta' : 'refuted';
     await announceLanded({
@@ -1517,7 +1524,9 @@ export function createQuickfixLanding(deps) {
     }
     const snapshot = /** @type {any} */ (deps.store.snapshot(workspace));
     /** @type {Attempt|undefined} */
-    const attempt = snapshot.attempts?.[attempt_id];
+    const live = snapshot.attempts?.[attempt_id];
+    const delivered_attempt = live ? undefined : input.ended_attempt;
+    const attempt = live ?? delivered_attempt;
     const durable_landing = attempt?.quickfix_landing;
     const saved_wait = durable_landing?.deploy_wait;
     const saved_deploy_cursor = durable_landing?.cursor === 'repo_operations';
@@ -1632,7 +1641,7 @@ export function createQuickfixLanding(deps) {
           !/^[0-9a-f]{40}$/i.test(durable_head_sha)))
     ) {
       return fail(
-        attempt_id,
+        input,
         'repo_operation_missing',
         'repo_operations',
         durable_head_sha,
@@ -1678,7 +1687,7 @@ export function createQuickfixLanding(deps) {
           saved_wait.merged_sha !== durable_head_sha
         ) {
           return fail(
-            attempt_id,
+            input,
             'repo_operation_subject_not_contained',
             'repo_operations',
             durable_head_sha,
@@ -1699,7 +1708,7 @@ export function createQuickfixLanding(deps) {
         }
         if (!observed.wait) {
           return fail(
-            attempt_id,
+            input,
             observed.code || 'repo_operation_failed',
             'repo_operations',
             durable_head_sha,
@@ -1738,14 +1747,7 @@ export function createQuickfixLanding(deps) {
       log('quick_fix status readback failed for %s: %o', bead_id, err);
       // An unreadable bead says nothing about the landing; naming the read is
       // what lets the classifier treat it as the environment failure it is.
-      return fail(
-        attempt_id,
-        'bd_read_failed',
-        null,
-        null,
-        landing_extra,
-        bound
-      );
+      return fail(input, 'bd_read_failed', null, null, landing_extra, bound);
     }
     const status = typeof issue.status === 'string' ? issue.status : null;
     if (
@@ -1757,7 +1759,7 @@ export function createQuickfixLanding(deps) {
         issue.metadata?.foreign_repo)
     ) {
       return fail(
-        attempt_id,
+        input,
         'repo_operation_subject_not_contained',
         null,
         durable_head_sha,
@@ -1766,9 +1768,15 @@ export function createQuickfixLanding(deps) {
       );
     }
     const self_improvement_auto = isSelfImprovementAuto(issue);
-    if (input.confirmed_push && status === 'closed') {
+    // A restart between closing the issue and moving its row finds both done
+    // by this very landing.
+    const closed_here =
+      !!input.ended_attempt &&
+      durable_cursor === 'parent_close' &&
+      durable_head_sha?.toLowerCase() === input.confirmed_push?.sha;
+    if (input.confirmed_push && status === 'closed' && !closed_here) {
       return fail(
-        attempt_id,
+        input,
         'head_mismatch',
         null,
         input.confirmed_push.sha,
@@ -1791,6 +1799,7 @@ export function createQuickfixLanding(deps) {
       const moved = deps.store.moveToDone(workspace, {
         bead_id,
         attempt_id,
+        ...(delivered_attempt ? { delivered_attempt } : {}),
         patch: {
           status: 'done',
           ...(resumed_deploy ? { cause: null } : {}),
@@ -1805,6 +1814,9 @@ export function createQuickfixLanding(deps) {
           )
         }
       });
+      if (input.ended_attempt && !moved.ok) {
+        return pending;
+      }
       if (resumed_deploy) {
         assertLandingSaved(moved);
       }
@@ -1815,20 +1827,22 @@ export function createQuickfixLanding(deps) {
     }
     if (status === 'closed') {
       const no_change_kind = noChangeCloseKind(issue.close_reason);
-      if (no_change_kind === null || input.before_effect) {
-        return fail(
-          attempt_id,
-          'premature_close',
-          null,
-          null,
-          landing_extra,
-          bound
-        );
+      if (
+        no_change_kind === null ||
+        (input.before_effect && !input.ended_attempt)
+      ) {
+        return fail(input, 'premature_close', null, null, landing_extra, bound);
+      }
+      if (
+        input.ended_attempt &&
+        ((input.before_effect && !(await input.before_effect())) ||
+          input.observe_current?.() === false)
+      ) {
+        return pending;
       }
       return settleNoChangeClose(
-        attempt_id,
-        bead_id,
-        target_base,
+        input,
+        delivered_attempt,
         no_change_kind,
         landing_extra,
         self_improvement_auto,
@@ -1845,7 +1859,7 @@ export function createQuickfixLanding(deps) {
       // standing in for.
       if (input.confirmed_push?.target) {
         return fail(
-          attempt_id,
+          input,
           'delivery_unproven:push_log_absent',
           null,
           input.confirmed_push.sha,
@@ -1866,14 +1880,7 @@ export function createQuickfixLanding(deps) {
         return pending;
       }
       if (!proven.ok) {
-        return fail(
-          attempt_id,
-          proven.reason,
-          null,
-          null,
-          landing_extra,
-          bound
-        );
+        return fail(input, proven.reason, null, null, landing_extra, bound);
       }
       receipt_head_sha = proven.receipt_sha;
       landing_extra = {
@@ -1903,7 +1910,7 @@ export function createQuickfixLanding(deps) {
         // two — it keeps `bd_read_failed` so the resume judgment reads it as
         // environmental (§3.1.1).
         return fail(
-          attempt_id,
+          input,
           receipt.reason === 'bd_read_failed'
             ? 'bd_read_failed'
             : 'invalid_impl_review',
@@ -1925,14 +1932,7 @@ export function createQuickfixLanding(deps) {
       (input.confirmed_push &&
         head_sha.toLowerCase() !== input.confirmed_push.sha)
     ) {
-      return fail(
-        attempt_id,
-        'head_mismatch',
-        null,
-        head_sha,
-        landing_extra,
-        bound
-      );
+      return fail(input, 'head_mismatch', null, head_sha, landing_extra, bound);
     }
 
     // The landed head is the receipt-bound SHA, not the owned worktree's HEAD:
@@ -1946,7 +1946,7 @@ export function createQuickfixLanding(deps) {
     const foreign_read = await readForeignLanding(bead_id);
     if (!foreign_read.ok) {
       return fail(
-        attempt_id,
+        input,
         foreign_read.reason,
         'base_containment',
         head_sha,
@@ -1957,7 +1957,7 @@ export function createQuickfixLanding(deps) {
     const foreign = foreign_read.foreign;
     if (resumed_deploy && foreign) {
       return fail(
-        attempt_id,
+        input,
         'repo_operation_subject_not_contained',
         'repo_operations',
         head_sha,
@@ -1970,7 +1970,7 @@ export function createQuickfixLanding(deps) {
       !sameDeliveryTarget(input.confirmed_push.target, foreign)
     ) {
       return fail(
-        attempt_id,
+        input,
         'head_mismatch',
         'base_containment',
         head_sha,
@@ -1985,7 +1985,7 @@ export function createQuickfixLanding(deps) {
     const fetched = await fetchBase(target_base);
     if (!fetched.ok) {
       return fail(
-        attempt_id,
+        input,
         'containment_unobservable',
         'base_containment',
         head_sha,
@@ -2001,7 +2001,7 @@ export function createQuickfixLanding(deps) {
       const remote = await resolveForeignRemote(foreign);
       if (!remote.ok) {
         return fail(
-          attempt_id,
+          input,
           remote.reason,
           'base_containment',
           head_sha,
@@ -2012,7 +2012,7 @@ export function createQuickfixLanding(deps) {
       const foreign_fetched = await fetchForeignBase(foreign, remote.remote);
       if (!foreign_fetched.ok) {
         return fail(
-          attempt_id,
+          input,
           'containment_unobservable',
           'base_containment',
           head_sha,
@@ -2032,7 +2032,7 @@ export function createQuickfixLanding(deps) {
     } catch (err) {
       log('quick_fix containment check failed for %s: %o', bead_id, err);
       return fail(
-        attempt_id,
+        input,
         'containment_unobservable',
         'base_containment',
         head_sha,
@@ -2042,7 +2042,7 @@ export function createQuickfixLanding(deps) {
     }
     if (containment.code === 1) {
       return fail(
-        attempt_id,
+        input,
         'push_not_contained',
         'base_containment',
         head_sha,
@@ -2052,7 +2052,7 @@ export function createQuickfixLanding(deps) {
     }
     if (containment.code !== 0) {
       return fail(
-        attempt_id,
+        input,
         'containment_unobservable',
         'base_containment',
         head_sha,
@@ -2074,7 +2074,7 @@ export function createQuickfixLanding(deps) {
       const declared = await foreignDeclaresDeploy(foreign, head_sha);
       if (!declared.ok) {
         return fail(
-          attempt_id,
+          input,
           'repo_ops_config_invalid',
           'repo_operations',
           head_sha,
@@ -2084,7 +2084,7 @@ export function createQuickfixLanding(deps) {
       }
       if (declared.declared) {
         return fail(
-          attempt_id,
+          input,
           'foreign_deploy_unsupported',
           'repo_operations',
           head_sha,
@@ -2104,7 +2104,7 @@ export function createQuickfixLanding(deps) {
       } catch (err) {
         log('quick_fix repo config read failed for %s: %o', bead_id, err);
         return fail(
-          attempt_id,
+          input,
           'repo_ops_config_invalid',
           'repo_operations',
           head_sha,
@@ -2114,7 +2114,7 @@ export function createQuickfixLanding(deps) {
       }
       if (!config.ok) {
         return fail(
-          attempt_id,
+          input,
           config.code || 'repo_ops_config_invalid',
           'repo_operations',
           head_sha,
@@ -2157,7 +2157,7 @@ export function createQuickfixLanding(deps) {
         } catch (err) {
           log('quick_fix deploy start failed for %s: %o', bead_id, err);
           return fail(
-            attempt_id,
+            input,
             'repo_operation_failed',
             'repo_operations',
             head_sha,
@@ -2173,7 +2173,7 @@ export function createQuickfixLanding(deps) {
             deployed
           ).operation_id;
           return fail(
-            attempt_id,
+            input,
             deployed.code || 'repo_operation_failed',
             'repo_operations',
             head_sha,
@@ -2188,7 +2188,7 @@ export function createQuickfixLanding(deps) {
           (typeof deployed.operation_id !== 'string' || !deployed.operation_id)
         ) {
           return fail(
-            attempt_id,
+            input,
             'repo_operation_missing',
             'repo_operations',
             head_sha,
@@ -2205,7 +2205,7 @@ export function createQuickfixLanding(deps) {
           );
           if (!observed.wait) {
             return fail(
-              attempt_id,
+              input,
               observed.code || 'repo_operation_failed',
               'repo_operations',
               head_sha,
@@ -2273,7 +2273,7 @@ export function createQuickfixLanding(deps) {
             observe_job && reason === 'repo_operation_busy'
               ? pending
               : fail(
-                  attempt_id,
+                  input,
                   reason,
                   'post_merge_jobs',
                   head_sha,
@@ -2291,7 +2291,7 @@ export function createQuickfixLanding(deps) {
             observe_job
               ? pending
               : fail(
-                  attempt_id,
+                  input,
                   'repo_operation_pending',
                   'post_merge_jobs',
                   head_sha,
@@ -2305,7 +2305,7 @@ export function createQuickfixLanding(deps) {
         }
         log('quick_fix post-merge jobs threw for %s: %o', bead_id, err);
         return fail(
-          attempt_id,
+          input,
           'post_merge_job_failed',
           'post_merge_jobs',
           head_sha,
@@ -2332,7 +2332,7 @@ export function createQuickfixLanding(deps) {
       recordCleanupBackup(attempt_id, cleaned);
       if (!cleaned.ok) {
         return fail(
-          attempt_id,
+          input,
           cleaned.reason,
           'branch_cleanup',
           head_sha,
@@ -2380,7 +2380,7 @@ export function createQuickfixLanding(deps) {
         await restoreResolved(bead_id);
       }
       return fail(
-        attempt_id,
+        input,
         'bd_close_failed',
         'parent_close',
         head_sha,
@@ -2398,6 +2398,7 @@ export function createQuickfixLanding(deps) {
     const moved = deps.store.moveToDone(workspace, {
       bead_id,
       attempt_id,
+      ...(delivered_attempt ? { delivered_attempt } : {}),
       patch: {
         status: 'done',
         ...(landing_extra?.deploy_wait ? { cause: null } : {}),
@@ -2408,6 +2409,9 @@ export function createQuickfixLanding(deps) {
         )
       }
     });
+    if (input.ended_attempt && !moved.ok) {
+      return pending;
+    }
     if (landing_extra?.deploy_wait) {
       assertLandingSaved(moved);
     }

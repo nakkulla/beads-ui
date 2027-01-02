@@ -37,7 +37,7 @@ export function registerNoticeOwnerRoutes(app, deps = {}) {
    * @returns {RequestHandler}
    */
   function handler(action) {
-    return (req, res) => {
+    return async (req, res) => {
       res.set('Cache-Control', 'no-store');
       try {
         const data =
@@ -55,6 +55,14 @@ export function registerNoticeOwnerRoutes(app, deps = {}) {
         }
         const service = getService(root);
         if (service) {
+          if (action === 'getCutover') {
+            const delivery = getWorkerDelivery(root);
+            if (delivery) {
+              const extensions = await delivery.features().catch(() => ({}));
+              res.json({ ...service.getCutover(), ...extensions });
+              return;
+            }
+          }
           const result =
             action === 'getCutover'
               ? service.getCutover()
@@ -112,7 +120,7 @@ export function registerNoticeOwnerRoutes(app, deps = {}) {
   });
 
   /**
-   * @param {'question'|'reply'|'replyStatus'|'freeze'|'prepare'|'inspect'|'reserve'|'status'|'finish'} action
+   * @param {'question'|'reply'|'receiptStatus'|'freeze'|'prepare'|'inspect'|'reserve'|'status'|'finish'} action
    * @returns {RequestHandler}
    */
   function sessionHandler(action) {
@@ -132,7 +140,7 @@ export function registerNoticeOwnerRoutes(app, deps = {}) {
             : action === 'freeze'
               ? { frozen: await service.freeze() }
               : action === 'reply' ||
-                  action === 'replyStatus' ||
+                  action === 'receiptStatus' ||
                   action === 'question'
                 ? await service[action](data)
                 : await service.windows.handle(action, data);
@@ -156,7 +164,7 @@ export function registerNoticeOwnerRoutes(app, deps = {}) {
   ])) {
     app.post('/api/worker/session-window/' + action, sessionHandler(action));
   }
-  app.get('/api/worker/session-reply/status', sessionHandler('replyStatus'));
+  app.get('/api/worker/session-reply/status', sessionHandler('receiptStatus'));
   app.post(BASE + '/rollback', sessionHandler('freeze'));
   app.post(BASE + '/prepare', sessionHandler('prepare'));
 }

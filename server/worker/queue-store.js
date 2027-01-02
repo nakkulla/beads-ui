@@ -11519,6 +11519,8 @@ export function createQueueStore(options = {}) {
   }
   const now = options.now || (() => Date.now());
   const humanWaitBlocked = options.humanWaitBlocked || (() => false);
+  /** @type {Map<string,(bead_id:string,child?:any)=>boolean>} */
+  const text_guards = new Map();
   /**
    * Launch leases and human waits can change without a queue revision.
    *
@@ -11542,9 +11544,19 @@ export function createQueueStore(options = {}) {
    *
    * @param {string} workspace
    * @param {string} bead_id
+   * @param {any} [child]
    * @returns {boolean}
    */
-  function launchBlocked(workspace, bead_id) {
+  function launchBlocked(workspace, bead_id, child = undefined) {
+    return (
+      text_guards.get(keyFor(workspace))?.(bead_id, child) === true ||
+      processBlocked(workspace, bead_id)
+    );
+  }
+  /** @param {string} workspace
+   * @param {string} bead_id
+   */
+  function processBlocked(workspace, bead_id) {
     return (
       humanWaitBlocked(workspace, bead_id) ||
       Object.hasOwn(ensureLoaded(workspace).process_unconfirmed, bead_id)
@@ -12581,6 +12593,37 @@ export function createQueueStore(options = {}) {
   }
 
   /**
+   * A delivered conversation can outlive its queue row. Compare the original
+   * row again and retire its scheduled work in the same write as the lane move.
+   *
+   * @param {string} workspace
+   * @param {Queue} next
+   * @param {string} bead_id
+   * @param {string} attempt_id
+   * @param {Attempt} [delivered]
+   */
+  function deliverySource(workspace, next, bead_id, attempt_id, delivered) {
+    const live = next.attempts[attempt_id];
+    if (!delivered) {
+      return live;
+    }
+    const source =
+      live ?? readTransferredAttempt(workspace, bead_id, attempt_id);
+    if (
+      !source ||
+      source.attempt_id !== attempt_id ||
+      source.bead_id !== bead_id ||
+      source.hub_phase !== 'closed' ||
+      !isDeepStrictEqual(source, delivered)
+    ) {
+      return null;
+    }
+    retireDeliveredRetries(next, [source]);
+    clearFailureResume(next, bead_id, false);
+    return source;
+  }
+
+  /**
    * Every transferred record of one bead. A missing directory is an empty
    * result — a bead has none before its first transfer — and unreadable files
    * are skipped with a logged COUNT, the same fail-quiet posture the timeline
@@ -13335,6 +13378,19 @@ export function createQueueStore(options = {}) {
     },
     humanWaitBlocked,
     launchBlocked,
+    processBlocked,
+    /** @param {string} workspace
+     * @param {(bead_id:string,child?:any)=>boolean} guard
+     */
+    guardThreadText(workspace, guard) {
+      text_guards.set(keyFor(workspace), guard);
+      return () => {
+        for (const check of restored_close_guards.get(keyFor(workspace)) ??
+          []) {
+          check(ensureLoaded(workspace));
+        }
+      };
+    },
     laneLaunches,
     followupBlocked,
 
@@ -18166,7 +18222,7 @@ export function createQueueStore(options = {}) {
           !attempt ||
           typeof attempt.attempt_id !== 'string' ||
           typeof attempt.bead_id !== 'string' ||
-          launchBlocked(workspace, attempt.bead_id) ||
+          launchBlocked(workspace, attempt.bead_id, attempt) ||
           (attempt.conflict_resolution &&
             attempt.status === 'running' &&
             conflictConversationOwns(
@@ -21682,14 +21738,20 @@ export function createQueueStore(options = {}) {
      * CAS), like the other lifecycle transitions.
      *
      * @param {string} workspace
-     * @param {{ bead_id: string, attempt_id: string, patch: Partial<Attempt> }} input
+     * @param {{ bead_id: string, attempt_id: string, patch: Partial<Attempt>, delivered_attempt?:Attempt }} input
      * @returns {QueueOpResult}
      */
     moveToPrWait(workspace, input) {
       const { bead_id, attempt_id, patch } = input;
       const prepared = terminalReceiptPatch(workspace, attempt_id, patch);
       const result = applyUnconditional(workspace, (next) => {
-        const cur = next.attempts[attempt_id];
+        const cur = deliverySource(
+          workspace,
+          next,
+          bead_id,
+          attempt_id,
+          input.delivered_attempt
+        );
         if (!cur || typeof bead_id !== 'string' || bead_id.length === 0) {
           return false;
         }
@@ -21838,7 +21900,7 @@ export function createQueueStore(options = {}) {
      * Omitted, the mutation is exactly the lane move the cleanup path performs.
      *
      * @param {string} workspace
-     * @param {{ bead_id: string, attempt_id?: string, patch?: Partial<Attempt> }} input
+     * @param {{ bead_id: string, attempt_id?: string, patch?: Partial<Attempt>, delivered_attempt?:Attempt }} input
      * @returns {QueueOpResult}
      */
     moveToDone(workspace, input) {
@@ -21858,7 +21920,13 @@ export function createQueueStore(options = {}) {
           ...next.done
         ].find((entry) => entry.bead_id === bead_id);
         if (typeof attempt_id === 'string' && attempt_id.length > 0) {
-          const cur = next.attempts[attempt_id];
+          const cur = deliverySource(
+            workspace,
+            next,
+            bead_id,
+            attempt_id,
+            input.delivered_attempt
+          );
           // An unknown attempt refuses the WHOLE mutation, exactly as
           // `moveToPrWait` does: the caller asked for one transition, and a lane
           // move without its attempt record is not that transition.

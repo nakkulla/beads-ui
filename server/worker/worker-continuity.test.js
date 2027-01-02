@@ -221,6 +221,2111 @@ function fixture(agent, human = false, root_dir = ROOT) {
   };
 }
 
+/** @param {any} body */
+function signedText(body) {
+  return { ...body, binding: windowDigest(body) };
+}
+
+/** @param {string} [kind]
+ * @param {boolean} [inactive]
+ * @param {string} [body]
+ * @param {string} [agent]
+ */
+function threadFixture(
+  kind = 'instruction',
+  inactive = false,
+  body = ' free answer ',
+  agent = 'codex'
+) {
+  vi.stubEnv('DISCORD_USER_ID', '123456789012345678');
+  const base = fixture(agent);
+  const workspace_id = workspaceSlug(ROOT);
+  const boundary = {
+    version: 1,
+    workspace_id,
+    root_dir: ROOT,
+    state: 'active',
+    epoch: 'epoch',
+    hub_seq: 0,
+    history_seq: 0,
+    relay_connected: true,
+    reconciled: true
+  };
+  const link = {
+    attempt_id: ID,
+    session_id: SID,
+    agent,
+    generation: 71,
+    window_id: 'window'
+  };
+  const dir = hubAttemptDirectory(ROOT, ID);
+  const late = kind === 'late_answer';
+  const question = {
+    key: 'question',
+    action_key: 'action',
+    turn: 't1',
+    round: 1,
+    fingerprint: 'a'.repeat(64),
+    state: late ? 'closed_unanswered' : 'open',
+    offset: 23
+  };
+  const answering = kind !== 'instruction';
+  const pin = {
+    event_id: 'event',
+    question_id: question.key,
+    question_state: question.state,
+    fingerprint: question.fingerprint,
+    choices: ['one', 'two']
+  };
+  const row = {
+    ...base.inspect(),
+    ...link,
+    owner: [42, 77],
+    socket: 'socket',
+    pane: 'pane',
+    terminal: 'terminal',
+    turn: 't1',
+    round: 1,
+    phase: 'conversation',
+    active: !inactive,
+    ...(answering ? pin : {})
+  };
+  writeHubRecord(dir, 'control.json', row);
+  if (inactive) {
+    base.store.updateAttempt(ROOT, {
+      attempt_id: ID,
+      patch: {
+        status: 'retry_wait',
+        hub_phase: 'closed',
+        repo: 'test/repo',
+        target_base: 'main'
+      }
+    });
+  }
+  const { input_gen, ...target } = windowTarget(row).target;
+  const text = {
+    message_id: '71',
+    sha256: createHash('sha256').update(body).digest('hex'),
+    kind,
+    seq: 1
+  };
+  const meta = {
+    version: 1,
+    source: 'discord',
+    workspace_id,
+    bead_id: BEAD,
+    text
+  };
+  const ids = { guild_id: '1', thread_id: '77', user_id: '123456789012345678' };
+  const answer_kind = body === 'two' ? 'option' : 'free';
+  const ledger = /** @type {any} */ ({
+    ...text,
+    ...ids,
+    ...link,
+    root_dir: ROOT,
+    workspace_id,
+    bead_id: BEAD,
+    epoch: 'epoch',
+    issue: windowDigest([workspace_id, 'issue', BEAD]),
+    reference: { kind: 'none', message_id: null },
+    body,
+    state: 'holding',
+    socket: row.socket,
+    terminal: target.terminal,
+    target: {
+      ...target,
+      owner: [92, 1234],
+      folder: row.worktree,
+      transcript: '/workspace/log',
+      file: [1, 2],
+      opening_generation: 71
+    },
+    recoveries: [],
+    cursor: null,
+    send_id: null,
+    ...(answering ? { event_id: pin.event_id, answer_kind, question } : {})
+  });
+  const reply = {
+    root_dir: ROOT,
+    ...link,
+    ...ids,
+    bead_id: BEAD,
+    channel: 'discord',
+    receipt: text.message_id,
+    event_id: pin.event_id,
+    text: body,
+    answer_kind,
+    key: question.key,
+    action_key: question.action_key,
+    kind,
+    fingerprint: question.fingerprint,
+    turn: question.turn,
+    round: question.round,
+    question_state: question.state
+  };
+  const event = {
+    ...link,
+    ...ids,
+    id: pin.event_id,
+    bead_id: BEAD,
+    delivery_mode: 'discord_only',
+    key: question.key,
+    kind: 'question',
+    action_key: question.action_key,
+    question_state: question.state,
+    reply_receipt: '71',
+    reply_id: '71',
+    reply_current: true,
+    reply_channel: 'discord',
+    reply_user_id: ids.user_id,
+    reply_text_sha256: text.sha256,
+    answer: 'waiting',
+    reply: 'unknown'
+  };
+  const window_request = /** @type {any} */ ({ stage: 'reserving' });
+  const hub = vi.fn(
+    async (/** @type {string} */ op, /** @type {any} */ data) => {
+      if (op === 'inspect') {
+        return {
+          ok: true,
+          session_id: SID,
+          agent,
+          alive: 'alive',
+          pane_id: 'pane',
+          socket: 'socket',
+          terminal: 'restored'
+        };
+      }
+      if (op === 'status' && data.thread_text) {
+        return { ok: true, version: 1, thread_text: structuredClone(ledger) };
+      }
+      if (op === 'status' && data.window_request) {
+        return { ok: true, version: 1, window_request };
+      }
+      if (op === 'delivery-status') {
+        return { ...boundary, ok: true, mode: 'discord_only', events: [event] };
+      }
+      if (op === 'get') {
+        return {
+          ok: true,
+          event: {
+            ...event,
+            turn: row.turn,
+            worker: {
+              root_dir: ROOT,
+              attempt_id: ID,
+              bead_id: BEAD,
+              action_key: 'action'
+            },
+            worker_fingerprint: question.fingerprint,
+            reply_thread_text:
+              event.reply_channel === 'discord' &&
+              !Object.hasOwn(event, 'reply_decision'),
+            offset: 23,
+            source: { continuity: true, agent }
+          }
+        };
+      }
+      return base.hub(op, data);
+    }
+  );
+  const feed = createHistoryFeed({ workspace_root: ROOT });
+  const owner = createNoticeOwner({
+    workspace_root: ROOT,
+    feed,
+    notifier: /** @type {any} */ ({})
+  });
+  owner.setBoundary(boundary);
+  function boot() {
+    const store = createQueueStore({
+      humanWaitBlocked: () => human_wait.active
+    });
+    store.load(ROOT);
+    const service = deliveries.createWorkerDelivery({
+      root_dir: ROOT,
+      store,
+      feed,
+      owner,
+      hub
+    });
+    const worker = sessions.createWorkerSession({
+      root_dir: ROOT,
+      store,
+      hub,
+      windows: service.windows,
+      authorize: base.authorize,
+      quiescent: () => true
+    });
+    service.connect(worker.observe);
+    service.windows.connectScheduler(
+      () => false,
+      () => {},
+      async () => ({ repo: 'test/repo', base: 'main' })
+    );
+    return { service, store, worker };
+  }
+  const human_wait = { active: false };
+  let active = boot();
+  /** @param {'inspect'|'reserve'|'status'|'finish'} action
+   * @param {any} request
+   */
+  const call = (action, request) =>
+    active.service.windows.handle(action, { root_dir: ROOT, ...request });
+  const lookup = () =>
+    call(
+      'inspect',
+      signedText({
+        ...meta,
+        operation: 'lookup',
+        text: { ...text, kind: ledger.hold ? kind : null }
+      })
+    );
+  async function prepare() {
+    const now = await lookup();
+    ledger.hold = signedText({
+      ...meta,
+      ...link,
+      ...(now.phase === 'starting'
+        ? { session_id: null, generation: null }
+        : {}),
+      operation: 'hold',
+      revision: now.revision || 'missing',
+      request_id: windowDigest(['hold', '71'])
+    });
+    return now;
+  }
+  async function hold() {
+    await prepare();
+    const held = await call('reserve', ledger.hold);
+    Object.assign(ledger, {
+      state: 'queued',
+      reservation: held.reservation,
+      admission: answering ? 'checking' : null
+    });
+    return held;
+  }
+  async function send() {
+    const now = await lookup();
+    const req = signedText({
+      ...meta,
+      operation: 'send',
+      receipt: '71',
+      attempt_id: ledger.attempt_id,
+      session_id: SID,
+      revision: now.revision || 'missing',
+      control: windowDigest(
+        readHubRecord(
+          hubAttemptDirectory(ROOT, ledger.attempt_id),
+          'control.json',
+          ledger.attempt_id
+        )
+      ),
+      owner: ledger.target.owner,
+      target: {
+        ...target,
+        pane: ledger.target.pane,
+        terminal: ledger.target.terminal,
+        input_gen
+      },
+      expires: Date.now() / 1000 + 30,
+      inactive,
+      request_id: 'b'.repeat(64),
+      fingerprint: 'c'.repeat(64)
+    });
+    window_request.request = req;
+    return call('reserve', req);
+  }
+  /** @param {string} result */
+  const finish = (result) =>
+    call('finish', { ...ledger.hold, reservation: ledger.reservation, result });
+  return {
+    base,
+    dir,
+    row,
+    call,
+    hub,
+    event,
+    ledger,
+    reply,
+    lookup,
+    prepare,
+    hold,
+    send,
+    window_request,
+    finish,
+    human_wait,
+    get active() {
+      return active;
+    },
+    restart() {
+      active = boot();
+    }
+  };
+}
+
+test.each(['answer', 'late_answer'])(
+  'W1 admits one Discord %s without typing it twice',
+  async (kind) => {
+    const w = threadFixture(kind);
+    await w.hold();
+
+    const answer = await w.active.service.reply(w.reply);
+    w.restart();
+    const status = await w.active.service.receiptStatus({
+      root_dir: ROOT,
+      event_id: 'event',
+      channel: 'discord',
+      receipt: '71'
+    });
+    w.ledger.admission = 'accepted';
+    const reserved = await w.send();
+
+    expect(answer).toEqual({
+      event_id: 'event',
+      channel: 'discord',
+      receipt: '71',
+      accepted: true
+    });
+    expect(status).toEqual(answer);
+    expect(reserved.state).toBe('reserved');
+    expect(w.base.operations).toEqual([]);
+  }
+);
+
+test.each(['body', 'user_id', 'target', 'reservation'])(
+  'W1 rejects a changed %s before answer admission',
+  async (field) => {
+    const w = threadFixture('answer', false, 'two');
+    expect((await w.hold()).state).toBe('reserved');
+    w.ledger[field] = 'changed';
+
+    const result = await w.active.service.reply(w.reply);
+
+    expect(result).toMatchObject({ accepted: false });
+    expect(w.base.operations).toEqual([]);
+  }
+);
+
+test('W1 rechecks a paused option when the original question changes', async () => {
+  const w = threadFixture('answer', false, 'two');
+  writeHubRecord(w.dir, 'control.json', {
+    ...w.row,
+    paused: true,
+    phase: 'paused'
+  });
+  await w.hold();
+  const answer = await w.active.service.reply(w.reply);
+  w.ledger.admission = 'accepted';
+
+  const paused = await w.send();
+  writeHubRecord(w.dir, 'control.json', {
+    ...w.row,
+    choices: ['one', 'three']
+  });
+  const changed = await w.send();
+
+  expect(answer).toMatchObject({ accepted: true });
+  expect([paused.state, changed.state]).not.toContain('reserved');
+  expect(w.base.operations).toEqual([]);
+});
+
+test('W2 excludes same-issue starts across a hold restart while letting another issue run', async () => {
+  const w = threadFixture('instruction', true);
+  const held = await w.hold();
+  w.restart();
+  const { store, service } = w.active;
+  /** @param {string} bead_id */
+  const start = (bead_id) =>
+    store.appendAttempt(ROOT, {
+      expected_revision: store.snapshot(ROOT).revision,
+      attempt: { attempt_id: bead_id + '-new', bead_id, status: 'running' }
+    });
+
+  const read = await w.call('status', w.ledger.hold);
+  const same = start(BEAD);
+  const other = start('UI-2');
+
+  expect(held.state).toBe('reserved');
+  expect(read).toEqual(held);
+  expect(service.windows.blocked({ attempt_id: ID })).toBe(false);
+  expect([same.ok, other.ok]).toEqual([false, true]);
+  expect(JSON.stringify(store.snapshot(ROOT))).not.toContain(w.ledger.body);
+});
+
+test.each(['refused', 'superseded'])(
+  'W2 releases a recovered instruction retired before send as %s',
+  async (result) => {
+    const w = threadFixture();
+    await w.hold();
+    Object.assign(w.ledger, {
+      attempt_id: 'UI-1-next',
+      window_id: 'next',
+      generation: 72,
+      recoveries: ['UI-1-next'],
+      terminal: 'next-tty',
+      target: { ...w.ledger.target, owner: [93, 1235], terminal: 'next-tty' },
+      state: 'refused',
+      reason: result === 'superseded' ? 'unlinked' : 'closed',
+      body: null
+    });
+
+    const settled = await w.finish(result);
+    w.restart();
+
+    expect(settled.state).toBe('finished');
+    expect(w.active.store.launchBlocked(ROOT, BEAD)).toBe(false);
+  }
+);
+
+test('W2 rebinds an unattempted instruction after a matching leaf recovery', async () => {
+  const w = threadFixture();
+  writeHubRecord(w.dir, 'control.json', { ...w.row, state: 'limited' });
+  await w.hold();
+  const id = 'UI-1-next';
+  writeHubRecord(w.dir, 'control.json', {
+    ...w.row,
+    active: false,
+    phase: 'closed',
+    close_reason: 'unsupported',
+    last_request: {
+      operation: 'close',
+      outcome: 'completed',
+      reason: 'unsupported',
+      recovery: { kind: 'leaf_limit_recovered', q: 'question', launch: 'old' }
+    }
+  });
+  const store = w.active.store;
+  store.updateAttempt(ROOT, {
+    attempt_id: ID,
+    patch: {
+      status: 'paused',
+      hub_phase: 'closed',
+      cause: 'provider_outage:usage_limit'
+    }
+  });
+  const prior = store.snapshot(ROOT).attempts[ID];
+  const appended = store.appendAttempt(ROOT, {
+    expected_revision: store.snapshot(ROOT).revision,
+    attempt: {
+      ...prior,
+      attempt_id: id,
+      status: 'running',
+      hub_phase: 'live',
+      cause: null,
+      resumed_from: ID,
+      started_at: Date.now(),
+      auto_resume_kind: 'provider_outage'
+    }
+  });
+  const dir = hubAttemptDirectory(ROOT, id);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const next = {
+    ...w.row,
+    attempt_id: id,
+    window_id: 'next',
+    generation: 72,
+    terminal: 'next-tty',
+    owner: [93, 1235]
+  };
+  writeHubRecord(dir, 'control.json', next);
+  w.restart();
+
+  const lookup = await w.lookup();
+  const blocked = await w.send();
+  Object.assign(w.ledger, {
+    attempt_id: id,
+    window_id: 'next',
+    generation: 72,
+    recoveries: [id],
+    terminal: 'next-tty',
+    target: {
+      ...w.ledger.target,
+      owner: next.owner,
+      terminal: 'next-tty',
+      opening_generation: 72
+    }
+  });
+  const reserved = await w.send();
+  w.restart();
+
+  expect(appended.ok).toBe(true);
+  expect(lookup.recovery).toMatchObject({
+    id,
+    from: { attempt_id: ID },
+    to: { attempt_id: id }
+  });
+  expect(blocked.state).not.toBe('reserved');
+  expect(reserved.state).toBe('reserved');
+  expect((await w.lookup()).recovery).toBeUndefined();
+  expect(w.active.store.launchBlocked(ROOT, BEAD)).toBe(true);
+});
+
+test('W4 keeps one free reply for the original question on explicit resume', async () => {
+  const w = threadFixture('answer');
+  writeHubRecord(w.dir, 'control.json', {
+    ...w.row,
+    phase: 'paused',
+    paused: true,
+    entered_question: 'question'
+  });
+  Object.assign(w.base.current, {
+    dialog: 'ordinary',
+    question_id: 'question',
+    event_id: 'event',
+    question_state: 'open',
+    fingerprint: w.row.fingerprint,
+    choices: w.row.choices
+  });
+  await w.hold();
+  const first = await w.active.service.reply(w.reply);
+  w.ledger.admission = 'accepted';
+  w.restart();
+
+  const other = await w.active.worker.observe(ID, {
+    decision: {
+      question_id: 'question',
+      event_id: 'event',
+      channel: 'telegram',
+      choice: 'two'
+    }
+  });
+  const resumed = await w.active.worker.observe(ID, { resume: true });
+  const sent = await w.send();
+
+  expect(first).toMatchObject({ accepted: true });
+  expect(other.ok).toBe(false);
+  expect(resumed.ok).toBe(true);
+  expect(sent.state).toBe('reserved');
+  expect(w.base.operations).not.toContain('answer');
+});
+
+test('W4 isolates a damaged thread reservation from unrelated starts', async () => {
+  const w = threadFixture();
+  await w.hold();
+  const folder = path.join(workspaceStateDir(ROOT), 'thread-text');
+  const file = path.join(folder, fs.readdirSync(folder)[0]);
+  const saved = fs.readFileSync(file, 'utf8');
+
+  fs.writeFileSync(file, '{');
+  w.restart();
+
+  expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  expect(fs.statSync(folder).mode & 0o777).toBe(0o700);
+  expect(saved).not.toContain(w.ledger.body);
+  expect(saved).not.toContain(w.ledger.user_id);
+  expect(w.active.store.launchBlocked(ROOT, BEAD)).toBe(true);
+  expect(w.active.store.launchBlocked(ROOT, 'UI-2')).toBe(false);
+});
+
+test('W4 lets a prior restored close win over a hold', async () => {
+  const w = threadFixture('instruction', true);
+  await w.prepare();
+  writeHubRecord(w.dir, 'restored-close.json', {
+    attempt_id: ID,
+    state: 'pending'
+  });
+
+  const result = await w.call('reserve', w.ledger.hold);
+
+  expect(result.state).toBe('busy');
+  expect(w.active.store.launchBlocked(ROOT, BEAD)).toBe(false);
+});
+
+/** @param {ReturnType<typeof threadFixture>} w */
+async function deliverInstruction(w) {
+  await w.hold();
+  const send = await w.send();
+  expect(send.state).toBe('reserved');
+  const { request } = w.window_request;
+  Object.assign(w.ledger, {
+    state: 'delivered',
+    send_id: request.request_id,
+    cursor: 90,
+    body: null
+  });
+  Object.assign(w.window_request, {
+    stage: 'finishing',
+    result: { status: 'done' },
+    reservation: send.reservation
+  });
+  const short = await w.call('finish', {
+    ...request,
+    result: w.window_request.result,
+    reservation: send.reservation
+  });
+  expect(short.state).toBe('finished');
+  expect((await w.finish('delivered')).state).toBe('finished');
+}
+
+test.each([
+  { inactive: true, status: 'waiting', wait: 'prerequisite' },
+  { inactive: true, status: 'paused', wait: 'authority' },
+  { inactive: true, status: 'retry_wait', wait: 'review' },
+  { inactive: false, status: 'running', wait: 'authority' },
+  { inactive: false, status: 'running', wait: 'user' },
+  { inactive: false, status: 'running', wait: 'pr' },
+  { inactive: false, status: 'running', wait: 'deployment' },
+  { inactive: false, status: 'done', wait: 'prerequisite' }
+])(
+  'W2 delivers without changing $status or $wait (inactive $inactive)',
+  async ({ inactive, status, wait }) => {
+    const w = threadFixture('instruction', inactive);
+    const row = {
+      ...w.row,
+      phase: inactive ? 'closed' : 'waiting',
+      wait,
+      authorized: false,
+      slot: null
+    };
+    writeHubRecord(w.dir, 'control.json', row);
+    w.active.store.updateAttempt(ROOT, {
+      attempt_id: ID,
+      patch: {
+        status,
+        ...(status === 'paused' ? { cause: 'manual_wait' } : {})
+      }
+    });
+
+    const result = await w.lookup();
+    await deliverInstruction(w);
+
+    expect(result.wait).toBeNull();
+    expect(w.base.inspect()).toEqual(row);
+    expect(w.active.store.readAttempt(ROOT, BEAD, ID)?.status).toBe(status);
+  }
+);
+
+test.each([
+  { inactive: false, patch: { paused: true }, reason: 'paused' },
+  { inactive: true, patch: { paused: true }, reason: 'paused' },
+  { inactive: false, patch: { state: 'limited' }, reason: 'limit' },
+  { inactive: true, patch: { state: 'limited' }, reason: 'limit' },
+  { inactive: false, patch: { wait: 'prerequisite' }, reason: 'hold' },
+  { inactive: false, patch: { disposition: 'hold' }, reason: 'hold' },
+  { inactive: false, patch: { shared_operation: true }, reason: 'review' }
+])(
+  'W2 holds $patch for $reason (inactive $inactive)',
+  async ({ inactive, patch, reason }) => {
+    const w = threadFixture('instruction', inactive);
+    writeHubRecord(w.dir, 'control.json', { ...w.row, ...patch });
+    await w.hold();
+
+    const result = await w.lookup();
+    const send = await w.send();
+
+    expect(result.wait).toBe(reason);
+    expect(send.state).not.toBe('reserved');
+    expect(w.active.store.launchBlocked(ROOT, BEAD)).toBe(true);
+  }
+);
+
+test.each([true, false])(
+  'W2 respects a human wait even after a status change (inactive %s)',
+  async (inactive) => {
+    const w = threadFixture('instruction', inactive);
+    await w.hold();
+    w.human_wait.active = true;
+
+    const result = await w.lookup();
+    const send = await w.send();
+
+    expect(result.wait).toBe('hold');
+    expect(send.state).not.toBe('reserved');
+    expect(w.active.service.windows.textHeld(BEAD)).toBe(true);
+  }
+);
+
+test.each([
+  { initial: 'running', turn: 't1', cursor: 89, held: true },
+  { initial: 'running', turn: 't1', cursor: 90, held: true },
+  { initial: 'running', turn: 't1', cursor: 91, held: false },
+  { initial: 'idle', turn: 't1', cursor: 91, held: true },
+  { initial: 'idle', turn: 't2', cursor: 91, held: false }
+])(
+  'W3 checks $initial delivery against idle $turn at $cursor before allowing completion',
+  async ({ initial, turn, cursor, held }) => {
+    const w = threadFixture();
+    writeHubRecord(w.dir, 'control.json', {
+      ...w.row,
+      state: initial,
+      cursor: 75
+    });
+    await deliverInstruction(w);
+    w.restart();
+    const { windows } = w.active.service;
+    Object.assign(w.base.current, { turn, cursor, state: 'idle' });
+
+    await w.active.worker.observe(ID);
+
+    expect(windows.textHeld({ bead_id: BEAD }, 'close')).toBe(held);
+    expect(w.active.store.launchBlocked(ROOT, BEAD)).toBe(held);
+    if (!held) {
+      const result = await w.active.worker.observe(ID, { close: 'completed' });
+      expect(result.closed).toBe(true);
+      expect(w.base.operations).toEqual(['close']);
+    }
+  }
+);
+
+test.each([
+  { initial: 'idle', turn: 't2', cursor: 91, held: false },
+  { initial: 'running', turn: 't1', cursor: 91, held: false },
+  { initial: 'running', turn: 't1', cursor: 90, held: true },
+  { initial: 'idle', turn: 't1', cursor: 91, held: true }
+])(
+  'W2 gates Claude account switching after $initial delivery at a limit on $turn at $cursor',
+  async ({ initial, turn, cursor, held }) => {
+    const w = threadFixture('instruction', false, 'continue', 'claude');
+    writeHubRecord(w.dir, 'control.json', {
+      ...w.row,
+      phase: 'work',
+      state: initial,
+      cursor: 75
+    });
+    await deliverInstruction(w);
+    w.restart();
+    Object.assign(w.base.current, {
+      turn,
+      cursor,
+      state: 'limited',
+      limit: { source: 'rejected', reset_at: null }
+    });
+
+    const result = await w.active.worker.observe(ID);
+    const { store, service } = w.active;
+    const blocked = service.windows.textHeld(w.row, 'limit');
+    writeHubRecord(w.dir, 'control.json', {
+      ...w.base.inspect(),
+      active: false,
+      phase: 'closed',
+      last_request: {
+        operation: 'close',
+        outcome: 'completed',
+        reason: 'account_changed'
+      }
+    });
+    store.updateAttempt(ROOT, {
+      attempt_id: ID,
+      patch: {
+        status: 'paused',
+        hub_phase: 'closed',
+        cause: 'provider_outage:usage_limit'
+      }
+    });
+    const queue = store.snapshot(ROOT);
+    const switched = store.appendAttempt(ROOT, {
+      expected_revision: queue.revision,
+      attempt: {
+        ...queue.attempts[ID],
+        attempt_id: 'UI-1-switched',
+        status: 'running',
+        hub_phase: 'live',
+        cause: null,
+        resumed_from: ID,
+        claude_account: 'second',
+        auto_resume_kind: 'account_switch'
+      }
+    });
+
+    expect(result.limited).toBeDefined();
+    expect(blocked).toBe(held);
+    expect(switched.ok).toBe(!held);
+  }
+);
+
+test('W3 keeps inactive input queued when its publication baseline is unreadable', async () => {
+  const w = threadFixture('instruction', true);
+  w.active.service.windows.connectScheduler(
+    () => false,
+    () => {},
+    async () => null
+  );
+  await w.hold();
+
+  await expect(w.send()).rejects.toThrow('thread_baseline_unavailable');
+
+  expect(w.active.store.launchBlocked(ROOT, BEAD)).toBe(true);
+  expect(w.active.service.windows.blocked({ attempt_id: ID })).toBe(false);
+});
+
+test.each([
+  ['fails', async () => Promise.reject(new Error('offline'))],
+  ['hangs', () => new Promise(() => {})]
+])(
+  'W4 still reaches a live attempt when its publication baseline %s',
+  async (_outcome, baseline) => {
+    const w = threadFixture();
+    w.active.service.windows.connectScheduler(
+      () => false,
+      () => {},
+      baseline
+    );
+    await w.hold();
+
+    const sent = await w.send();
+
+    expect(sent.state).toBe('reserved');
+  }
+);
+
+test('W3 keeps an inactive attempt occupied through unknown and confirmed input', async () => {
+  const w = threadFixture('instruction', true);
+  await w.hold();
+  const send = await w.send();
+  const { request } = w.window_request;
+  Object.assign(w.ledger, {
+    send_id: request.request_id,
+    state: 'unknown',
+    cursor: 99
+  });
+  Object.assign(w.window_request, {
+    stage: 'finishing',
+    result: { status: 'uncertain' },
+    reservation: send.reservation
+  });
+
+  const short = await w.call('finish', {
+    ...request,
+    reservation: send.reservation,
+    result: w.window_request.result
+  });
+  w.restart();
+  const pending = await w.finish('unknown');
+  Object.assign(w.ledger, { state: 'delivered', body: null });
+  const final = await w.finish('delivered');
+  w.restart();
+
+  expect([
+    short.state,
+    pending.state,
+    final.state,
+    (await w.finish('delivered')).state
+  ]).toEqual(Array(4).fill('finished'));
+  expect(w.active.store.launchBlocked(ROOT, BEAD)).toBe(true);
+  expect(w.active.service.windows.blocked({ attempt_id: ID })).toBe(false);
+  expect((await w.send()).state).not.toBe('reserved');
+});
+
+test('W4 keeps a refused receipt after releasing only its issue', async () => {
+  const w = threadFixture();
+  await w.hold();
+  Object.assign(w.ledger, { state: 'refused', body: null });
+
+  const refused = await w.finish('refused');
+  w.restart();
+  const replay = await w.call('reserve', w.ledger.hold);
+
+  expect(refused.state).toBe('finished');
+  expect(replay.state).toBe('refused');
+  expect(w.active.store.launchBlocked(ROOT, BEAD)).toBe(false);
+});
+
+/** @param {boolean} [starting]
+ * @param {boolean} [plan] */
+async function dialogFixture(starting = false, plan = false) {
+  const w = threadFixture(plan ? 'answer' : 'instruction');
+  const row = w.row;
+  const fp = 'd'.repeat(64);
+  Object.assign(
+    row,
+    starting
+      ? {
+          phase: 'starting',
+          session_id: null,
+          generation: null,
+          manual_trust: fp,
+          launch_owner: [41, 76],
+          turn: null
+        }
+      : plan
+        ? { choices: ['yes', 'no'] }
+        : {
+            phase: 'work',
+            permission: {
+              event_id: 'event',
+              key: 'call',
+              fingerprint: 'a'.repeat(64)
+            }
+          }
+  );
+  writeHubRecord(w.dir, 'control.json', row);
+  if (starting) {
+    w.active.store.updateAttempt(ROOT, {
+      attempt_id: ID,
+      patch: { session_id: null }
+    });
+  }
+  const link = {
+    attempt_id: ID,
+    session_id: row.session_id,
+    agent: 'codex',
+    generation: row.generation,
+    window_id: 'window'
+  };
+  const kind = starting ? 'trust' : plan ? 'plan' : 'permission';
+  const decision = {
+    kind,
+    click_id: '100',
+    choice: starting ? 'trust' : plan ? 'approve' : 'allow_once',
+    fingerprint: fp
+  };
+  const query = {
+    version: 1,
+    workspace_id: workspaceSlug(ROOT),
+    bead_id: BEAD,
+    source: 'discord',
+    operation: 'dialog',
+    event_id: 'event',
+    kind,
+    ...link
+  };
+  const data = /** @type {any} */ ({
+    root_dir: ROOT,
+    channel: 'discord',
+    workspace_id: query.workspace_id,
+    bead_id: BEAD,
+    event_id: 'event',
+    ...link,
+    guild_id: '1',
+    thread_id: '77',
+    message_id: '42',
+    user_id: w.reply.user_id,
+    key: starting ? 'startup:' + fp : plan ? w.reply.key : 'call',
+    action_key: 'action',
+    decision
+  });
+  const event = /** @type {any} */ (w.event);
+  Object.assign(event, link, {
+    kind: plan ? 'question' : kind,
+    key: data.key,
+    discord: 'sent',
+    discord_id: '42',
+    reply_id: '100',
+    reply_receipt: '100',
+    reply_decision: structuredClone(decision),
+    thread_state: 'linked',
+    ...(starting ? { worker_startup: fp } : {})
+  });
+  const inspect = () => w.call('inspect', signedText(query));
+  const now = await inspect();
+  const target = /** @type {any} */ (windowTarget(row, 'answer'));
+  delete target.root_dir;
+  delete target.binding;
+  Object.assign(target.target, {
+    terminal: row.terminal,
+    pgid: 42,
+    start: '77'
+  });
+  const req = signedText({
+    ...target,
+    session_id: row.session_id,
+    owner: row.owner,
+    decision,
+    receipt: '100',
+    request_id: 'f'.repeat(64),
+    fingerprint: fp,
+    source: 'discord',
+    revision: now.revision,
+    inactive: false,
+    expires: Date.now() / 1000 + 30
+  });
+  w.window_request.request = req;
+  event.reply_proof = {
+    guild_id: '1',
+    thread_id: '77',
+    message_id: '42',
+    epoch: 'epoch',
+    phase: row.phase,
+    revision: now.revision,
+    turn: row.turn,
+    round: 1,
+    agent: 'codex',
+    choices: [decision.choice, starting ? 'exit' : 'deny'].map((id) => ({
+      id,
+      effect: id,
+      label: id,
+      takes_text: false
+    })),
+    target: starting
+      ? windowDigest({
+          ...req.target,
+          owner: row.owner,
+          launch_owner: row.launch_owner,
+          folder: row.worktree
+        })
+      : fp,
+    input_gen: '3',
+    cursor: starting ? null : 80,
+    file: starting ? null : [1, 2],
+    control: windowDigest(row)
+  };
+  return { w, now, data, event, req, inspect, query };
+}
+
+test('W5 admits one work permission click across competing decisions and restart', async () => {
+  const { w, data, now, req } = await dialogFixture();
+  const other = {
+    ...data,
+    decision: { ...data.decision, click_id: '101', choice: 'deny' }
+  };
+  const status = {
+    root_dir: ROOT,
+    event_id: 'event',
+    channel: 'discord',
+    click_id: '100'
+  };
+  const accepted = {
+    event_id: 'event',
+    channel: 'discord',
+    click_id: '100',
+    accepted: true
+  };
+
+  const answers = await Promise.all([
+    w.active.service.reply(data),
+    w.active.service.reply(other)
+  ]);
+  w.restart();
+  const duplicate = await w.active.service.reply(data);
+  const held = await w.call('reserve', req);
+  Object.assign(w.window_request, {
+    stage: 'reserved',
+    reservation: held.reservation
+  });
+
+  expect(now).toMatchObject({
+    state: 'active',
+    phase: 'work',
+    wait: null,
+    busy: false,
+    request_id: null
+  });
+  expect(answers).toEqual([
+    accepted,
+    { ...accepted, click_id: '101', accepted: false }
+  ]);
+  expect(duplicate).toEqual(accepted);
+  expect(await w.active.service.receiptStatus(status)).toEqual(accepted);
+  expect(held.state).toBe('reserved');
+  expect((await w.call('status', req)).reservation).toBe(held.reservation);
+  expect(w.base.inspect()).toEqual(w.row);
+  expect(w.base.operations).toEqual([]);
+});
+
+test.each([
+  'user_id',
+  'guild_id',
+  'message_id',
+  'generation',
+  'fingerprint',
+  'choice',
+  'control',
+  'input_gen'
+])(
+  'W5 rejects a changed %s and leaves the real click available',
+  async (field) => {
+    const { w, data, event, req } = await dialogFixture();
+    const bad = structuredClone(data);
+    if (field === 'fingerprint' || field === 'choice') {
+      bad.decision[field] = field === 'choice' ? 'deny' : 'e'.repeat(64);
+    } else if (field === 'control' || field === 'input_gen') {
+      event.reply_proof[field] = field === 'control' ? 'e'.repeat(64) : null;
+    } else {
+      bad[field] = field === 'generation' ? 72 : '99';
+    }
+
+    const denied = await w.active.service.reply(bad);
+    Object.assign(event.reply_proof, { control: req.control, input_gen: '3' });
+    const genuine = await w.active.service.reply(data);
+
+    expect(denied?.accepted).toBe(false);
+    expect(genuine?.accepted).toBe(true);
+  }
+);
+
+test('W5 refuses a label, a stale button and a paused decision without queuing any answer', async () => {
+  const { w, inspect, data, query } = await dialogFixture();
+  writeHubRecord(w.dir, 'control.json', {
+    ...w.row,
+    phase: 'paused',
+    paused: true
+  });
+
+  const paused = await inspect();
+  const stale = await w.call(
+    'inspect',
+    signedText({ ...query, generation: 70 })
+  );
+  const results = await Promise.all([
+    w.active.service.reply(data),
+    w.active.service.reply({ ...data, text: 'allow_once' }),
+    w.active.service.reply({ ...data, channel: 'telegram' })
+  ]);
+
+  expect(paused.wait).toBe('paused');
+  expect(stale.state).toBe('refused');
+  expect(results.every((result) => result?.accepted === false)).toBe(true);
+  expect(w.base.inspect().decision).toBeUndefined();
+});
+
+test('W5 frees a refused button reservation and retains its click receipt', async () => {
+  const { w, data, req } = await dialogFixture();
+  const accepted = await w.active.service.reply(data);
+  const { reservation } = await w.call('reserve', req);
+  const result = { status: 'refused' };
+  Object.assign(w.window_request, { stage: 'finishing', result, reservation });
+
+  const finished = await w.call('finish', { ...req, reservation, result });
+  w.restart();
+
+  expect(finished.state).toBe('finished');
+  expect(w.active.service.windows.answerHeld(data)).toBe(false);
+  expect(await w.active.service.reply(data)).toEqual(accepted);
+});
+
+test('W5 accepts a paused Telegram answer that replaced a refused click before recovery', async () => {
+  const { w, data, event } = await dialogFixture(false, true);
+  expect((await w.active.service.reply(data))?.accepted).toBe(true);
+  w.restart();
+  Object.assign(w.base.current, {
+    question_id: w.row.question_id,
+    question_state: w.row.question_state,
+    choices: w.row.choices,
+    event_id: w.row.event_id,
+    fingerprint: w.row.fingerprint,
+    dialog: 'ordinary'
+  });
+  writeHubRecord(w.dir, 'control.json', {
+    ...w.row,
+    paused: true,
+    phase: 'paused'
+  });
+  delete event.reply_decision;
+  delete event.reply_proof;
+  Object.assign(event, {
+    reply_channel: 'telegram',
+    reply_receipt: 'callback-7',
+    reply_id: null,
+    reply_user_id: null,
+    reply_text_sha256: createHash('sha256').update('yes').digest('hex')
+  });
+
+  const answer = await w.active.service.reply({
+    root_dir: ROOT,
+    attempt_id: ID,
+    session_id: SID,
+    bead_id: BEAD,
+    event_id: data.event_id,
+    action_key: data.action_key,
+    window_id: data.window_id,
+    generation: data.generation,
+    question_state: 'open',
+    channel: 'telegram',
+    receipt: event.reply_receipt,
+    key: data.key,
+    text: 'yes'
+  });
+
+  expect(answer?.accepted).toBe(true);
+  expect(w.base.inspect().decision?.receipt).toBe('callback-7');
+});
+
+test('W5 keeps an uncertain seat until the hub confirms non-input, then admits a fresh click', async () => {
+  const { w, inspect, data, event } = await dialogFixture();
+  await w.active.service.reply(data);
+  w.restart();
+
+  const busy = await inspect();
+  event.reply = 'refused';
+  const free = await inspect();
+  const decision = { ...data.decision, choice: 'deny', click_id: '101' };
+  Object.assign(event, {
+    reply: 'unknown',
+    reply_decision: decision,
+    reply_id: '101',
+    reply_receipt: '101'
+  });
+  const second = await w.active.service.reply({ ...data, decision });
+
+  expect([busy.busy, free.busy, second?.accepted]).toEqual([true, false, true]);
+});
+
+test('W5 admits the current human conversation only while its matching pane is live', async () => {
+  const { w, inspect, data } = await dialogFixture();
+  const { store } = w.active;
+  const record = /** @type {any} */ ({
+    kind: 'session_lane',
+    source: 'attempt',
+    provider: 'codex',
+    attempt_id: ID,
+    bead_id: BEAD,
+    session_id: SID,
+    state: 'live',
+    pane_id: 'pane',
+    cwd: w.row.worktree,
+    tmux_session: 's',
+    tmux_window: BEAD,
+    launched_at: 10
+  });
+  store.updateAttempt(ROOT, {
+    attempt_id: ID,
+    patch: { continuity: undefined, exec: 'session' }
+  });
+  store.recordInteractiveSession(ROOT, record);
+  Object.assign(w.row, {
+    phase: 'conversation',
+    slot: null,
+    authorized: false
+  });
+  writeHubRecord(w.dir, 'control.json', w.row);
+  const fallback = w.hub.getMockImplementation();
+  w.hub.mockImplementation(async (op, body) => {
+    const result = /** @type {any} */ (await fallback?.(op, body));
+    if (op === 'get') {
+      result.event.source.continuity = false;
+    }
+    return result;
+  });
+
+  const active = await inspect();
+  store.updateInteractiveSession(ROOT, BEAD + ':session_lane', {
+    settled_at: 15
+  });
+  const stale = await inspect();
+
+  expect(active).toMatchObject({
+    state: 'active',
+    session_id: data.session_id,
+    phase: 'conversation'
+  });
+  expect(stale.state).toBe('refused');
+});
+
+test.each(['lost', 'late'])(
+  'W5 refuses a %s click for good once the hub asks about it',
+  async (arrival) => {
+    const { w, data } = await dialogFixture();
+    const status = {
+      root_dir: ROOT,
+      event_id: 'event',
+      channel: 'discord',
+      click_id: '100'
+    };
+    const refused = {
+      event_id: 'event',
+      channel: 'discord',
+      click_id: '100',
+      accepted: false
+    };
+
+    const asked = await w.active.service.receiptStatus(status);
+    w.restart();
+    const again =
+      arrival === 'late'
+        ? await w.active.service.reply(data)
+        : await w.active.service.receiptStatus(status);
+
+    expect([asked, again]).toEqual([refused, refused]);
+  }
+);
+
+test('W5 knows nothing of a click the hub does not hold', async () => {
+  const { w } = await dialogFixture();
+
+  const status = await w.active.service.receiptStatus({
+    root_dir: ROOT,
+    event_id: 'event',
+    channel: 'discord',
+    click_id: '101'
+  });
+
+  expect(status).toBeNull();
+});
+
+test('W4 refuses an answer for good once the hub asks about its lost admission', async () => {
+  const w = threadFixture('answer');
+  await w.hold();
+
+  const status = await w.active.service.receiptStatus({
+    root_dir: ROOT,
+    event_id: 'event',
+    channel: 'discord',
+    receipt: '71'
+  });
+  w.restart();
+  const late = await w.active.service.reply(w.reply);
+
+  expect(status).toMatchObject({ receipt: '71', accepted: false });
+  expect(late).toMatchObject({ receipt: '71', accepted: false });
+});
+
+/** @param {string[]} kinds
+ * @param {number[]|null} owner
+ * @param {string} [agent]
+ */
+function humanWindow(kinds, owner, agent = 'claude') {
+  const w = fixture(agent, true);
+  const generation = agent === 'claude' ? 77 : 2;
+  w.store.updateAttempt(ROOT, {
+    attempt_id: ID,
+    patch: { continuity: undefined, exec: 'session' }
+  });
+  const dir = hubAttemptDirectory(ROOT, ID);
+  const cwd = w.inspect().worktree;
+  fs.rmSync(path.join(dir, 'control.json'));
+  const place = { pane_id: 'pane', terminal: 'tty' };
+  const hub = async (/** @type {string} */ op) => {
+    if (op === 'find') {
+      return { ok: true, window_id: 'opening' };
+    }
+    if (op === 'lookup') {
+      return {
+        ok: true,
+        event: {
+          window_id: 'opening',
+          kind: 'opened',
+          session_id: SID,
+          generation,
+          worker: { root_dir: ROOT, bead_id: BEAD, attempt_id: ID },
+          source: { agent, cwd, ...place }
+        }
+      };
+    }
+    return {
+      ok: true,
+      session_id: SID,
+      alive: 'alive',
+      agent,
+      socket: 'socket',
+      generation,
+      generation_source: agent === 'claude' ? 'process_start' : 'manifest',
+      ...place
+    };
+  };
+  const record = () => readHubRecord(dir, 'control.json', ID);
+  const markAttempt = vi.fn(async () => !!record());
+  const session = sessions.createWorkerSession({
+    root_dir: ROOT,
+    store: w.store,
+    hub,
+    authorize: w.authorize,
+    dialogKinds: async () => kinds,
+    markAttempt,
+    runner: () => owner
+  });
+  return {
+    record,
+    markAttempt,
+    observe: () =>
+      session.observeDialog(
+        /** @type {any} */ ({
+          kind: 'session_lane',
+          provider: agent,
+          attempt_id: ID,
+          bead_id: BEAD,
+          session_id: SID,
+          cwd,
+          pane_id: 'pane'
+        }),
+        () => true,
+        async () => ({
+          pane: 'pane',
+          socket: 'socket',
+          terminal: 'tty',
+          owner: [41, 70]
+        }),
+        null
+      )
+  };
+}
+
+test.each(['claude', 'codex', 'agy'])(
+  'W5 marks a human %s pane only after saving the runner and opening generation',
+  async (agent) => {
+    const w = humanWindow(['permission'], [42, 77], agent);
+
+    await w.observe();
+    await w.observe();
+
+    expect(w.markAttempt).toHaveBeenCalledExactlyOnceWith('pane', ID);
+    expect(w.record()).toMatchObject({
+      phase: 'conversation',
+      owner: [42, 77],
+      generation: agent === 'claude' ? 77 : 2,
+      window_id: 'opening',
+      authorized: false
+    });
+  }
+);
+
+test('W5 retries a missing pane marker after dropping its new control record', async () => {
+  const w = humanWindow(['permission'], [42, 77]);
+  w.markAttempt.mockResolvedValueOnce(false);
+
+  await w.observe();
+  const failed = w.record();
+  await w.observe();
+
+  expect(failed).toBeNull();
+  expect(w.record()?.owner).toEqual([42, 77]);
+});
+
+test.each([
+  ['buttons are unsupported', [], [42, 77]],
+  ['the process start disagrees', ['permission'], [42, 78]],
+  ['its runner is unclear', ['permission'], null]
+])(
+  'W5 leaves a human conversation without a record when %s',
+  async (_reason, kinds, owner) => {
+    const w = humanWindow(kinds, owner);
+
+    await w.observe();
+
+    expect(w.record()).toBeNull();
+    expect(w.markAttempt).not.toHaveBeenCalled();
+  }
+);
+
+test('W6 leaves the opening untouched when folder trust has no button', async () => {
+  const w = fixture('codex');
+  const before = w.inspect();
+  const session = sessions.createWorkerSession({
+    root_dir: ROOT,
+    store: w.store,
+    hub: async () => {
+      throw new Error('unexpected operation');
+    },
+    authorize: w.authorize,
+    dialogKinds: async () => ['permission']
+  });
+
+  const event = await session.observeDialog(
+    /** @type {any} */ ({
+      kind: 'session_lane',
+      provider: 'codex',
+      attempt_id: ID,
+      bead_id: BEAD,
+      cwd: before.worktree,
+      pane_id: 'pane'
+    }),
+    () => true,
+    async () => null,
+    'fp'
+  );
+
+  expect(event).toBeNull();
+  expect(w.inspect()).toEqual(before);
+});
+
+test('W5 rejects a restored generation carrying an earlier permission', async () => {
+  const { w, query, data } = await dialogFixture();
+  writeHubRecord(w.dir, 'control.json', {
+    ...w.row,
+    generation: 72,
+    owner: [93, 1235]
+  });
+
+  const previous = await w.call('inspect', signedText(query));
+  const replay = await w.active.service.reply(data);
+
+  expect(previous.state).toBe('refused');
+  expect(replay?.accepted).toBe(false);
+});
+
+test('W6 binds trust to an opening with no invented session or question', async () => {
+  const { w, now, data, req } = await dialogFixture(true);
+
+  const response = await w.active.service.reply(data);
+  const held = await w.call('reserve', req);
+
+  expect(now).toMatchObject({
+    state: 'active',
+    phase: 'starting',
+    session_id: null,
+    generation: null
+  });
+  expect(response?.accepted).toBe(true);
+  expect(held.state).toBe('reserved');
+  expect(w.base.inspect().question_id).toBeFalsy();
+});
+
+test('W6 publishes the manual opening once per observation and drops trust when its foreground changes', async () => {
+  const w = fixture('codex');
+  const record = /** @type {any} */ ({
+    kind: 'session_lane',
+    provider: 'codex',
+    attempt_id: ID,
+    bead_id: BEAD,
+    cwd: w.inspect().worktree,
+    pane_id: 'pane'
+  });
+  const target = {
+    pane: 'pane',
+    socket: 'socket',
+    terminal: 'tty',
+    owner: [12, 34]
+  };
+  const opening = {
+    window_id: 'opening',
+    kind: 'opened',
+    session_id: null,
+    generation: null,
+    worker: { root_dir: ROOT, bead_id: BEAD, attempt_id: ID },
+    source: {
+      agent: 'codex',
+      pane_id: 'pane',
+      terminal: 'tty',
+      cwd: record.cwd,
+      continuity: true,
+      launch_owner: [10, 30]
+    }
+  };
+  const hub = vi.fn(
+    async (/** @type {string} */ op, /** @type {any} */ data) => {
+      if (op === 'find') {
+        return { ok: true, window_id: 'opening' };
+      }
+      if (op === 'lookup') {
+        return { ok: true, event: opening };
+      }
+      if (
+        op === 'observe' &&
+        data.opening_id === 'opening' &&
+        data.startup_fingerprint === 'fp'
+      ) {
+        return {
+          ok: true,
+          outcome: 'completed',
+          current: {
+            window_id: 'opening',
+            event_id: 'trust',
+            question_id: null,
+            dialog: 'trust',
+            fingerprint: 'fp'
+          }
+        };
+      }
+      throw new Error('unexpected operation');
+    }
+  );
+  const session = sessions.createWorkerSession({
+    root_dir: ROOT,
+    store: w.store,
+    hub,
+    authorize: w.authorize,
+    dialogKinds: async () => ['trust']
+  });
+  const observe = () =>
+    session.observeDialog(
+      record,
+      () => true,
+      async () => target,
+      'fp'
+    );
+
+  const event = await observe();
+  const before = w.inspect();
+  await observe();
+  const repeated = w.inspect();
+  target.owner = [13, 35];
+  const replaced = await observe();
+
+  expect(event).toBe('trust');
+  expect(before).toMatchObject({
+    phase: 'starting',
+    manual_trust: 'fp',
+    owner: [12, 34],
+    window_id: 'opening',
+    session_id: null,
+    generation: null,
+    question_id: null
+  });
+  expect(repeated).toEqual(before);
+  expect(replaced).toBeNull();
+  expect(w.inspect().manual_trust).toBeUndefined();
+});
+
+/** @param {ReturnType<typeof threadFixture>} w */
+async function startingInstruction(w) {
+  const target = w.ledger.target;
+  const row = {
+    ...w.row,
+    owner: target.owner,
+    terminal: target.terminal,
+    session_id: null,
+    generation: null,
+    launch_owner: [42, 77],
+    phase: 'starting',
+    manual_trust: 'fp',
+    question_id: null
+  };
+  writeHubRecord(w.dir, 'control.json', row);
+  w.active.store.updateAttempt(ROOT, {
+    attempt_id: ID,
+    patch: { session_id: null }
+  });
+  const opening = { ...target, launch_owner: row.launch_owner, input_gen: '3' };
+  delete opening.transcript;
+  delete opening.file;
+  delete opening.opening_generation;
+  Object.assign(w.ledger, {
+    target: opening,
+    session_id: null,
+    generation: null
+  });
+  const lookup = await w.lookup();
+  const held = await w.hold();
+  w.restart();
+  return { lookup, held, target, row };
+}
+
+test('W6 moves only a verified startup instruction onto the first session of the same opening', async () => {
+  const w = threadFixture();
+  const { held, target, row, lookup } = await startingInstruction(w);
+  w.active.store.updateAttempt(ROOT, {
+    attempt_id: ID,
+    patch: { session_id: SID }
+  });
+  writeHubRecord(w.dir, 'control.json', {
+    ...row,
+    manual_trust: null,
+    phase: 'conversation',
+    session_id: SID,
+    generation: 71
+  });
+
+  const early = await w.send();
+  Object.assign(w.ledger, { target, session_id: SID, generation: 71 });
+  const bound = await w.send();
+
+  expect(lookup).toMatchObject({
+    phase: 'starting',
+    startup_fingerprint: 'fp',
+    session_id: null,
+    generation: null
+  });
+  expect(held.state).toBe('reserved');
+  expect(early.state).toBe('refused');
+  expect(bound.state).toBe('reserved');
+});
+
+test('W6 retires a cancelled opening without sending its instruction', async () => {
+  const w = threadFixture();
+  const { row } = await startingInstruction(w);
+  writeHubRecord(w.dir, 'control.json', { ...row, cancelled: true });
+
+  const next = await w.lookup();
+  Object.assign(w.ledger, {
+    body: null,
+    state: 'refused',
+    reason: 'target_changed'
+  });
+  const finished = await w.finish('superseded');
+
+  expect(next.state).toBe('superseded');
+  expect(finished.state).toBe('finished');
+  expect(w.active.store.launchBlocked(ROOT, BEAD)).toBe(false);
+});
+
+test.each(['owner', 'worktree', 'manual_trust'])(
+  'W6 rejects trust after %s changes',
+  async (field) => {
+    const { w, data, now } = await dialogFixture(true);
+    writeHubRecord(w.dir, 'control.json', {
+      ...w.row,
+      [field]:
+        field === 'owner'
+          ? [43, 88]
+          : field === 'worktree'
+            ? '/different'
+            : null
+    });
+
+    const result = await w.active.service.reply(data);
+
+    expect(now.state).toBe('active');
+    expect(result?.accepted).toBe(false);
+  }
+);
+
+// Keep the provider's PTY driver, recordings, bridge and assertions. Only
+// replace its in-memory Worker transport with the candidate's HTTP routes.
+const CONTINUITY_DRIVER = String.raw`
+import hashlib, json, os, sys, threading, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import pytest
+
+origin, release, repo, provider, worker_state, suite = sys.argv[1:]
+dialog = suite == "C2"
+sys.path[:0] = [release, repo + "/tests/session_hub", repo + "/tests", repo + "/src/claude/scripts/discord-bridge", repo + "/src"]
+import shell.lib
+shell.lib.__path__.append(str(Path(repo) / "src/shell/lib"))
+from shell.lib import session_client
+from shell.lib.session_hub import api_v1, worker_delivery, worker_session
+assert Path(worker_session.__file__).resolve().is_relative_to(Path(release).resolve())
+assert Path(session_client.__file__).resolve().is_relative_to(Path(repo).resolve())
+
+class Candidate:
+    def __init__(self):
+        self.passed = set()
+        self.expected = set()
+
+    def pytest_collection_modifyitems(self, items):
+        items[:] = [item for item in items if item.callspec.params["agent"] == provider]
+        if dialog:
+            cases = {(item.callspec.params["kind"], item.callspec.params["choice"]) for item in items}
+            expected = {("permission", choice) for choice in ("allow_once", "deny", "changed", "handled", "ended", "unknown", "unsupported")}
+            expected.update({("protected","approve"),("protected","deny")})
+            expected.update((kind, choice) for kind in ("trust","starting") for choice in ("trust","exit"))
+        else:
+            phases = ("idle", "running", "open", "free", "closed", "terminal", "absent")
+            cases = {(item.callspec.params["phase"], item.callspec.params["reply_to_post"]) for item in items}
+            expected = {(phase, reply) for phase in phases for reply in (True, False)}
+        assert len(items) == len(expected) and cases == expected, (provider, cases)
+        self.expected = {item.nodeid for item in items}
+
+    def pytest_runtest_logreport(self, report):
+        if report.when == "call" and report.passed:
+            self.passed.add(report.nodeid)
+        if report.skipped or report.failed:
+            print(provider, report.nodeid, report.outcome, file=sys.stderr)
+
+    @pytest.fixture(autouse=True)
+    def use_candidate(self, request, monkeypatch):
+        import test_worker_continuity as fixture
+        params = request.node.callspec.params
+        phase = params["kind" if dialog else "phase"]
+        choice = params.get("choice")
+        original = fixture.question_window
+        def connected(j, *args, **kwargs):
+            monkeypatch.setenv("XDG_STATE_HOME", worker_state)
+            root = Path(j.worker_client.root)
+            j.worker_client.cut["workspace_id"] = root.name[:40] + "-" + hashlib.sha256(str(root).encode()).hexdigest()[:12]
+            return original(j, *args, **kwargs)
+        monkeypatch.setattr(fixture, "question_window", connected)
+        active = []
+        class Reads(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_POST(self):
+                w = active[0]
+                op, data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if op == "capabilities":
+                    result = api_v1.capabilities()
+                    if choice == "unsupported":
+                        result = dict(result, worker_dialog_decision=dict(version=1,agents={provider:["plan","trust"]}))
+                elif op == "inspect":
+                    live = w.hub.mux._pane(w.pane.id)
+                    result = dict(session_id=fixture.SID, agent=w.runtime, socket=w.hub.socket,
+                                  alive="alive" if live else "dead")
+                elif op == "get":
+                    result = dict(event=w.j.get(data["id"]))
+                elif op == "details":
+                    result = dict(details=w.j.details(w.j.get(data["id"]),full=True))
+                else:
+                    assert op in ("delivery-status", "status", "observe")
+                    result = fixture.command(w.j, op, **data)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(dict(result, ok=True)).encode())
+        reads = ThreadingHTTPServer(("127.0.0.1",0), Reads)
+        thread = threading.Thread(target=lambda: reads.serve_forever(poll_interval=.02), daemon=True)
+        thread.start()
+        cls = fixture.DialogWorker if dialog else fixture.TextWorker
+        prior = cls.request
+        def route(worker, endpoint, **params):
+            if not endpoint.startswith(("notice-owner/cutover","session-window/","session-reply")):
+                return prior(worker, endpoint, **params)
+            if not active:
+                w = worker.w
+                active.append(w)
+                if not dialog:
+                    w.record.update(turn=w.live["turn"], choices=w.live["choices"],
+                                    question_state="open" if w.record["question_id"] else None)
+                elif phase == "starting":
+                    w.record.update(turn=None, launch_owner=w.record["owner"])
+                elif phase == "protected":
+                    w.record.update(turn=w.notice["turn"], question_state="open")
+                elif phase == "permission":
+                    w.record.update(permission=dict(event_id=w.notice["id"],key=w.notice["key"],
+                                                    fingerprint=w.notice.get("worker_fingerprint")))
+                w.save()
+                setup = dict(control=w.record,phase=phase,choice=choice,case=request.node.nodeid,port=reads.server_port,cut=w.j.worker_client.cut,
+                             state=os.environ["XDG_STATE_HOME"])
+                with urllib.request.urlopen(origin + "/fixture",json.dumps(setup).encode(),timeout=5) as response:
+                    assert response.status == 200
+            client = object.__new__(worker_delivery.WorkerClient)
+            client.origin,client.root = origin, str(active[0].root)
+            if dialog and phase == "starting" and worker.w.record.get("session_id") and not getattr(worker,"bound",False):
+                with urllib.request.urlopen(origin + "/bound",json.dumps(worker.w.record).encode(),timeout=5) as response:
+                    assert response.status == 200
+                worker.bound = True
+            result = client.request(endpoint, **params)
+            if dialog and endpoint == "session-reply" and params.get("decision") and result.get("accepted"):
+                worker.decisions.append(params)
+            if dialog and phase == "protected" and endpoint == "session-window/finish" and params.get("decision") and params["result"]["status"] == "done":
+                worker.w.record.update(question_id=None,event_id=None,question_state=None,fingerprint=None,choices=[])
+                worker.w.save()
+            if endpoint == "session-window/reserve" and params["operation"] == "send" and result["state"] == "reserved":
+                worker.sends.append(params["text"]["message_id"])
+            return result
+        monkeypatch.setattr(cls,"request",route)
+        try:
+            yield
+            assert active
+        finally:
+            reads.shutdown()
+            reads.server_close()
+            thread.join()
+
+plugin = Candidate()
+case = "test_c2_worker_decision_and_waiting_instruction" if dialog else "test_c1_worker_thread_submission"
+rc = pytest.main(["-v","--tb=short","-p","no:cacheprovider",repo + "/tests/session_hub/test_telegram_control_herdr_live.py::"+case],plugins=[plugin])
+assert rc == 0 and len(plugin.passed) == (13 if dialog else 14) and plugin.passed == plugin.expected, (provider, rc, plugin.expected - plugin.passed)
+print(suite,"verified",provider,len(plugin.passed))
+`;
+
+test.skipIf(process.env.SESSION_HUB_LIVE_HERDR !== '1').each(['C1', 'C2'])(
+  '%s submits through the installed hub and a disposable Herdr for all provider cases',
+  async (suite) => {
+    const count = suite === 'C1' ? 14 : 13;
+    const { default: express } = await import('express');
+    const { execFile } = await import('node:child_process');
+    const { promisify } = await import('node:util');
+    const { registerNoticeOwnerRoutes } =
+      await import('../routes/worker-notice-owner.js');
+    const home = process.env.SESSION_HUB_TEST_HOME || os.homedir();
+    const release = fs.realpathSync(
+      path.join(home, '.local/share/session-hub/current')
+    );
+    const dotfiles = path.join(home, 'GitHub', 'dotfiles');
+    const provider = path.join(dotfiles, '.worktrees', '.repo-ops-deploy');
+    // Every pytest workspace has its own slug. Keep Node's state root
+    // constant while the three sets of requests interleave.
+    const worker_state = process.env.XDG_STATE_HOME || '';
+    if (!worker_state) {
+      throw new Error('Missing isolated Worker state');
+    }
+    vi.stubEnv('DISCORD_USER_ID', '12');
+
+    /** @param {string} runtime */
+    async function runProvider(runtime) {
+      const sandbox = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'thread-' + suite + '-')
+      );
+      const app = express();
+      /** @type {Map<string,{phase:string,choice:string,name:string,store:ReturnType<typeof createQueueStore>,service:ReturnType<typeof deliveries.createWorkerDelivery>}>} */
+      const cases = new Map();
+      app.use(express.json({ type: '*/*' }));
+      app.post('/fixture', (req, res) => {
+        const { cut, control, phase, state, port, case: name } = req.body;
+        const root = cut.root_dir;
+        if (
+          !fs
+            .realpathSync(root)
+            .startsWith(fs.realpathSync(sandbox) + path.sep) ||
+          state !== worker_state ||
+          cases.has(root) ||
+          control.agent !== runtime ||
+          control.root_dir !== root ||
+          !Number.isInteger(port) ||
+          workspaceSlug(root) !== cut.workspace_id
+        ) {
+          res.sendStatus(400);
+          return;
+        }
+        const store = createQueueStore();
+        const feed = createHistoryFeed({ workspace_root: root });
+        const owner = createNoticeOwner({
+          workspace_root: root,
+          feed,
+          notifier: /** @type {any} */ ({})
+        });
+        owner.setBoundary({ ...cut, state: 'active' });
+        const { attempt_id, bead_id, session_id, agent } = control;
+        const appended = store.appendAttempt(root, {
+          expected_revision: store.snapshot(root).revision,
+          attempt: /** @type {any} */ ({
+            attempt_id,
+            bead_id,
+            session_id,
+            runner: agent,
+            transport: 'hub',
+            hub_phase: control.active ? 'live' : 'closed',
+            status: control.active ? 'running' : 'retry_wait',
+            continuity: { phase: control.phase, slot: false },
+            interactive: { pane_id: control.pane, mux: 'herdr' }
+          })
+        });
+        if (!appended.ok) {
+          res.sendStatus(409);
+          return;
+        }
+        const service = deliveries.createWorkerDelivery({
+          root_dir: root,
+          store,
+          feed,
+          owner,
+          hub: async (op, data) => {
+            const reply = await fetch('http://127.0.0.1:' + port, {
+              method: 'POST',
+              body: JSON.stringify([op, data]),
+              signal: AbortSignal.timeout(7000)
+            });
+            return reply.json();
+          }
+        });
+        __registerWorkerAttachmentForTest(
+          root,
+          /** @type {any} */ ({ workerDelivery: service, noticeOwner: owner })
+        );
+        cases.set(root, {
+          phase,
+          name,
+          choice: req.body.choice,
+          store,
+          service
+        });
+        res.sendStatus(200);
+      });
+      app.post('/bound', (req, res) => {
+        const { root_dir, attempt_id, session_id } = req.body;
+        const entry = cases.get(root_dir);
+        if (
+          entry?.phase !== 'starting' ||
+          !session_id ||
+          !entry.store.updateAttempt(root_dir, {
+            attempt_id,
+            patch: { session_id }
+          }).ok
+        ) {
+          res.sendStatus(409);
+          return;
+        }
+        res.sendStatus(200);
+      });
+      registerNoticeOwnerRoutes(app, {
+        workspaceKey: (key) =>
+          typeof key === 'string' && cases.has(key) ? key : null
+      });
+      const server = app.listen(0, '127.0.0.1');
+      try {
+        await new Promise((resolve, reject) => {
+          server.once('listening', () => resolve(true));
+          server.once('error', reject);
+        });
+        const address = server.address();
+        if (!address || typeof address === 'string') {
+          throw new Error('Worker address unavailable');
+        }
+        fs.mkdirSync(path.join(sandbox, '.local/bin'), { recursive: true });
+        fs.symlinkSync(
+          path.join(home, '.local/bin/herdr'),
+          path.join(sandbox, '.local/bin/herdr')
+        );
+
+        const result = await promisify(execFile)(
+          path.join(dotfiles, '.venv/bin/python'),
+          [
+            '-B',
+            '-c',
+            CONTINUITY_DRIVER,
+            'http://127.0.0.1:' + address.port,
+            release,
+            provider,
+            runtime,
+            worker_state,
+            suite
+          ],
+          {
+            cwd: sandbox,
+            env: {
+              PATH: process.env.PATH,
+              HOME: sandbox,
+              TMPDIR: sandbox,
+              XDG_STATE_HOME: path.join(sandbox, 'state'),
+              XDG_CONFIG_HOME: path.join(sandbox, 'config'),
+              XDG_CACHE_HOME: path.join(sandbox, 'cache'),
+              XDG_DATA_HOME: path.join(sandbox, 'data'),
+              SESSION_HUB_LIVE_HERDR: '1',
+              PYTHONDONTWRITEBYTECODE: '1'
+            },
+            timeout: 540000,
+            maxBuffer: 1024 * 1024
+          }
+        ).catch((error) => {
+          throw new Error([error.code, error.stdout, error.stderr].join('\n'));
+        });
+
+        expect(result.stdout).toContain(
+          suite + ' verified ' + runtime + ' ' + count
+        );
+        expect(cases.size).toBe(count);
+        for (const [root, entry] of cases) {
+          const attempts = Object.values(entry.store.snapshot(root).attempts);
+          expect(attempts, entry.name).toMatchObject([
+            {
+              attempt_id: 'UI-7-1',
+              status: entry.phase === 'terminal' ? 'retry_wait' : 'running'
+            }
+          ]);
+          if (suite === 'C2') {
+            const delivered = ![
+              'ended',
+              'changed',
+              'handled',
+              'unknown',
+              'exit'
+            ].includes(entry.choice);
+            expect(
+              entry.service.windows.pendingTexts(),
+              entry.name
+            ).toHaveLength(delivered ? 1 : 0);
+            continue;
+          }
+          expect(entry.service.windows.pendingTexts(), entry.name).toHaveLength(
+            entry.phase === 'absent' ? 0 : 1
+          );
+          expect(entry.service.windows.blocked(attempts[0]), entry.name).toBe(
+            false
+          );
+          expect(entry.store.launchBlocked(root, 'UI-7'), entry.name).toBe(
+            entry.phase !== 'absent'
+          );
+        }
+        return cases.size;
+      } catch (error) {
+        throw new Error(runtime + ' ' + suite + ' ' + String(error));
+      } finally {
+        server.closeAllConnections();
+        server.close();
+        fs.rmSync(sandbox, { recursive: true, force: true });
+      }
+    }
+    try {
+      const results = await Promise.allSettled(
+        ['claude', 'codex', 'agy'].map(runProvider)
+      );
+      const failures = results.flatMap((result) =>
+        result.status === 'rejected' ? [String(result.reason)] : []
+      );
+      if (failures.length) {
+        throw new Error(failures.join('\n'));
+      }
+      expect(
+        results.reduce(
+          (n, r) => n + (r.status === 'fulfilled' ? r.value : 0),
+          0
+        )
+      ).toBe(3 * count);
+    } finally {
+      __resetWorkerAttachmentsForTest();
+    }
+  },
+  600000
+);
+
 test('matches Python control fingerprints across nested keys and UTF-16 escapes', () => {
   const row = { 한글: '\x7f\x03\t😀', 12: { z: 1, a: '\n' }, 2: [false, null] };
 
@@ -1558,11 +3663,17 @@ test.each(['claude', 'codex', 'agy'])(
 
     expect(open).toMatchObject({
       ...working,
+      permission: {
+        key: PERMISSION_DIALOG.question_id,
+        event_id: PERMISSION_DIALOG.event_id,
+        fingerprint: PERMISSION_DIALOG.fingerprint
+      },
       // An idle row would let the scheduler settle the unfinished turn.
       state: 'running',
       commands_stopped: false
     });
     expect(inspect()).toMatchObject(working);
+    expect(inspect().permission).toBeUndefined();
     expect(operations).toEqual([]);
   }
 );

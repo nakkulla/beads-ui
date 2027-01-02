@@ -39,7 +39,7 @@ export function reserveHubStop(dir, record) {
  * The pane and Worker can discover the same conversation concurrently.
  *
  * @param {string} dir
- * @param {'stop.json'|'conversation.json'} file
+ * @param {'stop.json'|'conversation.json'|'control.json'} file
  * @param {any} record
  */
 export function reserveHubRecord(dir, file, record) {

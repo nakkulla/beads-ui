@@ -378,7 +378,7 @@ export function discordDelivery(events) {
 }
 
 /** @typedef {ReturnType<typeof createThreadQuestions>} ThreadQuestions */
-/** @typedef {{bead_id:string,tmux_window?:string|null,pane_id?:string|null,session_id?:string|null,attempt_id?:string|null}} ThreadWindow */
+/** @typedef {{bead_id:string,tmux_window?:string|null,pane_id?:string|null,session_id?:string|null,attempt_id?:string|null,startup_fingerprint?:string,startup_event?:string}} ThreadWindow */
 /**
  * Question events, still open or already ended, and whether one waits now.
  *
@@ -577,11 +577,34 @@ export function createThreadQuestions({
      * @returns {Promise<boolean>}
      */
     async window(record) {
+      if (record.startup_event) {
+        const listed = await events({ id: record.startup_event });
+        return listed.some(
+          (event) =>
+            event.id === record.startup_event &&
+            event.kind === 'trust' &&
+            event.answer === 'waiting' &&
+            event.attempt_id === record.attempt_id &&
+            event.bead_id === record.bead_id &&
+            (event.worker_startup
+              ? event.worker_startup === record.startup_fingerprint
+              : !!record.session_id &&
+                event.session_id === record.session_id) &&
+            ['sent', 'unknown', 'sending'].includes(event.discord)
+        );
+      }
       const listed = await eventsOf(
         record.bead_id,
         subjectOf(record.tmux_window)
       );
-      const waiting = listed.filter((event) => event.answer === 'waiting');
+      const waiting = listed.filter(
+        (event) =>
+          event.answer === 'waiting' &&
+          (!record.startup_fingerprint ||
+            (event.kind === 'trust' &&
+              event.worker_startup === record.startup_fingerprint &&
+              ['sent', 'unknown', 'sending'].includes(event.discord)))
+      );
       if (waiting.length === 0) {
         return false;
       }
@@ -602,7 +625,12 @@ export function createThreadQuestions({
  */
 export function createWorkerDelivery(deps) {
   const { root_dir, store, feed, owner, hub = workerHub } = deps;
-  const windows = createWindowRequests({ root_dir, store, hub });
+  const windows = createWindowRequests({
+    root_dir,
+    store,
+    hub,
+    boundary: () => owner.getCutover().continuity
+  });
   const transition = createDeliveryTransition({ root_dir, feed, owner, hub });
   const directory = path.join(workspaceStateDir(root_dir), 'worker-delivery');
   const position = path.join(directory, 'history.json');
@@ -956,6 +984,19 @@ export function createWorkerDelivery(deps) {
       .update(JSON.stringify(fields.map((key) => data[key] ?? null)))
       .digest('hex');
   }
+  /**
+   * What the hub's status lookup reads, whichever form the answer took.
+   *
+   * @param {any} data
+   */
+  async function receiptStatus(data) {
+    if (Object.hasOwn(data, 'click_id')) {
+      return windows.dialogStatus(data);
+    }
+    return data.channel === 'discord' && Object.hasOwn(data, 'receipt')
+      ? windows.textStatus(data)
+      : replyStatus(data);
+  }
   /** @param {any} data */
   function replyStatus(data) {
     const name = replyName(data);
@@ -1146,6 +1187,15 @@ export function createWorkerDelivery(deps) {
   }
   /** @param {any} data */
   async function reply(data) {
+    if (Object.hasOwn(data, 'decision')) {
+      return windows.admitDialog(data);
+    }
+    if (data.channel === 'discord' && Object.hasOwn(data, 'receipt')) {
+      return windows.admit(data);
+    }
+    if (Object.hasOwn(data, 'answer_kind')) {
+      return { ...replyName(data), accepted: false };
+    }
     const { event_id, reply_id, attempt_id, receipt } = data;
     const telegram = data.channel === 'telegram';
     // An answer to a notice has no window behind it, and nobody to hand it to.
@@ -1204,6 +1254,9 @@ export function createWorkerDelivery(deps) {
       state() !== 'active' ||
       !source?.ok ||
       journal?.id !== event_id ||
+      journal.reply_decision ||
+      event?.reply_decision ||
+      ['permission', 'trust'].includes(journal.kind) ||
       journal?.worker?.root_dir !== root_dir ||
       journal.worker.action_key !== data.action_key ||
       journal.key !== data.key ||
@@ -1298,6 +1351,11 @@ export function createWorkerDelivery(deps) {
     ) {
       return refused;
     }
+    try {
+      await windows.refreshDialog(attempt_id);
+    } catch {
+      return refused;
+    }
     if (data.question_state === 'closed_unanswered') {
       // The original question may have expired since the last observation.
       // Let the hub recover its call and choices before binding this receipt.
@@ -1310,6 +1368,7 @@ export function createWorkerDelivery(deps) {
     );
     if (
       windows.blocked(data, data) ||
+      windows.answerHeld(data) ||
       !row?.active ||
       row.close_reason ||
       row.cancelled ||
@@ -1376,12 +1435,53 @@ export function createWorkerDelivery(deps) {
   return {
     hub,
     windows,
+    async features() {
+      const response = await hub('capabilities', {});
+      if (response?.ok !== true || response.protocol !== 1) {
+        return {};
+      }
+      const dialog = response.worker_dialog_decision;
+      const supported = Object.fromEntries(
+        ['claude', 'codex', 'agy']
+          .map((agent) => {
+            const kinds = dialog?.version === 1 && dialog.agents?.[agent];
+            return [
+              agent,
+              ['permission', 'plan', 'trust'].filter(
+                (kind) => Array.isArray(kinds) && kinds.includes(kind)
+              )
+            ];
+          })
+          .filter(([, kinds]) => kinds.length)
+      );
+      const extensions = Object.keys(supported).length
+        ? { worker_dialog_decision: { version: 1, agents: supported } }
+        : {};
+      const feature = response?.worker_thread_text;
+      if (
+        feature?.version !== 1 ||
+        !Array.isArray(feature.agents) ||
+        !Array.isArray(feature.kinds)
+      ) {
+        return extensions;
+      }
+      const agents = ['claude', 'codex', 'agy'].filter((agent) =>
+        feature.agents.includes(agent)
+      );
+      const kinds = ['instruction', 'answer', 'late_answer'].filter((kind) =>
+        feature.kinds.includes(kind)
+      );
+      return agents.length && kinds.length
+        ? { ...extensions, worker_thread_text: { version: 1, agents, kinds } }
+        : extensions;
+    },
     ready,
     state,
     refresh,
     question,
     reply,
     replyStatus,
+    receiptStatus,
     reservation,
     freeze: transition.freeze,
     prepare: transition.prepare,

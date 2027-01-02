@@ -212,6 +212,71 @@ test('distinguishes a forged finish from a hub lookup that never answered', asyn
   expect(status.body.state).toBe('refused');
 });
 
+test('W1 advertises only shared thread operations and preserves cutover on probe failure', async () => {
+  const { app, owner, feed } = routes();
+  const hub = vi
+    .fn()
+    .mockResolvedValueOnce({
+      ok: true,
+      protocol: 1,
+      worker_thread_text: {
+        version: 1,
+        agents: ['codex', 'codex', 'other'],
+        kinds: ['answer', 'unknown']
+      },
+      worker_dialog_decision: {
+        version: 1,
+        agents: {
+          agy: ['plan', 'plan', 'bogus'],
+          codex: ['other'],
+          other: ['trust']
+        }
+      }
+    })
+    .mockResolvedValueOnce({
+      ok: true,
+      protocol: 1,
+      worker_dialog_decision: { version: 1, agents: { claude: ['trust'] } }
+    })
+    .mockRejectedValueOnce(new Error('offline'));
+  const workerDelivery = createWorkerDelivery({
+    root_dir: ROOT,
+    store: createQueueStore(),
+    feed,
+    owner,
+    hub
+  });
+  __registerWorkerAttachmentForTest(
+    ROOT,
+    /** @type {any} */ ({ workerDelivery })
+  );
+  const get = app.get.mock.calls.find(
+    ([url]) => url === BASE + '/cutover'
+  )?.[1];
+  const res = { set: vi.fn(), json: vi.fn() };
+
+  await get({ query: { root_dir: ROOT } }, res);
+  await get({ query: { root_dir: ROOT } }, res);
+  await get({ query: { root_dir: ROOT } }, res);
+
+  expect(res.json.mock.calls).toEqual([
+    [
+      {
+        ...owner.getCutover(),
+        worker_dialog_decision: { version: 1, agents: { agy: ['plan'] } },
+        worker_thread_text: { version: 1, agents: ['codex'], kinds: ['answer'] }
+      }
+    ],
+    [
+      {
+        ...owner.getCutover(),
+        worker_dialog_decision: { version: 1, agents: { claude: ['trust'] } }
+      }
+    ],
+    [owner.getCutover()]
+  ]);
+});
+
 test('pins the cutover to the latest feed sequence on a real change only', async () => {
   const { call, feed, owner } = routes();
   feed.record({

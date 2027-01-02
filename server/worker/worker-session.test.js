@@ -5,7 +5,11 @@ import path from 'node:path';
 import { describe, expect, onTestFinished, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { CLAUDE_GIT_WATCH } from './tool-dependents-check.js';
-import { sessionQuiescent, sessionServices } from './worker-session.js';
+import {
+  runnerProcess,
+  sessionQuiescent,
+  sessionServices
+} from './worker-session.js';
 
 const PROBE = path.join(import.meta.dirname, 'macos-resources.py');
 const LOAD_PROBE = `
@@ -220,6 +224,18 @@ function descendantRows(pid) {
 }
 
 describe.runIf(process.platform === 'darwin')('standing services', () => {
+  test('W5 reads the runner start from the kernel below the bootstrap', async () => {
+    const { owner } = await startClaudeRunner();
+    const leader = probe(
+      'print(json.dumps([given, probe.identity(given)[1]]))',
+      process.pid
+    );
+
+    const runner = runnerProcess(leader, '9.9.9');
+
+    expect(runner).toEqual(owner);
+  });
+
   test('recognizes the Claude git watch group as standing services', async () => {
     const { owner, descendants } = await startClaudeRunner();
 

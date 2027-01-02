@@ -147,6 +147,12 @@ def services(pid, start, *descendants):
     return found if identity(pid) == parent else []
 
 
+if sys.argv[1:2] == ["--identity"]:
+    pid = int(sys.argv[2])
+    row = identity(pid)
+    print(json.dumps([pid, row[1]] if row else None))
+    sys.exit(0)
+
 if sys.argv[1:2] == ["--worker-services"]:
     print(json.dumps(services(*map(int, sys.argv[2:]))))
     sys.exit(0)

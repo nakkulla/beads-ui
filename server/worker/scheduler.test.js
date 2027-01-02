@@ -67171,7 +67171,7 @@ console.log(JSON.stringify(record));
     }
 
     /**
-     * @param {{runner?:string, reason?:string, pending?:boolean, extra?:Record<string, any>, restoredHub?:import('./worker-session.js').WorkerHub, windowHeld?:()=>boolean}} [options]
+     * @param {{runner?:string, reason?:string, pending?:boolean, extra?:Record<string, any>, restoredHub?:import('./worker-session.js').WorkerHub, windowHeld?:()=>boolean,textHeld?:()=>boolean, inputs?:any[],connectScheduler?:Function}} [options]
      */
     async function markedWindow(options = {}) {
       const retained = retainedTransport();
@@ -67193,10 +67193,24 @@ console.log(JSON.stringify(record));
               ? {
                   windows: {
                     blocked: options.windowHeld,
+                    textHeld: options.textHeld,
+                    pendingTexts: () =>
+                      options.inputs?.filter((entry) => !entry.released) ?? [],
+                    textCurrent: (/** @type {any} */ entry) => !entry.released,
+                    markText(
+                      /** @type {any} */ entry,
+                      /** @type {string} */ field
+                    ) {
+                      if (entry[field]) {
+                        return false;
+                      }
+                      entry[field] = true;
+                      return true;
+                    },
                     closedByUser: () => false,
                     recover: async () => {},
                     connectSession: () => {},
-                    connectScheduler: () => {}
+                    connectScheduler: options.connectScheduler ?? (() => {})
                   }
                 }
               : {}),
@@ -67250,8 +67264,10 @@ console.log(JSON.stringify(record));
       return { ...env, current, pass, refusal, group, inspect, hub };
     }
 
-    /** @param {'retry'|'failure_resume'|'prerequisite'} [basis] */
-    async function rebootedWindow(basis = 'retry') {
+    /** @param {'retry'|'failure_resume'|'prerequisite'} [basis]
+     * @param {Record<string, any>} [extra]
+     */
+    async function rebootedWindow(basis = 'retry', extra = {}) {
       const closes = /** @type {any[]} */ ([]);
       const queries = /** @type {string[]} */ ([]);
       const observed = {
@@ -67262,6 +67278,11 @@ console.log(JSON.stringify(record));
         lose_reply: false,
         attempted: true,
         held: false,
+        text: false,
+        inputs: /** @type {any[]} */ ([]),
+        baseline: /** @type {(id:string,bead:string)=>Promise<any>} */ (
+          async () => null
+        ),
         onInspect: () => {},
         onClose: () => {}
       };
@@ -67320,6 +67341,16 @@ console.log(JSON.stringify(record));
       };
       const env = await markedWindow({
         restoredHub,
+        extra,
+        connectScheduler: (
+          /** @type {any} */ _busy,
+          /** @type {any} */ _wake,
+          /** @type {any} */ baseline
+        ) => {
+          observed.baseline = baseline;
+        },
+        inputs: observed.inputs,
+        textHeld: () => observed.text,
         windowHeld: () => observed.held
       });
       const { attempt_id, dir, store, clock } = env;
@@ -67417,6 +67448,630 @@ console.log(JSON.stringify(record));
     }
 
     describe('restored retry authority', () => {
+      /** @param {boolean} direct */
+      async function publishedText(direct) {
+        const base = 'b'.repeat(40);
+        const old = 'c'.repeat(40);
+        const sha = 'a'.repeat(40);
+        const tip = 'd'.repeat(40);
+        const url = 'https://github.com/o/r/pull/1';
+        const remote = {
+          branch: old,
+          base,
+          offline: false,
+          prior_contains: false
+        };
+        const gitRun = vi.fn(async (/** @type {string[]} */ args) => {
+          const response = (/** @type {number} */ code, stdout = '') => ({
+            code,
+            stdout,
+            stderr: ''
+          });
+          if (args.includes('--abbrev-ref')) {
+            return response(0, 'S1');
+          }
+          if (args[0] === 'ls-remote') {
+            const ref = args.at(-1);
+            if (!ref?.startsWith('refs/heads/') || args[1] !== '--refs') {
+              return response(0);
+            }
+            if (remote.offline) {
+              return response(1);
+            }
+            return response(
+              0,
+              (ref === 'refs/heads/S1' ? remote.branch : remote.base) +
+                '\t' +
+                ref +
+                '\n'
+            );
+          }
+          if (args[0] === 'cat-file') {
+            return response(0);
+          }
+          if (args[0] === 'merge-base' && args[1] === '--is-ancestor') {
+            return response(
+              args[2] === sha && (args[3] === tip || remote.prior_contains)
+                ? 0
+                : 1
+            );
+          }
+          return response(1);
+        });
+        const settle = vi.fn(async (/** @type {any} */ input) => ({
+          ok: await input.before_effect()
+        }));
+        const quickfixLanding = { settle };
+        const env = await rebootedWindow('retry', {
+          gitRun,
+          quickfixLanding
+        });
+        const { attempt_id, observed, store } = env;
+        const route = direct ? 'quick_fix' : 'spec_backed';
+        store.updateAttempt(WS, {
+          attempt_id,
+          patch: {
+            quickfix_lane: direct,
+            dispatch_route: route,
+            base_oid: base
+          }
+        });
+        const revision = (
+          /** @type {string} */ anchor,
+          /** @type {string|null} */ previous
+        ) => ({
+          gate: 'implementation',
+          base,
+          anchor,
+          previous,
+          runtimes: ['codex'],
+          units: { text: ['codex'] },
+          execution: { text: { delegated: ['codex'] } }
+        });
+        const history = [revision(old, null)];
+        const metadata = /** @type {Record<string,any>} */ ({
+          route,
+          impl_review: 'codex@' + old,
+          exec_receipt: 'main:owner@' + old,
+          review_authorship: { version: 1, implementation: history }
+        });
+        const read = env.bd.readIssue;
+        env.bd.readIssue = async (id) => ({
+          ...(await read(id)),
+          metadata: structuredClone(metadata)
+        });
+        const source = env.current();
+        observed.text = true;
+        const observe = vi.fn(async (/** @type {any} */ input) =>
+          input.recorded_pr === url && input.pushes.at(-1)?.local_oid === sha
+            ? url + '@' + sha
+            : null
+        );
+        const confirm = vi.fn(async () => ({
+          ok: true,
+          reason: 'ok',
+          pr_url: url
+        }));
+        Object.assign(env.verify, {
+          observePushedPr: observe,
+          verifyPrSubmitted: confirm
+        });
+        expect(fs.existsSync(pushLogPath(WS, attempt_id))).toBe(false);
+        const before = await observed.baseline(attempt_id, 'S1');
+        observed.inputs.push({
+          hold: { bead_id: 'S1' },
+          link: {
+            attempt_id,
+            agent: source.runner,
+            session_id: source.session_id
+          },
+          folder: '/wt/S1',
+          input: { at: env.clock.at, inactive: true, before }
+        });
+        const publish = () => {
+          env.bd.statuses.S1 = 'resolved';
+          if (!direct) {
+            metadata.pr_url = url;
+          }
+          metadata.impl_review = 'codex@' + sha;
+          metadata.exec_receipt = 'main:owner@' + sha;
+          history.push(revision(sha, old));
+          if (direct) {
+            remote.base = tip;
+          } else {
+            remote.branch = sha;
+          }
+        };
+        return {
+          ...env,
+          publish,
+          metadata,
+          remote,
+          old,
+          base,
+          sha,
+          history,
+          observe,
+          confirm,
+          quickfixLanding,
+          settle
+        };
+      }
+
+      async function directText(deploys = true) {
+        const env = await publishedText(true);
+        const { repo } = env.current();
+        if (!repo) {
+          throw new Error('missing landing repository');
+        }
+        const removeCompleted = vi.fn(async () => ({
+          ok: true,
+          removed: true,
+          reason: null
+        }));
+        const ensureDeploy = vi.fn(async () => ({
+          ok: false,
+          code: 'repo_operation_failed'
+        }));
+        const readMetadata = vi.fn(
+          async (/** @type {string} */ _id, /** @type {string} */ key) =>
+            env.metadata[key] ?? null
+        );
+        const landing = createQuickfixLanding({
+          workspace: WS,
+          repo,
+          store: env.store,
+          now: () => env.clock.at,
+          bd: {
+            readIssue: (id) => env.bd.readIssue(id),
+            readStatus: async () => env.bd.statuses.S1,
+            setStatus: async (_id, status) => {
+              env.bd.statuses.S1 = status;
+            },
+            readMetadata
+          },
+          gitRun: async (args) => ({
+            code: args[1] === '--verify' ? 1 : 0,
+            stdout: args[0] === 'rev-parse' ? env.remote.base : '',
+            stderr: ''
+          }),
+          worktree: {
+            pathFor: () => '/wt/S1',
+            withTopologyLock: (_repo, fn) => fn(),
+            removeIfDiscardable: removeCompleted,
+            removeCompleted
+          },
+          repoOperations: {
+            hasConfig: async () => ({ ok: true, present: deploys }),
+            ensureDeploy
+          }
+        });
+        Object.assign(env.quickfixLanding, landing);
+        return { ...env, readMetadata, removeCompleted, ensureDeploy };
+      }
+
+      test('W3 settles a no-change close following restored input once', async () => {
+        const env = await directText();
+        const read = env.bd.readIssue;
+        env.bd.statuses.S1 = 'closed';
+        env.bd.readIssue = async (id) => ({
+          ...(await read(id)),
+          close_reason: 'no-delta: already applied',
+          closed_at: new Date(env.clock.at + 1).toISOString()
+        });
+
+        env.ended();
+        await env.pass();
+        await env.restart().reconcileInteractiveSessions(WS);
+
+        expect(env.removeCompleted).toHaveBeenCalledOnce();
+        expect(env.store.snapshot(WS).done).toMatchObject([{ bead_id: 'S1' }]);
+        expect(env.observed.inputs[0].released).toBe(true);
+      });
+
+      test('W3 frees a landed issue somebody else closed once its window is gone', async () => {
+        const env = await directText(false);
+        env.publish();
+        env.bd.statuses.S1 = 'closed';
+        env.ended();
+
+        await env.pass();
+
+        expect(env.removeCompleted).not.toHaveBeenCalled();
+        expect(env.observed.inputs[0].released).toBe(true);
+        expect(env.launcher.launch).toHaveBeenCalledOnce();
+      });
+
+      test('W3 finishes a landing whose issue closed before a restart', async () => {
+        const env = await directText(false);
+        env.publish();
+        env.ended();
+        const move = vi
+          .spyOn(env.store, 'moveToDone')
+          .mockReturnValueOnce(
+            /** @type {any} */ ({ ok: false, reason: 'busy' })
+          );
+
+        await env.pass();
+        const closed = env.bd.statuses.S1;
+        await env.restart().reconcileInteractiveSessions(WS);
+
+        expect(closed).toBe('closed');
+        expect(move).toHaveBeenCalledTimes(2);
+        expect(env.removeCompleted).toHaveBeenCalledOnce();
+        expect(env.store.snapshot(WS).done).toMatchObject([{ bead_id: 'S1' }]);
+        expect(env.store.snapshot(WS).lineages).toEqual([]);
+      });
+
+      test('W3 keeps the folder of a window a person wrote in until it closes', async () => {
+        const env = await directText(false);
+        env.publish();
+
+        await env.pass();
+        await env.pass();
+        const open = {
+          removed: env.removeCompleted.mock.calls.length,
+          done: env.store.snapshot(WS).done.length,
+          alerts: env.alerts().length
+        };
+        env.ended();
+        await env.pass();
+
+        expect(open).toEqual({ removed: 0, done: 0, alerts: 1 });
+        expect(env.removeCompleted).toHaveBeenCalledOnce();
+        expect(env.store.snapshot(WS).done).toMatchObject([{ bead_id: 'S1' }]);
+        expect(env.launcher.launch).toHaveBeenCalledOnce();
+      });
+
+      test('W3 preserves the ended failure and retry budget across two unbound landing checks', async () => {
+        const env = await directText();
+        env.publish();
+        env.readMetadata.mockRejectedValue(new Error('offline'));
+        const original = env.current();
+        const { lineages } = env.store.snapshot(WS);
+        env.clock.at += 300001;
+
+        await env.pass();
+        await env.restart().reconcileInteractiveSessions(WS);
+
+        expect(env.readMetadata).toHaveBeenCalledTimes(2);
+        expect(env.current()).toEqual(original);
+        expect(env.store.snapshot(WS).lineages).toEqual(lineages);
+        expect(env.observed.inputs[0]).toMatchObject({ notified: true });
+        expect(env.observed.inputs[0].released).not.toBe(true);
+      });
+
+      test('W3 hands a confirmed landing failure to deployment recovery only once', async () => {
+        const env = await directText();
+        env.publish();
+
+        await env.pass();
+        await env.restart().reconcileInteractiveSessions(WS);
+
+        expect(env.ensureDeploy).toHaveBeenCalledOnce();
+        expect(env.current()).toMatchObject({
+          cause: 'quickfix_landing_failed:repo_operation_failed',
+          quickfix_landing: { failed_step: 'repo_operations' }
+        });
+        expect(env.store.snapshot(WS).lineages).toEqual([]);
+        expect(env.observed.inputs[0].released).toBe(true);
+      });
+
+      test('W3 moves and announces a PR once for two messages with the same publication baseline', async () => {
+        const env = await publishedText(false);
+        const [first] = env.observed.inputs;
+        first.input.before.status = 'done';
+        first.hold.text = { message_id: '71' };
+        const second = structuredClone(first);
+        second.hold.text.message_id = '72';
+        second.input.at++;
+        env.observed.inputs.push(second);
+        env.publish();
+
+        await env.pass();
+        await env.restart().reconcileInteractiveSessions(WS);
+
+        expect(env.confirm).toHaveBeenCalledOnce();
+        expect(
+          env.pushes.filter(([kind]) => kind === 'prWaitEntered')
+        ).toHaveLength(1);
+        expect(env.observed.inputs.map((entry) => entry.released)).toEqual([
+          true,
+          true
+        ]);
+      });
+
+      for (const direct of [false, true]) {
+        const route = direct ? 'direct' : 'PR';
+        test.each([
+          'confirmed',
+          'same receipt',
+          'same remote',
+          'broken chain',
+          'duplicate anchor',
+          'other base',
+          'unreadable remote',
+          'damaged log',
+          'empty log'
+        ])(
+          'W3 verifies ' + route + ' when the original push log is gone (%s)',
+          async (kind) => {
+            const env = await publishedText(direct);
+            const {
+              history,
+              metadata,
+              remote,
+              old,
+              base,
+              sha,
+              store,
+              attempt_id
+            } = env;
+            const { lineages } = store.snapshot(WS);
+            env.publish();
+            if (kind === 'same receipt') {
+              metadata.exec_receipt = 'main:owner@' + old;
+            }
+            if (kind === 'same remote') {
+              remote.base = base;
+              remote.branch = old;
+            }
+            if (kind === 'broken chain') {
+              history[1].previous = null;
+            }
+            if (kind === 'duplicate anchor') {
+              history.push({ ...history[1], previous: sha });
+            }
+            if (kind === 'other base') {
+              history[0].base = old;
+            }
+            if (kind === 'unreadable remote') {
+              remote.offline = true;
+            }
+            if (kind === 'damaged log' || kind === 'empty log') {
+              const file = pushLogPath(WS, attempt_id);
+              fs.mkdirSync(path.dirname(file), { recursive: true });
+              fs.writeFileSync(file, kind === 'damaged log' ? '{' : '');
+            }
+            env.clock.at += 300001;
+
+            await env.pass();
+            await env.restart().reconcileInteractiveSessions(WS);
+
+            const accepted = kind === 'confirmed';
+            expect(env.confirm).toHaveBeenCalledTimes(
+              accepted && !direct ? 1 : 0
+            );
+            expect(env.settle).toHaveBeenCalledTimes(
+              accepted && direct ? 1 : 0
+            );
+            if (accepted && direct) {
+              expect(env.settle).toHaveBeenCalledWith(
+                expect.objectContaining({
+                  attempt_id,
+                  confirmed_push: { sha, target: null }
+                })
+              );
+            }
+            if (accepted && !direct) {
+              expect(env.observe).toHaveBeenCalledWith(
+                expect.objectContaining({
+                  recorded_pr: metadata.pr_url,
+                  pushes: [
+                    expect.objectContaining({
+                      local_oid: sha,
+                      remote_oid: old,
+                      remote_ref: 'refs/heads/S1'
+                    })
+                  ]
+                })
+              );
+            }
+            expect(store.snapshot(WS).lineages).toEqual(
+              accepted ? [] : lineages
+            );
+            expect(env.observed.inputs[0].released === true).toBe(accepted);
+            expect(env.launcher.launch).toHaveBeenCalledOnce();
+            expect(env.closes).toEqual([]);
+          }
+        );
+      }
+
+      test('W3 rejects a commit the previous remote base already contained', async () => {
+        const env = await publishedText(true);
+        env.publish();
+        env.remote.prior_contains = true;
+
+        await env.pass();
+
+        expect(env.settle).not.toHaveBeenCalled();
+        expect(env.observed.inputs[0].released).toBeUndefined();
+      });
+
+      test('W3 rejects an unreadable remote before input', async () => {
+        const env = await publishedText(false);
+        env.remote.offline = true;
+
+        await expect(
+          env.observed.baseline(env.attempt_id, 'S1')
+        ).rejects.toThrow('thread_baseline_unavailable');
+
+        expect(env.store.snapshot(WS).pr_wait).toEqual([]);
+      });
+
+      test.each([
+        'manual',
+        'disabled',
+        'closed',
+        'unresolved result',
+        'no target',
+        'no baseline',
+        'unknown exit'
+      ])(
+        'W3 releases only the input hold after verified absence (%s)',
+        async (kind) => {
+          const env = await publishedText(false);
+          const { store, attempt_id, observed } = env;
+          const input = observed.inputs[0];
+          if (kind === 'disabled') {
+            store.setAutoAdvance(WS, false);
+          }
+          if (kind === 'manual' || kind === 'no target') {
+            store.applyRetryEvent(WS, {
+              event: { kind: 'retry_succeeded', bead_id: 'S1' },
+              now: env.clock.at
+            });
+            store.updateAttempt(WS, {
+              attempt_id,
+              patch: {
+                status: 'failed',
+                retry: null,
+                ...(kind === 'no target'
+                  ? { repo: null, target_base: null }
+                  : {})
+              }
+            });
+            if (kind === 'no target') {
+              input.input.before = null;
+            }
+          }
+          if (kind === 'no baseline') {
+            input.input.before = null;
+          }
+          if (kind === 'closed') {
+            env.bd.statuses.S1 = 'closed';
+          }
+          if (kind === 'unresolved result') {
+            env.bd.statuses.S1 = 'resolved';
+          }
+          const { lineages } = store.snapshot(WS);
+          env.ended();
+          if (kind === 'unknown exit') {
+            observed.state = 'unknown';
+          }
+
+          await env.pass();
+
+          expect(input.released === true).toBe(
+            !['unresolved result', 'unknown exit'].includes(kind)
+          );
+          expect(store.snapshot(WS).lineages).toEqual(lineages);
+          expect(env.launcher.launch).toHaveBeenCalledOnce();
+          expect(env.closes).toEqual([]);
+        }
+      );
+
+      test('W3 leaves pending text alone while reconciling a different workspace', async () => {
+        const env = await publishedText(false);
+        const read = vi.spyOn(env.store, 'readAttempt');
+
+        await env.scheduler.reconcileInteractiveSessions(WS + '-other');
+
+        expect(read).not.toHaveBeenCalledWith(
+          WS + '-other',
+          'S1',
+          env.attempt_id
+        );
+      });
+
+      test.each(['fresh', 'old', 'prose', 'unreadable'])(
+        'W3 reconciles only a new verified publication after input (%s)',
+        async (kind) => {
+          const env = await rebootedWindow();
+          const { attempt_id, store, observed } = env;
+          const attempt = env.current();
+          const sha = 'a'.repeat(40);
+          const pushes = [
+            {
+              local_oid: sha,
+              remote_ref: 'refs/heads/S1',
+              remote_oid: '0'.repeat(40)
+            }
+          ];
+          const initial = kind === 'old' ? pushes : [];
+          observed.text = true;
+          observed.inputs.push({
+            hold: { bead_id: 'S1' },
+            link: {
+              attempt_id,
+              agent: attempt.runner,
+              session_id: attempt.session_id
+            },
+            folder: '/wt/S1',
+            input: {
+              at: env.clock.at,
+              inactive: true,
+              before: {
+                repo: attempt.repo,
+                base: attempt.target_base,
+                count: initial.length,
+                digest: windowDigest(initial),
+                hub_initial_delivery: { target: null, receipt_sha: null },
+                hub_initial_wait: { blockers: [], awaiting_user: null }
+              }
+            }
+          });
+          const file = pushLogPath(WS, attempt_id);
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.writeFileSync(
+            file,
+            kind === 'unreadable'
+              ? '{'
+              : kind === 'prose'
+                ? ''
+                : JSON.stringify(pushes[0])
+          );
+          env.message.value = {
+            first_line: '성공 · PR #1',
+            at: env.clock.at + 1
+          };
+          const confirm = vi.fn(async () => ({
+            ok: true,
+            reason: 'ok',
+            pr_url: 'https://github.com/o/r/pull/1'
+          }));
+          Object.assign(env.verify, {
+            verifyPrSubmitted: confirm,
+            observePushedPr: async () => 'https://github.com/o/r/pull/1@' + sha
+          });
+          const { lineages } = store.snapshot(WS);
+          env.clock.at += 300001;
+
+          await env.pass();
+          await env.restart().reconcileInteractiveSessions(WS);
+
+          expect(confirm).toHaveBeenCalledTimes(kind === 'fresh' ? 1 : 0);
+          expect(store.snapshot(WS).lineages).toEqual(
+            kind === 'fresh' ? [] : lineages
+          );
+          expect(store.snapshot(WS).pr_wait).toHaveLength(
+            kind === 'fresh' ? 1 : 0
+          );
+          expect(env.launcher.launch).toHaveBeenCalledOnce();
+          expect(env.closes).toEqual([]);
+        }
+      );
+
+      test.each(
+        /** @type {const} */ (['retry', 'failure_resume', 'prerequisite'])
+      )(
+        'W2 preserves the original %s while thread input owns the issue',
+        async (basis) => {
+          const env = await rebootedWindow(basis);
+          env.observed.text = true;
+          const prior_closes = env.closes.length;
+          env.due();
+          const { lineages } = env.store.snapshot(WS);
+
+          await env.pass();
+          await env.restart().reconcileInteractiveSessions(WS);
+
+          expect(env.closes).toHaveLength(prior_closes);
+          expect(env.store.snapshot(WS).lineages).toEqual(lineages);
+          expect(env.launcher.launch).toHaveBeenCalledOnce();
+        }
+      );
+
       /** @param {Awaited<ReturnType<typeof rebootedWindow>>} env */
       function freshRetry(env) {
         env.store.updateAttempt(WS, {
@@ -77446,9 +78101,16 @@ describe('worker window startup auto-advance (UI-e5cq)', () => {
     });
 
     await env.passAt(1000);
+    await env.passAt(1000 + 5 * MINUTE + 1);
 
     expect(env.launcher.startupAdvance).not.toHaveBeenCalled();
     expect(env.record().startup_wait?.kind).toBe('trust');
+    expect(env.pushesOf('startupWait')).toEqual([
+      [
+        'startupWait',
+        expect.objectContaining({ startup_fingerprint: 'fp-trust' })
+      ]
+    ]);
   });
 
   test('advances the trust screen of a codex window launched without an untrusted entry', async () => {
