@@ -147,6 +147,8 @@
  * ever holds are `pending`/`running`/`done`/`failed`.
  * @property {string|null} workflow_mode_prior - workflow_mode value snapshotted before launch (null=was unset).
  * @property {string|null} target_base - Merge target base at dispatch.
+ * @property {QuickfixCoverage|null} [quickfix_coverage] - A malformed record
+ * stays null, distinct from a failure never considered for adoption.
  * @property {number|null} finished_at - Epoch ms the attempt terminated.
  * @property {string|null} cause - Failure cause shown by the decision tile.
  * @property {string} [force_request] - The forced request that started this
@@ -6818,6 +6820,51 @@ const QUICKFIX_LANDING_CURSORS = new Set([
  */
 
 /**
+ * The original failure owns the budget. A retry tip or a covering deployment
+ * may change while the same ordinal is still awaiting proof.
+ *
+ * @typedef {{ repo:string, bead_id:string, attempt_id:string, target_base:string, merged_sha:string, failure_id:string, tip_id:string, success_id:string, state:'reserved'|'rejected'|'adopted', rejections:number, ordinal:number, manual:string|null, reason?:string, rejected_at?:number }} QuickfixCoverage
+ */
+
+/** @param {unknown} value */
+function normalizeQuickfixCoverage(value) {
+  if (
+    !isRecord(value) ||
+    ![
+      'repo',
+      'bead_id',
+      'attempt_id',
+      'target_base',
+      'failure_id',
+      'tip_id',
+      'success_id'
+    ].every((key) => typeof value[key] === 'string' && value[key].length > 0) ||
+    !isSha(value.merged_sha) ||
+    typeof value.state !== 'string' ||
+    !['reserved', 'rejected', 'adopted'].includes(value.state) ||
+    typeof value.rejections !== 'number' ||
+    ![0, 1, 2].includes(value.rejections) ||
+    typeof value.ordinal !== 'number' ||
+    !(
+      value.manual === null ||
+      (typeof value.manual === 'string' && value.manual.length > 0)
+    ) ||
+    (value.state === 'rejected' &&
+      (typeof value.reason !== 'string' || !value.reason)) ||
+    (value.rejected_at !== undefined &&
+      !Number.isSafeInteger(value.rejected_at)) ||
+    value.ordinal !==
+      (value.manual
+        ? 1
+        : value.rejections + Number(value.state !== 'rejected')) ||
+    ![1, 2].includes(value.ordinal)
+  ) {
+    return null;
+  }
+  return /** @type {QuickfixCoverage} */ (clone(value));
+}
+
+/**
  * Normalize one durable `quickfix_landing` record. A stored `cursor` outside
  * {@link QUICKFIX_LANDING_CURSORS} names a retired step no reader judges, so it
  * reads as null and the next write no longer carries it.
@@ -7499,6 +7546,11 @@ export function makeAttempt(fields) {
           )
         : null,
     quickfix_landing: normalizeQuickfixLanding(fields.quickfix_landing),
+    ...(Object.hasOwn(fields, 'quickfix_coverage')
+      ? {
+          quickfix_coverage: normalizeQuickfixCoverage(fields.quickfix_coverage)
+        }
+      : {}),
     external_conflict: fields.external_conflict === true,
     cleanup_diagnosis: fields.cleanup_diagnosis === true,
     cleanup_diagnosis_result_path:
@@ -8084,6 +8136,101 @@ function coverageResumed(value) {
     }
   }
   return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * A quick fix needs the whole deployment's link. A PR's per-subject proof
+ * cannot replace it. Keep every hop so an asynchronous reader can detect
+ * changes to either the subject, the retry chain or the actual execution.
+ *
+ * @param {Record<string, RepoOperation>} operations
+ * @param {string} failure_id
+ * @param {{repo:string, target_base:string, bead_id:string, merged_sha:string}} subject
+ */
+export function linkedQuickfixDeploy(operations, failure_id, subject) {
+  const { repo, target_base, bead_id, merged_sha } = subject;
+  const original = operations[failure_id];
+  if (
+    !original?.subjects?.some(
+      (entry) => entry.bead_id === bead_id && entry.merged_sha === merged_sha
+    )
+  ) {
+    return null;
+  }
+  /** @param {RepoOperation|undefined} row */
+  const matches = (row) =>
+    row?.kind === 'deploy' &&
+    row.repo_id === repo &&
+    row.target_base === target_base &&
+    !row.dismissed &&
+    !row.execution_hold &&
+    !row.cancel_request &&
+    !row.cancellation_reason &&
+    !row.deploy_exclusion &&
+    !row.patched &&
+    !row.forced &&
+    !row.forced_subjects?.[bead_id] &&
+    !row.pr_skips?.[bead_id];
+  /** @type {Map<string, RepoOperation>} */
+  const chain = new Map();
+  let tip_id = failure_id;
+  while (!chain.has(tip_id)) {
+    const tip = operations[tip_id];
+    if (
+      !matches(tip) ||
+      tip.source === 'manual' ||
+      tip.manual_request ||
+      (tip.state !== 'failed' &&
+        !(tip.state === 'succeeded' && tip.covered_by)) ||
+      (tip.target_sha !== original.target_sha &&
+        tip.target_sha !== merged_sha) ||
+      (tip_id !== failure_id &&
+        !tip.subjects.some(
+          (row) => row.bead_id === bead_id && row.merged_sha === merged_sha
+        ) &&
+        (!tip.target_sha || tip.target_sha !== original.target_sha))
+    ) {
+      return null;
+    }
+    chain.set(tip_id, tip);
+    const retries = Object.keys(operations).filter(
+      (id) => operations[id].retry_of === tip_id
+    );
+    if (retries.length) {
+      if (
+        retries.length !== 1 ||
+        tip.covered_by ||
+        tip.superseded_by !== retries[0]
+      ) {
+        return null;
+      }
+      tip_id = retries[0];
+      continue;
+    }
+    const success_id = tip.superseded_by;
+    if (
+      !success_id ||
+      chain.has(success_id) ||
+      (tip.covered_by && tip.covered_by !== success_id)
+    ) {
+      return null;
+    }
+    const success = operations[success_id];
+    if (
+      !matches(success) ||
+      !provenSuccess(success) ||
+      success.covered_by ||
+      success.superseded_by ||
+      !isSha(success.target_sha) ||
+      (success.retry_of &&
+        (chain.has(success.retry_of) || !operations[success.retry_of])) ||
+      Object.values(operations).some((row) => row.retry_of === success_id)
+    ) {
+      return null;
+    }
+    return { tip_id, success_id, chain, success };
+  }
+  return null;
 }
 
 /** @param {unknown} value */
@@ -13381,6 +13528,79 @@ export function createQueueStore(options = {}) {
         operation.coverage_resumed = {
           ...operation.coverage_resumed,
           [bead_id]: now()
+        };
+        return true;
+      });
+    },
+
+    /**
+     * The only commit point for a covered quick fix. No intermediate state
+     * may say adopted while the next settlement could still submit a deploy.
+     *
+     * @param {string} workspace
+     * @param {QuickfixCoverage} reservation
+     */
+    adoptQuickfixCoverage(workspace, reservation) {
+      return applyUnconditional(workspace, (next) => {
+        const {
+          attempt_id,
+          bead_id,
+          repo,
+          target_base,
+          merged_sha,
+          failure_id,
+          tip_id,
+          success_id
+        } = reservation;
+        const attempt = next.attempts[attempt_id];
+        const landing = attempt?.quickfix_landing;
+        const link = linkedQuickfixDeploy(
+          next.repo_operations,
+          failure_id,
+          reservation
+        );
+        if (
+          reservation.state !== 'reserved' ||
+          !isDeepStrictEqual(attempt?.quickfix_coverage, reservation) ||
+          attempt.status !== 'failed' ||
+          !attempt.quickfix_lane ||
+          attempt.withdrawn ||
+          attempt.dismissed_at !== null ||
+          attempt.bead_id !== bead_id ||
+          attempt.repo !== repo ||
+          attempt.target_base !== target_base ||
+          landing?.cursor !== 'repo_operations' ||
+          landing.head_sha !== merged_sha ||
+          landing.deploy_operation_id !== failure_id ||
+          landing.deploy_wait?.state === 'succeeded' ||
+          link?.tip_id !== tip_id ||
+          link.success_id !== success_id
+        ) {
+          return false;
+        }
+        attempt.quickfix_coverage = { ...reservation, state: 'adopted' };
+        attempt.status = 'waiting';
+        attempt.cause = 'landing_deploy_wait';
+        attempt.cause_detail = null;
+        attempt.finished_at ??= now();
+        attempt.quickfix_landing = {
+          ...(landing.resolved_by ? { resolved_by: landing.resolved_by } : {}),
+          ...(landing.cleanup_backup
+            ? { cleanup_backup: landing.cleanup_backup }
+            : {}),
+          cursor: 'post_merge_jobs',
+          head_sha: merged_sha,
+          reason: null,
+          deploy_wait: {
+            attempt_id,
+            bead_id,
+            repo,
+            target_base,
+            merged_sha,
+            operation_id: success_id,
+            state: 'succeeded',
+            started_at: null
+          }
         };
         return true;
       });

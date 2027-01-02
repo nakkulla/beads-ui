@@ -12,7 +12,13 @@ import {
   createAttachedForceFixture,
   stepsOf
 } from './force-attached-fixture.js';
-import { attemptRecord } from './force-fixture.js';
+import {
+  SHA_A,
+  SHA_B,
+  attemptRecord,
+  conversationRecord,
+  operationRecord
+} from './force-fixture.js';
 
 /** @type {ReturnType<typeof createAttachedForceFixture>[]} */
 const fixtures = [];
@@ -34,6 +40,117 @@ const SEAT = {
   kind: /** @type {const} */ ('queue_entry'),
   bead_id: 'UI-1'
 };
+
+test.each([
+  ['adopts one linked success before clearing conversations', 0, false],
+  ['adopts one linked success after the automatic tries are spent', 2, false],
+  ['returns to an unanswered question before any linked success', 0, true]
+])('%s', async (_name, rejections, asked) => {
+  const target = {
+    kind: /** @type {const} */ ('attempt'),
+    attempt_id: 'UI-1-1'
+  };
+  const bead_id = 'UI-1';
+  const made = fixture({
+    beads: {
+      [bead_id]: {
+        status: 'resolved',
+        route: 'quick_fix',
+        metadata: { impl_review: 'reviewer@' + SHA_A }
+      }
+    },
+    queue: (repo) => ({
+      attempts: {
+        [target.attempt_id]: attemptRecord({
+          bead_id,
+          attempt_id: target.attempt_id,
+          repo,
+          status: 'failed',
+          quickfix_lane: true,
+          target_base: 'main',
+          cause: 'quickfix_landing_failed:script_failed',
+          ...(asked ? { worker_decision: { outcome: { action: 'ask' } } } : {}),
+          ...(rejections
+            ? {
+                quickfix_coverage: {
+                  repo,
+                  bead_id,
+                  attempt_id: target.attempt_id,
+                  target_base: 'main',
+                  failure_id: 'failed',
+                  tip_id: 'failed',
+                  success_id: 'later',
+                  merged_sha: SHA_A,
+                  state: 'rejected',
+                  ordinal: 2,
+                  rejections,
+                  manual: null,
+                  reason: 'store_busy'
+                }
+              }
+            : {}),
+          quickfix_landing: {
+            cursor: 'repo_operations',
+            reason: 'script_failed',
+            head_sha: SHA_A,
+            deploy_operation_id: 'failed'
+          }
+        })
+      },
+      interactive_sessions: {
+        'UI-1:resolve': conversationRecord({ bead_id })
+      },
+      repo_operations: {
+        failed: operationRecord({
+          repo_id: repo,
+          state: 'failed',
+          exit_code: 1,
+          finished_at: 200,
+          superseded_by: 'later'
+        }),
+        later: operationRecord({
+          repo_id: repo,
+          state: 'succeeded',
+          attempt_id: 'success',
+          started_at: 220,
+          finished_at: 230,
+          exit_code: 0,
+          target_sha: SHA_B
+        })
+      }
+    }),
+    git: (args) => ({
+      code: 0,
+      stdout: args[0] === 'rev-parse' ? SHA_B : '',
+      stderr: ''
+    })
+  });
+
+  const first = await made.force(target, 'resume');
+  if (asked) {
+    expect(stepsOf(first)[0]).toContain('returned_to_question');
+    expect(
+      made.queue().attempts[target.attempt_id].quickfix_coverage
+    ).toBeUndefined();
+    return;
+  }
+  const replay = await made.force(target, 'resume', {
+    request_id: 'request-0001'
+  });
+  const repeated = await made.force(target, 'resume');
+
+  expect(first.failure).toBeNull();
+  expect(replay.outcome).toBe(first.outcome);
+  expect(repeated.failure).toBeNull();
+  expect(
+    made.queue().attempts[target.attempt_id].quickfix_coverage
+  ).toMatchObject({ state: 'adopted', rejections });
+  expect(
+    made.queue().interactive_sessions['UI-1:resolve'].settled_at
+  ).toBeNull();
+  expect(made.spawns).toHaveLength(0);
+  expect(Object.keys(made.queue().repo_operations)).toHaveLength(2);
+});
 
 describe('forced seat exits', () => {
   test('takes a Bead out of its serial lane', async () => {

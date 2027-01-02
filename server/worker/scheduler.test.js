@@ -11885,15 +11885,30 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
       expect(env.real.snapshot(WS).conversation_refusals).toEqual({});
     });
 
-    test('resumes a covered landing once without retry authority or a new run', async () => {
+    /**
+     * A failed landing whose deploy a later run superseded.
+     *
+     * @param {boolean} [failed_manual] - That run is a manual one that failed.
+     */
+    function coveredLanding(failed_manual = false) {
+      /** @type {ReturnType<typeof createQueueStore>} */
+      let active;
       const settle = vi.fn(async () => {
-        env.real.updateAttempt(WS, {
+        active.updateAttempt(WS, {
           attempt_id: 'quickfix-land',
           patch: { status: 'done' }
         });
         return { ok: true };
       });
-      const env = failureEnv({ quickfixLanding: { settle } });
+      const deploymentEvidence = vi.fn(async () => ({
+        state: 'succeeded',
+        operation_id: 'dep-cover',
+        covered_operation_id: 'dep-1'
+      }));
+      const env = failureEnv({
+        quickfixLanding: { settle, deploymentEvidence }
+      });
+      active = env.real;
       seedLandingFailure(env);
       env.real.ensureRepoOperation(WS, {
         operation_id: 'dep-cover',
@@ -11904,13 +11919,14 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
         target_base: 'main',
         target_sha: 'b'.repeat(40),
         script_mode: '100755',
-        script_blob_sha: 'd'.repeat(40)
+        script_blob_sha: 'd'.repeat(40),
+        ...(failed_manual ? { source: 'manual', manual_run_id: 1 } : {})
       });
       env.real.settleRepoOperation(WS, {
         operation_id: 'dep-cover',
         attempt_id:
           env.real.snapshot(WS).repo_operations['dep-cover'].attempt_id,
-        exit_code: 0,
+        exit_code: Number(failed_manual),
         signal: null,
         finished_at: 900
       });
@@ -11918,6 +11934,20 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
         operation_id: 'dep-1',
         successor_id: 'dep-cover'
       });
+      function reboot() {
+        active = createQueueStore();
+        return setup({
+          config: { [BEAD]: { repo: '/repo' } },
+          store: active,
+          quickfixLanding: { settle, deploymentEvidence }
+        });
+      }
+      return { ...env, settle, deploymentEvidence, reboot };
+    }
+
+    test('observes a covered landing once without retry authority or a new run', async () => {
+      const env = coveredLanding();
+      const { settle } = env;
 
       await env.scheduler.reconcileInteractiveSessions(WS);
       await flush();
@@ -11929,12 +11959,319 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
       const input = /** @type {any[][]} */ (settle.mock.calls)[0][0];
       expect(input).toMatchObject({
         attempt_id: 'quickfix-land',
-        bead_id: BEAD
+        bead_id: BEAD,
+        observe_current: expect.any(Function)
       });
       expect(input.job_retry).not.toBe(true);
+      expect(env.real.snapshot(WS).attempts['quickfix-land']).toMatchObject({
+        quickfix_coverage: { state: 'adopted', rejections: 0 },
+        quickfix_landing: {
+          cursor: 'post_merge_jobs',
+          deploy_wait: {
+            state: 'succeeded',
+            operation_id: 'dep-cover'
+          }
+        }
+      });
       expect(Object.keys(env.real.snapshot(WS).repo_operations).sort()).toEqual(
         ['dep-1', 'dep-cover']
       );
+    });
+
+    test.each([false, true])(
+      'stops at two refusals across restart and allows a human settlement (legacy=%s)',
+      async (legacy) => {
+        const env = coveredLanding();
+        if (legacy) {
+          env.real.claimCoverageResume(WS, 'dep-1', BEAD);
+        }
+        const reject = vi
+          .spyOn(env.real, 'adoptQuickfixCoverage')
+          .mockImplementation(() => ({
+            ok: false,
+            conflict: false,
+            queue: env.real.snapshot(WS),
+            reason: 'store_busy'
+          }));
+        for (let i = 0; i < 3; i++) {
+          await env.scheduler.reconcileInteractiveSessions(WS);
+          await flush();
+        }
+        expect(reject).toHaveBeenCalledTimes(legacy ? 1 : 2);
+        expect(
+          env.timeline.append.mock.calls.filter(([event]) =>
+            String(event.seq).startsWith('coverage-limit:')
+          )
+        ).toHaveLength(1);
+        const { scheduler, store } = env.reboot();
+        const adopted = vi.spyOn(store, 'adoptQuickfixCoverage');
+        await scheduler.reconcileInteractiveSessions(WS);
+        await flush();
+        expect(adopted).not.toHaveBeenCalled();
+
+        const results = await Promise.all([
+          scheduler.resume(WS, 'quickfix-land', { job_retry_authorized: true }),
+          scheduler.forceResume(WS, 'quickfix-land', 'another-request')
+        ]);
+        await flush();
+
+        expect(results.every((result) => result.ok)).toBe(true);
+        expect(adopted).toHaveBeenCalledOnce();
+        expect(
+          store.snapshot(WS).attempts['quickfix-land'].quickfix_coverage
+        ).toMatchObject({
+          state: 'adopted',
+          rejections: 2
+        });
+        expect(env.settle).toHaveBeenCalledOnce();
+      }
+    );
+
+    test.each(['refused', 'lost before', 'lost after'])(
+      'recovers a coverage save %s without a second settlement',
+      async (failure) => {
+        const env = coveredLanding();
+        const save = env.real.adoptQuickfixCoverage.bind(env.real);
+        vi.spyOn(env.real, 'adoptQuickfixCoverage').mockImplementationOnce(
+          (workspace, record) => {
+            if (failure === 'refused') {
+              return {
+                ok: false,
+                conflict: false,
+                queue: env.real.snapshot(WS)
+              };
+            }
+            if (failure === 'lost after') {
+              save(workspace, record);
+            }
+            throw new Error('response lost');
+          }
+        );
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        await flush();
+        const { scheduler, store } = env.reboot();
+
+        await scheduler.reconcileInteractiveSessions(WS);
+        await flush();
+
+        expect(
+          store.snapshot(WS).attempts['quickfix-land'].quickfix_coverage
+        ).toMatchObject({
+          state: 'adopted',
+          rejections: failure === 'refused' ? 1 : 0,
+          ordinal: failure === 'refused' ? 2 : 1
+        });
+        expect(env.settle).toHaveBeenCalledOnce();
+      }
+    );
+
+    test('rechecks only the original reservation after a lost evidence response', async () => {
+      const env = coveredLanding();
+      env.deploymentEvidence.mockRejectedValueOnce(new Error('unobservable'));
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await flush();
+      const prior =
+        env.real.snapshot(WS).attempts['quickfix-land'].quickfix_coverage;
+      const { scheduler, store } = env.reboot();
+
+      await scheduler.reconcileInteractiveSessions(WS);
+      await flush();
+
+      expect(prior).toMatchObject({
+        state: 'reserved',
+        rejections: 0,
+        ordinal: 1
+      });
+      expect(
+        store.snapshot(WS).attempts['quickfix-land'].quickfix_coverage
+      ).toEqual({
+        ...prior,
+        state: 'adopted'
+      });
+      expect(env.settle).toHaveBeenCalledOnce();
+    });
+
+    test.each(['withdrawal', 'owner', 'restoration', 'running', 'dismissal'])(
+      'abandons stale coverage on %s during proof',
+      async (change) => {
+        const env = coveredLanding();
+        env.deploymentEvidence.mockImplementationOnce(async () => {
+          if (change === 'owner') {
+            env.real.appendAttempt(WS, {
+              expected_revision: env.real.snapshot(WS).revision,
+              attempt: {
+                attempt_id: 'successor',
+                bead_id: BEAD,
+                resumed_from: 'quickfix-land',
+                status: 'failed'
+              }
+            });
+          } else {
+            env.real.updateAttempt(WS, {
+              attempt_id: 'quickfix-land',
+              patch:
+                change === 'withdrawal'
+                  ? {
+                      status: 'paused',
+                      withdrawn: {
+                        at: 2000,
+                        from_status: 'failed',
+                        from_cause: null
+                      }
+                    }
+                  : change === 'restoration'
+                    ? {
+                        transport: 'hub',
+                        hub_phase: 'closed',
+                        restored_window: 'pending'
+                      }
+                    : change === 'running'
+                      ? { status: 'running' }
+                      : { dismissed_at: 2000 }
+            });
+          }
+          return {
+            state: 'succeeded',
+            operation_id: 'dep-cover',
+            covered_operation_id: 'dep-1'
+          };
+        });
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        await flush();
+
+        expect(env.deploymentEvidence).toHaveBeenCalledOnce();
+        expect(env.settle).not.toHaveBeenCalled();
+        expect(
+          env.real.snapshot(WS).attempts['quickfix-land'].quickfix_coverage
+            ?.rejections
+        ).toBe(0);
+      }
+    );
+
+    test('joins a periodic check and two human requests in one settlement', async () => {
+      const env = coveredLanding();
+      const adopted = vi.spyOn(env.real, 'adoptQuickfixCoverage');
+
+      const [, retried, forced] = await Promise.all([
+        env.scheduler.reconcileInteractiveSessions(WS),
+        env.scheduler.resume(WS, 'quickfix-land', {
+          job_retry_authorized: true
+        }),
+        env.scheduler.forceResume(WS, 'quickfix-land', 'pressed-now')
+      ]);
+      await flush();
+
+      expect([retried.ok, forced.ok]).toEqual([true, true]);
+      expect(adopted).toHaveBeenCalledOnce();
+      expect(env.settle).toHaveBeenCalledOnce();
+    });
+
+    test('answers a click sent again with the saved refusal and judges a later one anew', async () => {
+      const env = coveredLanding();
+      const save = vi
+        .spyOn(env.real, 'adoptQuickfixCoverage')
+        .mockImplementationOnce(() => ({
+          ok: false,
+          conflict: false,
+          queue: env.real.snapshot(WS),
+          reason: 'store_busy'
+        }));
+      const press = () =>
+        env.scheduler.resume(WS, 'quickfix-land', {
+          job_retry_authorized: true
+        });
+
+      const first = await press();
+      const resent = await press();
+      const saves_before = save.mock.calls.length;
+      env.setTime(1000 + 60_000);
+      const later = await press();
+      await flush();
+
+      expect([first, resent]).toEqual([
+        { ok: false, reason: 'store_busy' },
+        { ok: false, reason: 'store_busy' }
+      ]);
+      expect(saves_before).toBe(1);
+      expect(later.ok).toBe(true);
+      expect(
+        env.real.snapshot(WS).attempts['quickfix-land'].quickfix_coverage
+      ).toMatchObject({ state: 'adopted', rejections: 0 });
+    });
+
+    test.each([
+      ['a failed manual run', true],
+      ['a success without this commit', false]
+    ])(
+      'keeps the ordinary retry of a person when %s superseded the failure',
+      async (_label, manual) => {
+        const env = coveredLanding(manual);
+        env.deploymentEvidence.mockResolvedValue(
+          /** @type {any} */ ({
+            state: 'failed',
+            code: 'repo_operation_subject_not_contained'
+          })
+        );
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        await flush();
+        const settled_by_worker = env.settle.mock.calls.length;
+        const result = await env
+          .reboot()
+          .scheduler.resume(WS, 'quickfix-land', {
+            job_retry_authorized: true
+          });
+
+        expect(settled_by_worker).toBe(0);
+        expect(result.ok).toBe(true);
+        expect(env.settle).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ job_retry: true })
+        );
+      }
+    );
+
+    test.each([
+      ['starts anew for an unrelated later failure', undefined, 0],
+      ['carries over to a retry of the recorded failure', 'dep-1', 2]
+    ])('keeps a refusal budget that %s', async (_label, retry_of, spent) => {
+      const env = coveredLanding();
+      const save = vi
+        .spyOn(env.real, 'adoptQuickfixCoverage')
+        .mockImplementation(() => ({
+          ok: false,
+          conflict: false,
+          queue: env.real.snapshot(WS),
+          reason: 'store_busy'
+        }));
+      for (let i = 0; i < 2; i++) {
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        await flush();
+      }
+      save.mockRestore();
+      recordDeployRun(env, 'dep-2', retry_of ? { retry_of } : {});
+      env.real.supersedeRepoOperation(WS, {
+        operation_id: 'dep-2',
+        successor_id: 'dep-cover'
+      });
+      writeLanding(env, 'dep-2');
+      env.deploymentEvidence.mockResolvedValue({
+        state: 'succeeded',
+        operation_id: 'dep-cover',
+        covered_operation_id: 'dep-2'
+      });
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await flush();
+
+      const { quickfix_coverage } =
+        env.real.snapshot(WS).attempts['quickfix-land'];
+      expect(quickfix_coverage).toMatchObject(
+        spent
+          ? { failure_id: 'dep-1', state: 'rejected', rejections: 2 }
+          : { failure_id: 'dep-2', state: 'adopted', rejections: 0 }
+      );
+      expect(env.settle).toHaveBeenCalledTimes(spent ? 0 : 1);
     });
 
     describe('자동 진행 (UI-19sj)', () => {
@@ -73740,6 +74077,235 @@ describe('scheduler quick_fix deployment continuation', () => {
   const DEPLOY_SCRIPT = 'repo-ops/script/deploy';
   const JOB_SCRIPT = 'repo-ops/post-merge.d/reindex';
   const CONFIG_PATH = 'repo-ops/config.toml';
+
+  test.each([
+    ['a periodic check', false, false],
+    ['a periodic check after an old mark', true, false],
+    ['a person once the automatic tries are spent', true, true]
+  ])(
+    'settles three live deployment waits from one actual success by %s',
+    async (_label, legacy, person) => {
+      const transport = retainedTransport();
+      const beads = ['S1', 'S2', 'S3'];
+      const heads = Object.fromEntries(
+        beads.map((id, i) => [id, String(i + 1).repeat(40)])
+      );
+      /** @type {Set<string>} */
+      const closed = new Set();
+      const bd = {
+        readIssue: async () => ({ status: 'resolved' }),
+        readStatus: async (/** @type {string} */ id) =>
+          closed.has(id) ? 'closed' : 'resolved',
+        readMetadata: async (
+          /** @type {string} */ id,
+          /** @type {string} */ key
+        ) => (key === 'impl_review' ? 'reviewer@' + heads[id] : null),
+        setStatus: vi.fn(async (/** @type {string} */ id) => {
+          closed.add(id);
+        })
+      };
+      const worktree = {
+        pathFor: (/** @type {string} */ repo, /** @type {string} */ id) =>
+          path.join(repo, '.worktrees', id),
+        withTopologyLock: async (
+          /** @type {string} */ _repo,
+          /** @type {() => any} */ work
+        ) => work(),
+        removeIfDiscardable: vi.fn(),
+        removeCompleted: vi.fn(async () => ({
+          ok: true,
+          removed: true,
+          reason: null
+        }))
+      };
+      const gitRun = async (/** @type {string[]} */ args) => ({
+        code: args[1] === '--verify' ? 1 : 0,
+        stdout: args[0] === 'rev-parse' ? HEAD : '',
+        stderr: ''
+      });
+      const runner = { start: vi.fn() };
+      let held = true;
+      function boot() {
+        const store = createQueueStore();
+        const repoOperations = createRepoOperationCoordinator({
+          repo: WS,
+          workspace: WS,
+          store,
+          locks: createLockManager(),
+          gitRun,
+          runner: /** @type {never} */ (runner)
+        });
+        const quickfixLanding = createQuickfixLanding({
+          store,
+          workspace: WS,
+          repo: WS,
+          gitRun,
+          bd,
+          worktree,
+          repoOperations
+        });
+        return setup({
+          ...{
+            ...transport.extra,
+            workerDelivery: {
+              ...transport.extra.workerDelivery,
+              windows: {
+                blocked: (/** @type {any} */ row) =>
+                  held && row?.bead_id === 'S1',
+                recover: async () => {},
+                connectScheduler: () => {},
+                connectSession: () => {}
+              }
+            }
+          },
+          store,
+          quickfixLanding,
+          config: Object.fromEntries(
+            beads.map((id) => [id, { repo: WS, status: 'resolved' }])
+          )
+        });
+      }
+      const { store, scheduler } = boot();
+      seedQueue(store, beads);
+      for (const id of [...beads, 'success']) {
+        const sha = heads[id] ?? HEAD;
+        const { queue } = store.ensureRepoOperation(WS, {
+          operation_id: id,
+          repo_id: WS,
+          kind: 'deploy',
+          subjects: [{ bead_id: id, merged_sha: sha }],
+          effective_base_sha: sha,
+          target_base: 'main',
+          target_sha: sha,
+          script_mode: '100755',
+          script_blob_sha: 'd'.repeat(40)
+        });
+        store.settleRepoOperation(WS, {
+          operation_id: id,
+          attempt_id: queue.repo_operations[id].attempt_id,
+          exit_code: id === 'success' ? 0 : 1,
+          signal: null
+        });
+      }
+      for (const bead_id of beads) {
+        const attempt_id = 'landing-' + bead_id;
+        store.supersedeRepoOperation(WS, {
+          operation_id: bead_id,
+          successor_id: 'success'
+        });
+        if (legacy) {
+          store.claimCoverageResume(WS, bead_id, bead_id);
+        }
+        store.appendAttempt(WS, {
+          expected_revision: store.snapshot(WS).revision,
+          attempt: {
+            attempt_id,
+            bead_id,
+            repo: WS,
+            target_base: 'main',
+            status: 'failed',
+            quickfix_lane: true,
+            cause: 'quickfix_landing_failed:script_failed',
+            session_id: 'session-' + bead_id,
+            quickfix_landing: {
+              cursor: 'repo_operations',
+              reason: 'script_failed',
+              head_sha: heads[bead_id],
+              deploy_operation_id: bead_id
+            }
+          }
+        });
+        transport.bind(store, attempt_id);
+        store.recordInteractiveSession(WS, {
+          bead_id,
+          attempt_id,
+          kind: 'session_lane',
+          provider: 'claude',
+          session_id: 'session-' + bead_id,
+          tmux_session: 'main',
+          tmux_window: bead_id,
+          pane_id: 'w1:p7',
+          launched_at: 100,
+          state: 'live'
+        });
+        const dir = hubAttemptDirectory(WS, attempt_id);
+        writeHubRecord(dir, 'control.json', {
+          ...readHubRecord(dir, 'control.json', attempt_id),
+          owner_verified: true,
+          wait: 'deployment',
+          position: 'deployment'
+        });
+        store.updateAttempt(WS, {
+          attempt_id,
+          patch: {
+            continuity: { phase: 'waiting', slot: false, reason: 'deployment' },
+            ...(person
+              ? {
+                  quickfix_coverage: {
+                    repo: WS,
+                    bead_id,
+                    attempt_id,
+                    target_base: 'main',
+                    merged_sha: heads[bead_id],
+                    failure_id: bead_id,
+                    tip_id: bead_id,
+                    success_id: 'success',
+                    state: /** @type {const} */ ('rejected'),
+                    rejections: 2,
+                    ordinal: 2,
+                    manual: null,
+                    reason: 'store_busy'
+                  }
+                }
+              : {})
+          }
+        });
+      }
+      async function settleAll() {
+        await scheduler.reconcileInteractiveSessions(WS);
+        if (person) {
+          await flush();
+          expect(closed.size).toBe(held ? 0 : 2);
+          for (const id of beads) {
+            await scheduler.forceResume(WS, 'landing-' + id, 'press-' + id);
+          }
+        }
+      }
+
+      await settleAll();
+      await vi.waitFor(() => expect(closed.size).toBe(2));
+      expect(
+        store.snapshot(WS).attempts['landing-S1'].quickfix_coverage?.state
+      ).toBe(person ? 'rejected' : undefined);
+      held = false;
+      await settleAll();
+      await vi.waitFor(() => expect(closed.size).toBe(3));
+      const restored = boot();
+      await restored.scheduler.reconcileInteractiveSessions(WS);
+      restored.scheduler.observeQuickfixDeployWaits(WS);
+      await flush();
+
+      const after = restored.store.snapshot(WS);
+      expect(Object.values(after.attempts)).toHaveLength(3);
+      for (const id of beads) {
+        expect(after.attempts['landing-' + id]).toMatchObject({
+          status: 'done',
+          quickfix_coverage: {
+            state: 'adopted',
+            rejections: person ? 2 : Number(legacy)
+          },
+          quickfix_landing: {
+            deploy_wait: { operation_id: 'success', merged_sha: heads[id] }
+          }
+        });
+      }
+      expect(bd.setStatus).toHaveBeenCalledTimes(3);
+      expect(worktree.removeCompleted).toHaveBeenCalledTimes(3);
+      expect(Object.keys(after.repo_operations)).toHaveLength(4);
+      expect(runner.start).not.toHaveBeenCalled();
+      expect(transport.calls.filter((call) => call.op !== 'close')).toEqual([]);
+    }
+  );
 
   function deploymentWorkspace(held = false) {
     const repo = path.join(tmp_state, 'repo');

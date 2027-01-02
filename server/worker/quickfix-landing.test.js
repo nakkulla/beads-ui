@@ -1506,6 +1506,46 @@ const SAVED_WAIT = Object.freeze({
   deploy_wait: SAVED_DEPLOY
 });
 
+test.each(['branch', 'close', 'done'])(
+  'rechecks the window before %s after an asynchronous read',
+  async (boundary) => {
+    const { landing, calls, repoOperations } = makeLanding({
+      attemptStatus: 'waiting',
+      attemptCause: 'landing_deploy_wait',
+      landingProgress: {
+        ...SAVED_WAIT,
+        cursor: 'post_merge_jobs',
+        deploy_wait: { ...SAVED_DEPLOY, state: 'succeeded' }
+      }
+    });
+    const blocked = () =>
+      boundary === 'branch'
+        ? calls.some((line) => line.includes('rev-parse --verify'))
+        : calls.includes(
+            boundary === 'close'
+              ? 'worktree:removeCompleted'
+              : 'bd:readStatus:closed'
+          );
+
+    const result = await landing.settle({
+      attempt_id: ATTEMPT,
+      bead_id: BEAD,
+      target_base: 'main',
+      observe_current: () => !blocked()
+    });
+
+    expect(result).toEqual({ ok: true, pending: true });
+    expect(calls).not.toContain(
+      boundary === 'branch'
+        ? 'worktree:removeCompleted'
+        : boundary === 'close'
+          ? 'bd:setStatus:closed'
+          : 'store:moveToDone'
+    );
+    expect(repoOperations.ensureDeploy).not.toHaveBeenCalled();
+  }
+);
+
 test('adopts a deploy already admitted before the attempt wait was saved', async () => {
   const { landing, repoOperations } = makeLanding({
     landingProgress: {
@@ -3222,7 +3262,7 @@ describe('post_merge_jobs step (UI-1eag §3.1)', () => {
       readPushLog: () => ({ ok: true, entries: [] }),
       now: () => 1234
     });
-    return { landing, store, calls, world, worktree, repoOperations };
+    return { landing, store, calls, world, worktree, repoOperations, bd };
   }
 
   /**
@@ -3237,6 +3277,96 @@ describe('post_merge_jobs step (UI-1eag §3.1)', () => {
       ...(job_retry ? { job_retry: true } : {})
     });
   }
+
+  test.each(['job', 'cleanup', 'close'])(
+    'recovers from an interruption just after %s without repeating an effect',
+    async (step) => {
+      const { landing, store, worktree, repoOperations, bd } = makeJobLanding({
+        jobs: [{ name: JOB_NAME, sha: JOB_BLOB }]
+      });
+      store.updateAttempt(WORKSPACE, {
+        attempt_id: ATTEMPT,
+        patch: {
+          status: 'waiting',
+          cause: 'landing_deploy_wait',
+          quickfix_landing: {
+            cursor: 'post_merge_jobs',
+            head_sha: HEAD_SHA,
+            reason: null,
+            deploy_wait: { ...SAVED_DEPLOY, state: 'succeeded' }
+          }
+        }
+      });
+      const input = { attempt_id: ATTEMPT, bead_id: BEAD, target_base: 'main' };
+      const allowed = async () =>
+        step === 'job'
+          ? store.snapshot(WORKSPACE).post_merge_jobs[JOB_KEY]?.state !==
+            'applied'
+          : step === 'cleanup'
+            ? !worktree.removeCompleted.mock.calls.length
+            : !bd.setStatus.mock.calls.length;
+
+      const interrupted = await landing.settle({
+        ...input,
+        before_effect: allowed
+      });
+      const checkpoint =
+        store.snapshot(WORKSPACE).attempts[ATTEMPT].quickfix_landing;
+      const recovered = await landing.settle({
+        ...input,
+        before_effect: async () => true
+      });
+
+      expect(interrupted).toEqual({ ok: true, pending: true });
+      expect(checkpoint?.cursor).toBe(
+        step === 'job' ? 'branch_cleanup' : 'parent_close'
+      );
+      expect(recovered.ok).toBe(true);
+      expect(repoOperations.launchJob).toHaveBeenCalledOnce();
+      expect(worktree.removeCompleted).toHaveBeenCalledOnce();
+      expect(bd.setStatus).toHaveBeenCalledExactlyOnceWith(BEAD, 'closed');
+      expect(repoOperations.ensureDeploy).not.toHaveBeenCalled();
+    }
+  );
+
+  test('keeps the new failure at cleanup after a linked success', async () => {
+    const { landing, store, world, repoOperations, bd } = makeJobLanding();
+    world.cleanup_ok = false;
+    store.updateAttempt(WORKSPACE, {
+      attempt_id: ATTEMPT,
+      patch: {
+        status: 'waiting',
+        cause: 'landing_deploy_wait',
+        quickfix_landing: {
+          cursor: 'post_merge_jobs',
+          head_sha: HEAD_SHA,
+          reason: null,
+          deploy_wait: { ...SAVED_DEPLOY, state: 'succeeded' }
+        }
+      }
+    });
+
+    const result = await landing.settle({
+      attempt_id: ATTEMPT,
+      bead_id: BEAD,
+      target_base: 'main',
+      before_effect: async () => true
+    });
+
+    expect(result).toMatchObject({
+      ok: false,
+      step: 'branch_cleanup',
+      reason: 'worktree_remove_failed'
+    });
+    expect(
+      store.snapshot(WORKSPACE).attempts[ATTEMPT].quickfix_landing
+    ).toMatchObject({
+      failed_step: 'branch_cleanup',
+      deploy_wait: { state: 'succeeded' }
+    });
+    expect(repoOperations.ensureDeploy).not.toHaveBeenCalled();
+    expect(bd.setStatus).not.toHaveBeenCalled();
+  });
 
   test('reads the job directory at the receipt-bound landing head', async () => {
     const { landing, calls } = makeLanding();

@@ -28,6 +28,7 @@ import {
   createRepoForceFixture,
   showEnd
 } from './force/force-repo-fixture.js';
+import { HALT_CONFIRMED } from './halt-actions.js';
 import { createHistoryFeed } from './history-feed.js';
 import {
   hubAttemptDirectory,
@@ -5712,6 +5713,85 @@ describe('an action chosen in an issue thread (UI-n22x)', () => {
           'started'
         );
         expect(issue.runs).toHaveLength(1);
+      }
+    );
+
+    test.each([0, 2])(
+      'adopts a linked deployment on an authenticated landing retry after %i automatic refusals',
+      async (rejections) => {
+        const issue = await haltedIssue('landing');
+        const { store, workspace } = issue;
+        if (rejections) {
+          const { repo, quickfix_landing: landing } =
+            issue.queue().attempts['UI-1-1'];
+          store.updateAttempt(workspace, {
+            attempt_id: 'UI-1-1',
+            patch: {
+              quickfix_coverage: {
+                repo: String(repo),
+                bead_id: BEAD,
+                attempt_id: 'UI-1-1',
+                target_base: 'main',
+                merged_sha: String(landing?.head_sha),
+                failure_id: 'halted',
+                tip_id: 'halted',
+                success_id: 'later',
+                state: 'rejected',
+                rejections,
+                ordinal: 2,
+                manual: null,
+                reason: 'store_busy'
+              }
+            }
+          });
+        }
+        const data = issue.click('retry');
+        const resume = vi.spyOn(issue.att.scheduler, 'resume');
+        const { queue } = store.ensureRepoOperation(workspace, {
+          operation_id: 'later',
+          kind: 'deploy',
+          repo_id: workspace,
+          target_base: 'main',
+          target_sha: LATER_SHA,
+          effective_base_sha: LATER_SHA,
+          script_mode: '100755',
+          script_blob_sha: DEPLOY_BLOB,
+          subjects: [{ bead_id: 'UI-2', merged_sha: LATER_SHA }]
+        });
+        store.settleRepoOperation(workspace, {
+          operation_id: 'later',
+          attempt_id: queue.repo_operations.later.attempt_id,
+          exit_code: 0,
+          signal: null
+        });
+        // A notice already retired by supersession cannot be pressed. Publish
+        // the link at the durable first-answer boundary of this accepted click.
+        const record = store.recordForceStep;
+        vi.spyOn(store, 'recordForceStep').mockImplementation(
+          (root, id, step) => {
+            const written = record(root, id, step);
+            if (step.step === HALT_CONFIRMED) {
+              store.supersedeRepoOperation(workspace, {
+                operation_id: 'halted',
+                successor_id: 'later'
+              });
+            }
+            return written;
+          }
+        );
+
+        await issue.send(data);
+        const answer = await issue.settled(data);
+
+        expect(answer).toMatchObject({ accepted: true });
+        expect(
+          issue.queue().attempts['UI-1-1'].quickfix_coverage
+        ).toMatchObject({
+          state: 'adopted',
+          rejections
+        });
+        expect(resume).not.toHaveBeenCalled();
+        expect(issue.runs).toHaveLength(0);
       }
     );
 

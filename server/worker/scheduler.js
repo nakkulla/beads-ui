@@ -329,6 +329,7 @@ import {
   heldSerialLaneOf,
   holdsHandoffReservation,
   laneHoldFacts,
+  linkedQuickfixDeploy,
   providerAutoResumeCapped,
   reverifyHoldMatches,
   sameReverifyRound,
@@ -656,6 +657,9 @@ const PRIOR_WINDOW_DELAY_MS = 5 * 60_000;
 const WAIT_RESOLVE_RETRY_MS = 60_000;
 /** How long a refused landing check of a closed fix stands before a new one. */
 const LANDING_RECHECK_MS = 60_000;
+// A click repeated within this long after its refusal is the same click sent
+// again under another request id. Later it is a person asking anew.
+const COVERAGE_RESEND_MS = 60_000;
 /** Close lines of a fix that landed nothing. */
 const NO_LANDING_CLOSE = /^(refuted:|no-delta:|폐기)/;
 
@@ -1389,7 +1393,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * @property {{ observePushedPr?: NonNullable<ReturnType<typeof import('./verify.js').createVerifier>['observePushedPr']>, verifyPrSubmitted: (i: Parameters<ReturnType<typeof import('./verify.js').createVerifier>['verifyPrSubmitted']>[0]) => Promise<{ ok: boolean, reason: string, pr_url?: string|null, already_finished?: boolean, bead_status?: string|null, awaiting_user?: string|null }> }} verify
  * Server-observation completion verdict (worker-phase2 §1): an open PR for the
  * attempt's branch, plus the worker's `pr_url`/`resolved` back-fill.
- * @property {{ observeDelivery?: ReturnType<typeof import('./quickfix-landing.js').createQuickfixLanding>['observeDelivery'], settle: (input: import('./quickfix-landing.js').QuickfixLandingInput) => Promise<{ ok: boolean, pending?: true, reason?: string, step?: string|null, incident?: string, detail?: any }>, observeFailureFacts?: (input: { attempt_id: string, bead_id: string, target_base: string }) => Promise<Record<string, unknown>> }} [quickfixLanding]
+ * @property {{ deploymentEvidence?: ReturnType<typeof import('./quickfix-landing.js').createQuickfixLanding>['deploymentEvidence'], observeDelivery?: ReturnType<typeof import('./quickfix-landing.js').createQuickfixLanding>['observeDelivery'], settle: (input: import('./quickfix-landing.js').QuickfixLandingInput) => Promise<{ ok: boolean, pending?: true, reason?: string, step?: string|null, incident?: string, detail?: any }>, observeFailureFacts?: (input: { attempt_id: string, bead_id: string, target_base: string }) => Promise<Record<string, unknown>> }} [quickfixLanding]
  * Worker-dispatched quick_fix landing settlement (design §6). An attachment
  * without this dep fails the landing attempt closed; it never falls back to PR
  * observation.
@@ -2311,7 +2315,7 @@ function unsettledAnswerAt(record) {
  *   resumeExternalWait: (workspace: string, wait_id: string, options: { mode: 'fork'|'fresh'|'session', automatic?: boolean, refused?: 'resume_reserved' }) => Promise<{ ok: true, attempt_id: string }|import('./external-wait/session-resume.js').SessionResumeResult|{ ok: false, reason: string }>,
  *   settleExternalWaitReservations: (workspace: string) => Promise<void>,
  *   inspectExternalWaitOwner: (workspace: string, wait_id: string, input: { bead_id: string, version: number, action: 'recheck'|'focus' }) => Promise<{ ok: boolean, reason: string, focus_error?: string|null }>,
- *   resume: (workspace: string, attempt_id: string, continuation?: { continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', resumed_by_hand?: boolean, auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, stop_id?: string, grant?: string, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, hub_account_handoff?: boolean }) => Promise<{ ok: boolean, pending?: true|'slot_wait'|'delivery', reason?: string, attempt_id?: string, continuation_mismatch?: any, fallback?: string|null }>,
+ *   resume: (workspace: string, attempt_id: string, continuation?: { continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', resumed_by_hand?: boolean, auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, stop_id?: string, grant?: string, self_repair_retry?: boolean, auto_proceed_retry?: boolean, hub_account_handoff?: boolean }) => Promise<{ ok: boolean, pending?: true|'slot_wait'|'delivery', reason?: string, attempt_id?: string, continuation_mismatch?: any, fallback?: string|null }>,
  *   consumeProviderAutoResume: (workspace: string) => Promise<ProviderAutoResumeOutcome>,
  *   reevaluateProviderSwitches: (workspace: string, catalog_accounts?: import('./account-catalog.js').Account[]) => Promise<void>,
  *   livePreemptPass: (workspace: string) => Promise<void>,
@@ -2336,6 +2340,7 @@ function unsettledAnswerAt(record) {
  *   pollVerification: (workspace:string) => Promise<void>,
  *   onConditionRecheck: (listener: (workspace: string) => Promise<unknown>) => () => void,
  *   observeQuickfixDeployWaits: (workspace: string) => void,
+ *   coveredQuickfix: (workspace: string, attempt_id: string, manual: string) => Promise<{ok:true,attempt_id:string,already?:true}|{ok:false,reason:string,uncovered?:true}>|null,
  *   reconcileInteractiveSessions: (workspace: string) => Promise<void>,
  *   observeCodexRejection: (workspace:string,attempt_id:string)=>Promise<void>,
  *   conversationHandoff: (workspace: string, input: { bead_id: string, attempt_id: string|null }) => Promise<{ ok: boolean, reason: string|null, pending?: boolean }>,
@@ -13933,7 +13938,7 @@ export function createScheduler(deps) {
    * @param {string|null} prior
    * @param {string} target_base
    * @param {boolean} repo_known
-   * @param {{ job_retry?: boolean, automatic_retry?: boolean, confirmed_push?: import('./hub-delivery.js').ConfirmedPush, observe_current?: () => boolean }} [options]
+   * @param {{ job_retry?: boolean, automatic_retry?: boolean, confirmed_push?: import('./hub-delivery.js').ConfirmedPush, observe_current?: () => boolean, before_effect?: () => Promise<boolean> }} [options]
    * @returns {Promise<{ ok: true, pending?: true }|{ ok: false, reason: string, step?: string|null, detail?: any }>}
    */
   async function settleQuickfixLanding(
@@ -14038,6 +14043,9 @@ export function createScheduler(deps) {
         ...(options.automatic_retry ? { automatic_retry: true } : {}),
         ...(options.observe_current
           ? { observe_current: options.observe_current }
+          : {}),
+        ...(options.before_effect
+          ? { before_effect: options.before_effect }
           : {}),
         ...(options.confirmed_push
           ? { confirmed_push: options.confirmed_push }
@@ -16120,15 +16128,19 @@ export function createScheduler(deps) {
    * completion can outlive the observation pass and the next repo operation.
    *
    * @param {string} workspace
+   * @param {string} [only]
    */
-  function observeQuickfixDeployWaits(workspace) {
+  function observeQuickfixDeployWaits(workspace, only) {
     if (!deps.quickfixLanding) {
       return;
     }
     for (const candidate of Object.values(
       deps.store.snapshot(workspace).attempts
     )) {
-      if (!observesQuickfixDeploy(candidate)) {
+      if (
+        (only && candidate.attempt_id !== only) ||
+        !observesQuickfixDeploy(candidate)
+      ) {
         continue;
       }
       const { attempt_id } = candidate;
@@ -16136,11 +16148,23 @@ export function createScheduler(deps) {
         continue;
       }
       const { bead_id } = candidate;
+      const coverage = candidate.quickfix_coverage;
       const observe_current = () => {
         const queue = deps.store.snapshot(workspace);
         const attempt = queue.attempts[attempt_id];
         return (
           !!attempt &&
+          !windowHeld(attempt) &&
+          (coverage === undefined ||
+            (adoptedWaitMatches(attempt) &&
+              isDeepStrictEqual(attempt.quickfix_coverage, coverage) &&
+              attempt.bead_id === bead_id &&
+              attempt.session_id === candidate.session_id &&
+              attempt.interactive?.pane_id === candidate.interactive?.pane_id &&
+              attempt.transport === candidate.transport &&
+              isDeepStrictEqual(attempt.continuity, candidate.continuity) &&
+              attempt.hub_phase === candidate.hub_phase &&
+              !coverageBlocked(workspace, queue, attempt))) &&
           (observesQuickfixDeploy(attempt) ||
             (attempt.status === 'failed' &&
               candidate.status === 'failed' &&
@@ -16167,7 +16191,19 @@ export function createScheduler(deps) {
         candidate.workflow_mode_prior,
         candidate.target_base || 'main',
         typeof candidate.repo === 'string' && candidate.repo.length > 0,
-        { observe_current }
+        {
+          observe_current,
+          ...(coverage
+            ? {
+                before_effect: async () =>
+                  observe_current() &&
+                  (await coverageOwnerReady(workspace, candidate).catch(
+                    () => false
+                  )) &&
+                  observe_current()
+              }
+            : {})
+        }
       )
         .catch((err) => {
           log(
@@ -16181,6 +16217,33 @@ export function createScheduler(deps) {
           claimed.delete(bead_id);
         });
     }
+  }
+
+  /** @param {Attempt} attempt */
+  function adoptedWaitMatches(attempt) {
+    const coverage = attempt.quickfix_coverage;
+    const landing = attempt.quickfix_landing;
+    const wait = landing?.deploy_wait;
+    return (
+      coverage?.state === 'adopted' &&
+      coverage.attempt_id === attempt.attempt_id &&
+      coverage.bead_id === attempt.bead_id &&
+      coverage.repo === attempt.repo &&
+      coverage.target_base === attempt.target_base &&
+      landing?.head_sha === coverage.merged_sha &&
+      ['post_merge_jobs', 'branch_cleanup', 'parent_close'].includes(
+        landing.cursor ?? ''
+      ) &&
+      !landing.deploy_skip_request_id &&
+      !landing.deploy_submitting &&
+      wait?.state === 'succeeded' &&
+      wait.operation_id === coverage.success_id &&
+      wait.merged_sha === coverage.merged_sha &&
+      wait.attempt_id === attempt.attempt_id &&
+      wait.bead_id === attempt.bead_id &&
+      wait.repo === coverage.repo &&
+      wait.target_base === coverage.target_base
+    );
   }
 
   /** @param {Attempt|null|undefined} attempt */
@@ -19685,95 +19748,507 @@ export function createScheduler(deps) {
   }
 
   /**
-   * Follow a failed deploy record along its own retry chain to the newest
-   * record, and name that record when a later succeeded deploy that is not
-   * its retry covered it and `bead_id`'s one coverage resume on it is
-   * unspent (UI-8ufc). Every subject row keeps its own resume.
-   *
-   * @param {Record<string, any>} operations
-   * @param {string} operation_id
-   * @param {string} bead_id - The subject row asking.
-   * @returns {string|null}
+   * @param {string} workspace
+   * @param {import('./queue-store.js').Queue} queue
+   * @param {Attempt} attempt
    */
-  function coveredDeployTip(operations, operation_id, bead_id) {
-    let cursor = operation_id;
-    const seen = new Set([cursor]);
-    for (;;) {
-      const next = retrySuccessorRecord(operations, cursor);
-      if (next === null || seen.has(next)) {
-        break;
-      }
-      seen.add(next);
-      cursor = next;
-    }
-    const tip = operations[cursor];
-    const successor =
-      typeof tip?.superseded_by === 'string'
-        ? operations[tip.superseded_by]
-        : null;
-    return !!tip &&
-      tip.kind === 'deploy' &&
-      (tip.state === 'failed' || !!tip.covered_by) &&
-      !tip.dismissed &&
-      typeof tip.coverage_resumed?.[bead_id] !== 'number' &&
-      provenSuccess(successor) &&
-      successor.retry_of !== cursor
-      ? cursor
-      : null;
+  function coverageBlocked(workspace, queue, attempt) {
+    const { attempt_id, bead_id, continuity } = attempt;
+    return (
+      windowHeld(attempt) ||
+      retiring.has(bead_id) ||
+      window_inputs.has(attempt_id) ||
+      window_operations.has(attempt_id) ||
+      launching_children.has(attempt_id) ||
+      running.has(attempt_id) ||
+      !!queue.attempt_failure_resumes?.[bead_id]?.reservation ||
+      pausing.has(attempt_id) ||
+      resume_in_flight.has(attempt_id) ||
+      discard_fenced.has(attempt_id) ||
+      discardActive(queue, attempt) ||
+      !!attempt.withdrawn ||
+      attempt.dismissed_at !== null ||
+      !!attempt.restored_window ||
+      !!attempt.hub_close_intent ||
+      !!attempt.hub_unconfirmed ||
+      (!!attempt.control &&
+        !['done', 'failed'].includes(attempt.control.phase)) ||
+      (!!attempt.resume_reserved && !attempt.resume_reserved.spent_at) ||
+      !!continuity?.reserved ||
+      !!continuity?.question ||
+      ['conversation', 'paused', 'pausing', 'resuming'].includes(
+        continuity?.phase ?? ''
+      ) ||
+      attempt.interactive?.awaiting_answer === true ||
+      attempt.worker_decision?.outcome?.action === 'ask' ||
+      deps.store.humanWaitBlocked?.(workspace, bead_id) ||
+      deps.store.launchBlocked?.(workspace, bead_id) ||
+      latestImplementationAttempt(queue, bead_id)?.attempt_id !== attempt_id ||
+      fix_wait_flights.has(`${workspace}:${bead_id}`) ||
+      queue.fix_waits?.[bead_id]?.state === 'rerunning' ||
+      deployInFlightFor(queue.repo_operations, bead_id) ||
+      Object.values(queue.attempts).some(
+        (other) =>
+          other.resumed_from === attempt_id ||
+          (other.bead_id === bead_id &&
+            (other.status === 'running' ||
+              other.status === 'pending' ||
+              (other.attempt_id !== attempt_id && hubWindowPending(other))))
+      ) ||
+      Object.values(queue.interactive_sessions || {}).some(
+        (session) =>
+          session.bead_id === bead_id &&
+          session.settled_at === null &&
+          (session.kind === 'inquiry' ||
+            (session.kind === 'session_lane' &&
+              (session.attempt_id !== attempt_id ||
+                (session.session_id !== attempt.session_id &&
+                  (session.session_id !== null ||
+                    session.pane_id !== attempt.interactive?.pane_id)))))
+      )
+    );
   }
 
   /**
-   * Resume, once and without a person, every row standing on a failed deploy
-   * a later succeeded deploy covered (UI-8ufc): a quick_fix landing stopped
-   * at its deploy, and a merged row's `repo_operations` cleanup failure —
-   * a condition wait included. Neither entry carries retry authority, so the
-   * resume adopts the covering success and starts no deploy run. Each row
-   * spends its own durable once-mark on the failed record: a landing's
-   * before its resume, a cleanup row's inside the cleanup entry after its
-   * discard and in-flight checks. A cleanup row resumes only from the exact
-   * deploy run its stop recorded. A standing rerun or running attempt leaves
-   * the row to its own flow.
+   * Read the hub without entering the conversation state machine. In
+   * particular, a read must never send pending instructions or release a seat.
    *
    * @param {string} workspace
+   * @param {Attempt} attempt
    */
+  async function coverageOwnerReady(workspace, attempt) {
+    if (
+      await sessionOwnerRefusal(workspace, attempt.bead_id, attempt.attempt_id)
+    ) {
+      return false;
+    }
+    if (!hubWindowPending(attempt)) {
+      return true;
+    }
+    const { attempt_id, session_id, continuity } = attempt;
+    if (
+      !delivery ||
+      liveRoot !== workspace ||
+      attempt.hub_phase !== 'live' ||
+      !session_id ||
+      continuity?.phase !== 'waiting' ||
+      (continuity.wait ?? continuity.reason) !== 'deployment'
+    ) {
+      return false;
+    }
+    const dir = hubAttemptDirectory(workspace, attempt_id);
+    const control = readHubRecord(dir, 'control.json', attempt_id);
+    if (
+      !control?.active ||
+      control.version !== 1 ||
+      control.root_dir !== workspace ||
+      control.session_id !== session_id ||
+      control.bead_id !== attempt.bead_id ||
+      control.agent !== attempt.runner ||
+      !control.pane ||
+      control.pane !== attempt.interactive?.pane_id ||
+      control.owner_verified === false ||
+      control.phase !== 'waiting' ||
+      control.wait !== 'deployment' ||
+      control.state !== 'idle' ||
+      control.request ||
+      control.pending_resume ||
+      control.question_id ||
+      control.paused ||
+      control.close_reason ||
+      control.hold ||
+      control.decision ||
+      control.queued_decision ||
+      control.enter ||
+      control.edits_stopped === false ||
+      control.commands_stopped === false ||
+      control.children_stopped === false ||
+      control.shared_operation
+    ) {
+      return false;
+    }
+    const reply = await delivery.hub('observe', {
+      root_dir: workspace,
+      attempt_id
+    });
+    const current = reply?.current;
+    return !!(
+      reply?.ok &&
+      current?.state === 'idle' &&
+      !current.question_id &&
+      current.dialog === 'none' &&
+      current.turn &&
+      current.window_id &&
+      Number.isSafeInteger(current.generation) &&
+      Number.isSafeInteger(current.cursor) &&
+      Array.isArray(current.owner) &&
+      current.owner.length === 2 &&
+      ['owner', 'generation', 'turn', 'window_id', 'cursor'].every((key) =>
+        isDeepStrictEqual(current[key], control[key])
+      ) &&
+      isDeepStrictEqual(
+        readHubRecord(dir, 'control.json', attempt_id),
+        control
+      ) &&
+      !hasRunningHubChild(workspace, attempt) &&
+      (deps.sessionQuiescent || sessionQuiescent)(current)
+    );
+  }
+
+  /**
+   * `uncovered` is a read answer, never a guess: the linked success does not
+   * contain this commit, so the failure stands without a success to adopt.
+   *
+   * @typedef {{ok:true,attempt_id:string,already?:true}|{ok:false,reason:string,uncovered?:true}} CoverageResult
+   */
+  /** @type {Map<string, Promise<CoverageResult>>} */
+  const adoptions = new Map();
+
+  /**
+   * Whether a failure is a later run of the recorded failure's retry chain.
+   *
+   * @param {Record<string, import('./queue-store.js').RepoOperation>} operations
+   * @param {string} recorded_id
+   * @param {{ failure_id: string }} binding
+   */
+  function retriesOf(operations, recorded_id, { failure_id }) {
+    const seen = new Set();
+    /** @type {string|null|undefined} */
+    let cursor = failure_id;
+    while (cursor && !seen.has(cursor)) {
+      if (cursor === recorded_id) {
+        return true;
+      }
+      seen.add(cursor);
+      cursor = operations[cursor]?.retry_of;
+    }
+    return false;
+  }
+
+  /**
+   * Null leaves an ordinary resume alone. All callers that did find a
+   * covering success join the same reservation, including after a restart.
+   *
+   * @param {string} workspace
+   * @param {string} attempt_id
+   * @param {string|null} manual - The request digest, independent of its id.
+   * @returns {Promise<CoverageResult>|null}
+   */
+  function coveredQuickfix(workspace, attempt_id, manual) {
+    const queue = deps.store.snapshot(workspace);
+    /** @type {Attempt|undefined} */
+    const attempt = queue.attempts[attempt_id];
+    if (!attempt?.quickfix_lane) {
+      return null;
+    }
+    const {
+      bead_id,
+      repo,
+      target_base,
+      quickfix_landing: landing,
+      quickfix_coverage: prior
+    } = attempt;
+    const flight = `${workspace}:${bead_id}`;
+    const key = JSON.stringify([workspace, attempt_id]);
+    const underway = adoptions.get(key);
+    if (underway) {
+      return underway;
+    }
+    if (
+      prior?.state === 'adopted' &&
+      (isQuickfixDeployWait(attempt) || attempt.status === 'done')
+    ) {
+      if (!adoptedWaitMatches(attempt)) {
+        return Promise.resolve({
+          ok: false,
+          reason: 'coverage_record_invalid'
+        });
+      }
+      if (isQuickfixDeployWait(attempt)) {
+        observeQuickfixDeployWaits(workspace, attempt_id);
+      }
+      return Promise.resolve({ ok: true, attempt_id, already: true });
+    }
+    if (
+      attempt.status !== 'failed' ||
+      landing?.cursor !== 'repo_operations' ||
+      (landing.failed_step !== undefined &&
+        landing.failed_step !== 'repo_operations') ||
+      !landing.reason ||
+      resumeKindOf(landing) !== 'settlement' ||
+      !repo ||
+      !target_base ||
+      !landing.deploy_operation_id ||
+      !landing.head_sha ||
+      !/^[a-f0-9]{40}$/i.test(landing.head_sha) ||
+      landing.deploy_submitting ||
+      landing.deploy_skip_request_id ||
+      landing.deploy_wait?.state === 'succeeded'
+    ) {
+      return null;
+    }
+    const binding = {
+      repo,
+      bead_id,
+      attempt_id,
+      target_base,
+      merged_sha: landing.head_sha,
+      failure_id: landing.deploy_operation_id
+    };
+    const operations = queue.repo_operations || {};
+    const link = linkedQuickfixDeploy(operations, binding.failure_id, binding);
+    // A failed manual run supersedes the failure too, so the pointer alone
+    // proves no success. Without one the ordinary retry keeps its own exit.
+    if (!link) {
+      return null;
+    }
+    // A run a person asked for can fail anew. That is another failure with its
+    // own record, except that a retry of the recorded one keeps its refusals.
+    const same = prior?.failure_id === binding.failure_id;
+    if (
+      prior === null ||
+      (prior &&
+        (prior.bead_id !== bead_id ||
+          prior.attempt_id !== attempt_id ||
+          prior.repo !== repo ||
+          prior.target_base !== target_base ||
+          (same &&
+            (prior.state === 'adopted' ||
+              prior.merged_sha !== binding.merged_sha))))
+    ) {
+      return Promise.resolve({ ok: false, reason: 'coverage_record_invalid' });
+    }
+    const legacy = [...link.chain.values()].some(
+      (record) => typeof record.coverage_resumed?.[bead_id] === 'number'
+    );
+    const rejections =
+      prior && (same || retriesOf(operations, prior.failure_id, binding))
+        ? prior.rejections
+        : Number(legacy);
+    if (same && prior?.state === 'reserved') {
+      manual = prior.manual;
+    } else if (
+      (!manual && rejections >= 2) ||
+      // The same words arriving again at once are the click already answered.
+      (same &&
+        manual &&
+        prior?.manual === manual &&
+        prior.success_id === link.success_id &&
+        now() - (prior.rejected_at ?? 0) < COVERAGE_RESEND_MS)
+    ) {
+      return Promise.resolve({
+        ok: false,
+        reason: prior?.reason ?? 'coverage_limit'
+      });
+    }
+    if (
+      claimed.has(bead_id) ||
+      settling.has(attempt_id) ||
+      coverage_flights.has(flight) ||
+      coverageBlocked(workspace, queue, attempt)
+    ) {
+      return Promise.resolve({ ok: false, reason: 'other_operation' });
+    }
+    /** @type {import('./queue-store.js').QuickfixCoverage} */
+    const reservation = {
+      ...binding,
+      tip_id: link.tip_id,
+      success_id: link.success_id,
+      rejections,
+      ordinal: manual ? 1 : rejections + 1,
+      manual,
+      state: 'reserved'
+    };
+    const current = () => {
+      const latest = deps.store.snapshot(workspace);
+      const row = latest.attempts[attempt_id];
+      return (
+        !!row &&
+        row.status === 'failed' &&
+        row.quickfix_lane &&
+        row.repo === repo &&
+        row.target_base === target_base &&
+        row.bead_id === bead_id &&
+        row.session_id === attempt.session_id &&
+        row.interactive?.pane_id === attempt.interactive?.pane_id &&
+        row.transport === attempt.transport &&
+        row.cause === attempt.cause &&
+        isDeepStrictEqual(row.continuity, attempt.continuity) &&
+        row.hub_phase === attempt.hub_phase &&
+        isDeepStrictEqual(row.quickfix_landing, landing) &&
+        isDeepStrictEqual(row.quickfix_coverage, reservation) &&
+        isDeepStrictEqual(
+          link,
+          linkedQuickfixDeploy(
+            latest.repo_operations,
+            binding.failure_id,
+            binding
+          )
+        ) &&
+        !coverageBlocked(workspace, latest, row)
+      );
+    };
+    coverage_flights.add(flight);
+    claimed.add(bead_id);
+    const work = adoptCoverage(workspace, attempt, reservation, current)
+      .catch((error) => {
+        log('coverage result unavailable for %s: %o', attempt_id, error);
+        return {
+          ok: /** @type {const} */ (false),
+          reason: 'coverage_unconfirmed'
+        };
+      })
+      .finally(() => {
+        adoptions.delete(key);
+        coverage_flights.delete(flight);
+        claimed.delete(bead_id);
+        try {
+          if (
+            deps.store.snapshot(workspace).attempts[attempt_id]
+              ?.quickfix_coverage?.state === 'adopted'
+          ) {
+            observeQuickfixDeployWaits(workspace, attempt_id);
+          }
+        } catch (error) {
+          log(
+            'saved deployment observation unavailable for %s: %o',
+            attempt_id,
+            error
+          );
+        }
+      });
+    adoptions.set(key, work);
+    return work;
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {import('./queue-store.js').QuickfixCoverage} reservation
+   * @param {() => boolean} current
+   * @returns {Promise<CoverageResult>}
+   */
+  async function adoptCoverage(workspace, attempt, reservation, current) {
+    const { attempt_id, bead_id, failure_id, tip_id, success_id, manual } =
+      reservation;
+    const store = deps.store;
+    if (
+      !isDeepStrictEqual(attempt.quickfix_coverage, reservation) &&
+      !store.updateAttempt(workspace, {
+        attempt_id,
+        patch: { quickfix_coverage: reservation }
+      }).ok
+    ) {
+      return { ok: false, reason: 'coverage_not_reserved' };
+    }
+    if (!current()) {
+      return { ok: false, reason: 'coverage_target_changed' };
+    }
+    const evidence = await deps.quickfixLanding?.deploymentEvidence?.(
+      failure_id,
+      {
+        bead_id,
+        target_base: reservation.target_base,
+        merged_sha: reservation.merged_sha,
+        proven_only: true,
+        covering_operation_id: success_id
+      }
+    );
+    if (
+      evidence?.state !== 'succeeded' ||
+      evidence.operation_id !== success_id ||
+      evidence.covered_operation_id !== tip_id
+    ) {
+      return {
+        ok: false,
+        reason: evidence?.code ?? 'coverage_unconfirmed',
+        ...(evidence?.code === 'repo_operation_subject_not_contained'
+          ? { uncovered: /** @type {const} */ (true) }
+          : {})
+      };
+    }
+    if (!current()) {
+      return { ok: false, reason: 'coverage_target_changed' };
+    }
+    if (!(await coverageOwnerReady(workspace, attempt))) {
+      return { ok: false, reason: 'coverage_owner_unconfirmed' };
+    }
+    if (!current()) {
+      return { ok: false, reason: 'coverage_target_changed' };
+    }
+    // The write is local and synchronous. A lost response is never a
+    // refusal. Only a matching durable reservation can be tried again.
+    let result;
+    try {
+      result = store.adoptQuickfixCoverage(workspace, reservation);
+    } catch (err) {
+      log('coverage save response lost for %s: %o', attempt_id, err);
+    }
+    const saved = store.snapshot(workspace).attempts[attempt_id];
+    const adopted =
+      isDeepStrictEqual(saved?.quickfix_coverage, {
+        ...reservation,
+        state: 'adopted'
+      }) && adoptedWaitMatches(saved);
+    if (!adopted && (result?.ok !== false || result.conflict || !current())) {
+      return { ok: false, reason: 'coverage_unconfirmed' };
+    }
+    const reason = result?.reason || 'coverage_refused';
+    const rejections = reservation.rejections + Number(!manual);
+    if (!adopted) {
+      const rejected = store.updateAttempt(workspace, {
+        attempt_id,
+        patch: {
+          quickfix_coverage: {
+            ...reservation,
+            state: 'rejected',
+            rejections,
+            reason,
+            rejected_at: now()
+          }
+        }
+      });
+      if (!rejected.ok) {
+        return { ok: false, reason: 'coverage_unconfirmed' };
+      }
+    }
+    if (adopted || (!manual && rejections === 2)) {
+      try {
+        appendTimeline({
+          bead_id,
+          attempt_id,
+          kind: 'interactive_session',
+          seq: `coverage-${adopted ? 'adopted' : 'limit'}:${attempt_id}:${failure_id}`,
+          summary: adopted
+            ? '후속 배포 성공 확인 · 남은 착지 정리 대기'
+            : `배포 성공 채택 자동 시도 한도 도달 · ${reason}`
+        });
+      } catch (err) {
+        log('coverage history unavailable for %s: %o', attempt_id, err);
+      }
+    }
+    notifyChanged(workspace);
+    return adopted ? { ok: true, attempt_id } : { ok: false, reason };
+  }
+
+  /** @param {string} workspace */
   function reconcileCoverageResumes(workspace) {
     const q = deps.store.snapshot(workspace);
     const operations = q.repo_operations || {};
-    /** @type {Array<{ bead_id: string, operation_id: string, claim: boolean, run: () => Promise<any> }>} */
+    /** @type {Array<{ bead_id: string, operation_id: string, run: () => Promise<any> }>} */
     const due = [];
-    /** @type {Map<string, [string, any]>} */
-    const latest = new Map();
-    for (const [attempt_id, attempt] of Object.entries(q.attempts || {})) {
-      if (isImplementationSource(attempt)) {
-        latest.set(attempt.bead_id, [attempt_id, attempt]);
-      }
-    }
-    for (const [bead_id, [attempt_id, attempt]] of latest) {
-      const landing = attempt.quickfix_landing;
+    for (const attempt of latestImplementationSources(q.attempts).values()) {
       if (
-        attempt.status !== 'failed' ||
-        attempt.quickfix_lane !== true ||
-        landing?.cursor !== 'repo_operations' ||
-        typeof landing.reason !== 'string' ||
-        landing.reason.length === 0 ||
-        resumeKindOf(landing) !== 'settlement' ||
-        typeof landing.deploy_operation_id !== 'string' ||
-        settling.has(attempt_id)
+        attempt.quickfix_lane &&
+        (attempt.status === 'failed' ||
+          (isQuickfixDeployWait(attempt) &&
+            attempt.quickfix_coverage?.state === 'adopted'))
       ) {
-        continue;
-      }
-      const tip = coveredDeployTip(
-        operations,
-        landing.deploy_operation_id,
-        bead_id
-      );
-      if (tip !== null) {
-        due.push({
-          bead_id,
-          operation_id: tip,
-          claim: true,
-          run: () => resume(workspace, attempt_id, { coverage_resume: true })
-        });
+        try {
+          void coveredQuickfix(workspace, attempt.attempt_id, null);
+        } catch (err) {
+          log('coverage check unavailable for %s: %o', attempt.attempt_id, err);
+        }
       }
     }
     for (const [bead_id, failure] of Object.entries(q.cleanup_failed || {})) {
@@ -19799,13 +20274,12 @@ export function createScheduler(deps) {
         due.push({
           bead_id,
           operation_id: recorded,
-          claim: false,
           run: async () =>
             exits.resumeCoveredCleanup?.(workspace, bead_id, recorded)
         });
       }
     }
-    for (const { bead_id, operation_id, claim, run } of due) {
+    for (const { bead_id, operation_id, run } of due) {
       const flight = `${workspace}:${bead_id}`;
       if (
         coverage_flights.has(flight) ||
@@ -19819,10 +20293,7 @@ export function createScheduler(deps) {
         deployInFlightFor(operations, bead_id) ||
         Object.values(q.attempts || {}).some(
           (row) => row.bead_id === bead_id && row.status === 'running'
-        ) ||
-        (claim &&
-          !deps.store.claimCoverageResume?.(workspace, operation_id, bead_id)
-            ?.ok)
+        )
       ) {
         continue;
       }
@@ -32702,9 +33173,11 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {string} bead_id
+   * @param {string} [covered_id] - Keep the original failure's ownership
+   * check while the same attempt is waiting for its cleanup.
    * @returns {Promise<'session_owned'|'session_owner_unobservable'|null>}
    */
-  async function sessionOwnerRefusal(workspace, bead_id) {
+  async function sessionOwnerRefusal(workspace, bead_id, covered_id) {
     /** @type {any} */
     let q;
     try {
@@ -32713,7 +33186,11 @@ export function createScheduler(deps) {
       log('session owner read failed for %s: %o', bead_id, err);
       return 'session_owner_unobservable';
     }
-    const attempts = q.attempts || {};
+    const covered = covered_id && q.attempts?.[covered_id];
+    const attempts =
+      covered_id && isQuickfixDeployWait(covered) && adoptedWaitMatches(covered)
+        ? { ...q.attempts, [covered_id]: { ...covered, status: 'failed' } }
+        : q.attempts || {};
     const conflict = Object.values(attempts).find(
       (/** @type {any} */ a) =>
         a.bead_id === bead_id &&
@@ -36417,7 +36894,7 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {string} attempt_id - The prior (paused/failed/orphaned) attempt.
-   * @param {{ technical_recovery?: { at:number, target:string }, continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, prerequisite_retry?: PrerequisiteRetry, before_registration_retry?: () => Promise<boolean>, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, preferred_agy?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', resumed_by_hand?: boolean, auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation, hub_account_handoff?: boolean, hub_account_refusal?: boolean, relaunch_child_id?: string, force?: boolean, force_request?: string, agy_review?: { review: AgyReviewRecovery, generation: number }, stop_id?: string, grant?: string, closed_wait?: { grant: import('./worker-session.js').ResumeGrant|null, refusal: () => string|null } }} [continuation]
+   * @param {{ technical_recovery?: { at:number, target:string }, continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, prerequisite_retry?: PrerequisiteRetry, before_registration_retry?: () => Promise<boolean>, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, preferred_agy?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', resumed_by_hand?: boolean, auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation, hub_account_handoff?: boolean, hub_account_refusal?: boolean, relaunch_child_id?: string, force?: boolean, force_request?: string, agy_review?: { review: AgyReviewRecovery, generation: number }, stop_id?: string, grant?: string, closed_wait?: { grant: import('./worker-session.js').ResumeGrant|null, refusal: () => string|null } }} [continuation]
    * `closed_wait` is a person's resume of a closed wait, set by
    * {@link resumeClosedWait}: it continues the original conversation or
    * nothing, and `refusal` judges the stop again right before the child is
@@ -36434,10 +36911,7 @@ export function createScheduler(deps) {
    * line (UI-19sj §3.5): it is no click, but it reruns the failed landing
    * deploy step on that landing's own bound commit, so a settlement resume
    * gets the job-retry authority exactly as a fix wait's rerun does.
-   * `coverage_resume` marks the Worker's own resume of a landing whose failed
-   * deploy a later success covered (UI-8ufc): it only passes a standing fix
-   * wait and carries no job-retry authority, so the settlement adopts that
-   * success instead of starting a new deploy run.
+   * A covered deployment enters its saved wait independently of resume.
    * @returns {Promise<{ ok: boolean, pending?: true|'slot_wait'|'delivery', reason?: string, attempt_id?: string, continuation_mismatch?: any, route_change?: { prior_lane: string, current_route: string|null }, fallback?: string|null }>}
    */
   async function resumeAttempt(workspace, attempt_id, continuation = {}) {
@@ -36593,8 +37067,7 @@ export function createScheduler(deps) {
       q.fix_waits[prior.bead_id]?.state === 'waiting' &&
       !conditionWaitTipFor(q.repo_operations, prior.bead_id, conditionWait()) &&
       continuation.job_retry_authorized !== true &&
-      !continuation.conversation_return &&
-      continuation.coverage_resume !== true
+      !continuation.conversation_return
     ) {
       return { ok: false, reason: 'fix_wait' };
     }
@@ -38232,6 +38705,28 @@ export function createScheduler(deps) {
       }
     }
     const original = deps.store.snapshot(workspace).attempts?.[attempt_id];
+    if (
+      continuation.job_retry_authorized &&
+      !continuation.instructions &&
+      !continuation.decision_token &&
+      !continuation.grant &&
+      !continuation.stop_id &&
+      !continuation.exec_override &&
+      !continuation.conversation_return &&
+      !continuation.hub_account_handoff &&
+      !continuation.auto_proceed_retry &&
+      !continuation.self_repair_retry &&
+      !continuation.retry &&
+      (!continuation.continuation || continuation.continuation === 'auto')
+    ) {
+      const covered = coveredQuickfix(workspace, attempt_id, 'cleanup');
+      if (covered) {
+        const result = await covered;
+        if (result.ok || !result.uncovered) {
+          return result;
+        }
+      }
+    }
     if (
       liveSession &&
       original?.continuity &&
@@ -48322,6 +48817,19 @@ export function createScheduler(deps) {
   async function forceResume(workspace, attempt_id, force_request, stop_id) {
     const queue = deps.store.snapshot(workspace);
     const attempt = queue.attempts?.[attempt_id];
+    if (!stop_id) {
+      const covered = coveredQuickfix(
+        workspace,
+        attempt_id,
+        queue.force_requests?.[force_request ?? '']?.digest ?? 'force'
+      );
+      if (covered) {
+        const result = await covered;
+        if (result.ok || !result.uncovered) {
+          return result;
+        }
+      }
+    }
     if (windowHeld(attempt)) {
       return { ok: false, reason: 'other_operation' };
     }
@@ -48570,6 +49078,7 @@ export function createScheduler(deps) {
     forceEnd,
     forceStart,
     forceResume,
+    coveredQuickfix,
     provenIdentityOf,
     stopReviewSessionProcess,
     pause,
