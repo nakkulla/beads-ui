@@ -11402,7 +11402,7 @@ export function createScheduler(deps) {
    *   pr_url?: string|null, awaiting_user?: string|null,
    *   tier_hint?: 'waiting', head_oid?: string,
    *   condition_wait?: boolean, needs_human?: boolean, told_later?: boolean,
-   *   ended_by_pane_closure?: boolean, quickfix_landing?: boolean, incident?: string }} [options]
+   *   ended_by_pane_closure?: boolean, quickfix_landing?: boolean, skip_revert?: boolean, incident?: string }} [options]
    * `verdict`/`bead_status`/`pr_url`/`awaiting_user` are the classifier's
    * inputs (§3.1): without them a successful-but-undelivered ending cannot be
    * told apart from a park, so only the paths that HAVE them pass them.
@@ -11676,23 +11676,23 @@ export function createScheduler(deps) {
       }
     );
 
-    try {
-      await revertWorkflowMode(
+    if (!options.skip_revert) {
+      try {
+        await revertWorkflowMode(
+          bead_id,
+          prior,
+          workflowModeSourcePriorOf(workspace, attempt_id)
+        );
+      } catch (err) {
+        // The durable outcome must survive a failed metadata restore.
+        log('workflow_mode revert failed for %s: %o', bead_id, err);
+      }
+      await revertExecStamps(
         bead_id,
-        prior,
-        workflowModeSourcePriorOf(workspace, attempt_id)
+        execStampedKeysOf(workspace, attempt_id),
+        execRestoreValuesOf(workspace, attempt_id)
       );
-    } catch (err) {
-      // Best-effort on the termination path: the durable record above already
-      // carries the outcome, so a bd-down revert must not escape onSessionDone.
-      log('workflow_mode revert failed for %s: %o', bead_id, err);
     }
-    // Revert any exec-setting stamps this attempt wrote (best-effort).
-    await revertExecStamps(
-      bead_id,
-      execStampedKeysOf(workspace, attempt_id),
-      execRestoreValuesOf(workspace, attempt_id)
-    );
     if (options.moot !== true) {
       // The cross-lane arm is cleared for THIS row in THIS workspace only
       // (UI-jaua §5.5): the settled spot must not re-dispatch, the lane's other
@@ -14030,7 +14030,13 @@ export function createScheduler(deps) {
     repo_known,
     options = {}
   ) {
-    if (!options.observe_current) {
+    // An ended attempt already restored its settings. A later failure must
+    // not replace values written by the next owner.
+    const failure_options = {
+      quickfix_landing: true,
+      skip_revert: !!options.ended_attempt
+    };
+    if (!options.observe_current && !options.ended_attempt) {
       try {
         await revertWorkflowMode(
           bead_id,
@@ -14071,7 +14077,7 @@ export function createScheduler(deps) {
           prior,
           'workflow_mode_revert_failed',
           { reason: errorDetail(err) },
-          { quickfix_landing: true }
+          failure_options
         );
         notifyChanged(workspace);
         await tick(workspace);
@@ -14092,7 +14098,7 @@ export function createScheduler(deps) {
         prior,
         'quickfix_landing_failed:repo_unknown',
         undefined,
-        { quickfix_landing: true }
+        failure_options
       );
       notifyChanged(workspace);
       await tick(workspace);
@@ -14113,7 +14119,7 @@ export function createScheduler(deps) {
         prior,
         'quickfix_landing_unavailable',
         undefined,
-        { quickfix_landing: true }
+        failure_options
       );
       notifyChanged(workspace);
       await tick(workspace);
@@ -14156,7 +14162,7 @@ export function createScheduler(deps) {
         prior,
         'quickfix_landing_failed:threw',
         undefined,
-        { quickfix_landing: true }
+        failure_options
       );
       notifyChanged(workspace);
       await tick(workspace);
@@ -14207,7 +14213,7 @@ export function createScheduler(deps) {
       `quickfix_landing_failed:${reason}`,
       result.detail,
       {
-        quickfix_landing: true,
+        ...failure_options,
         ...(condition_wait === 'wait'
           ? { condition_wait: true }
           : landing_deploy
@@ -15963,7 +15969,7 @@ export function createScheduler(deps) {
         if (
           attempt.status === 'retry_wait' &&
           attempt.late_delivery?.state === 'adopted' &&
-          !hasRestoredWindow(workspace, attempt)
+          !attempt.restored_window
         ) {
           await lateDelivery(workspace, attempt);
         }
@@ -27235,6 +27241,7 @@ export function createScheduler(deps) {
       };
       if (
         record?.state === next.state &&
+        record.notified === next.notified &&
         record.reason === reason &&
         record.target === target &&
         record.head === next.head &&
@@ -27255,7 +27262,10 @@ export function createScheduler(deps) {
       record = next;
       delivery_wakes.delete(key);
       notifyChanged(workspace);
-      if (announce) {
+      if (
+        announce &&
+        result.queue.attempts[attempt_id]?.late_delivery?.notified
+      ) {
         notifyLifecycle('resultUnconfirmed', {
           bead_id,
           delivery_reason: reason
@@ -27263,12 +27273,50 @@ export function createScheduler(deps) {
       }
       return true;
     };
+    /** @param {'busy'|'session_owner_unobservable'} reason */
+    const announceHold = (reason) => {
+      if (reason === 'session_owner_unobservable') {
+        if (record?.state === 'adopted') {
+          save(reason, true);
+          return;
+        }
+        if (rung?.deferred_reason !== reason) {
+          return;
+        }
+      }
+      if (
+        !unchanged() ||
+        !current() ||
+        attempt.status !== 'retry_wait' ||
+        attempt.result_unconfirmed_notified ||
+        record?.notified ||
+        attempt.restored_window_reason
+      ) {
+        return;
+      }
+      const held = deps.store.updateAttempt(workspace, {
+        attempt_id,
+        patch: { result_unconfirmed_notified: true }
+      });
+      if (
+        held.ok &&
+        held.queue.attempts[attempt_id]?.result_unconfirmed_notified
+      ) {
+        notifyLifecycle('resultUnconfirmed', {
+          bead_id,
+          delivery_reason: reason
+        });
+      }
+    };
     const ready = async () => {
       if (!current()) {
         return false;
       }
       hold = await sessionOwnerRefusal(workspace, bead_id, attempt_id);
       if (hold) {
+        if (hold === 'session_owner_unobservable') {
+          announceHold(hold);
+        }
         return false;
       }
       const window = await deliveryWindow(workspace, attempt).catch(
@@ -27276,6 +27324,7 @@ export function createScheduler(deps) {
       );
       if (window === 'busy' || window === 'question') {
         hold = window === 'question' ? 'awaiting_user' : 'prior_window_active';
+        announceHold('busy');
         return false;
       }
       keep = window === 'keep';
@@ -27323,30 +27372,7 @@ export function createScheduler(deps) {
     };
     settling.add(attempt_id);
     try {
-      if (issueHeld(md)) {
-        return true;
-      }
-      if (!(await ready())) {
-        if (
-          (hold === 'prior_window_active' || hold === 'awaiting_user') &&
-          unchanged() &&
-          current() &&
-          attempt.status === 'retry_wait' &&
-          !attempt.result_unconfirmed_notified &&
-          !record?.notified &&
-          !attempt.restored_window_reason
-        ) {
-          const held = deps.store.updateAttempt(workspace, {
-            attempt_id,
-            patch: { result_unconfirmed_notified: true }
-          });
-          if (held.ok) {
-            notifyLifecycle('resultUnconfirmed', {
-              bead_id,
-              delivery_reason: 'busy'
-            });
-          }
-        }
+      if (issueHeld(md) || !(await ready())) {
         return true;
       }
       const snap = await deps.bd.snapshotBead(bead_id).catch(() => null);

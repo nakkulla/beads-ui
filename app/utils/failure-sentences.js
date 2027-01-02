@@ -22,6 +22,9 @@ export function isRunnerMismatchFailure(attempt) {
   );
 }
 
+const OWNER_UNOBSERVABLE =
+  '대화의 담당을 확인할 수 없습니다. 원래 대화와 이슈의 담당자를 확인해 주세요.';
+
 /** @type {Readonly<Record<string,string>>} */
 export const RETRY_DEFERRALS = Object.freeze({
   provider_gate: '공급자 보류가 풀리면 재시도합니다.',
@@ -33,7 +36,7 @@ export const RETRY_DEFERRALS = Object.freeze({
   'not_ready:in_progress': '진행 중인 작업을 다시 확인합니다.',
   bd_snapshot_failed: '이슈를 읽지 못해 다시 확인합니다.',
   session_owned: '다른 대화에서 작업 중입니다.',
-  session_owner_unobservable: '대화의 담당을 확인할 수 없습니다.',
+  session_owner_unobservable: OWNER_UNOBSERVABLE,
   bead_running: '진행 중인 실행이 끝나기를 기다립니다.',
   slots_full: '실행 자리가 나기를 기다립니다.',
   serial_lane_occupied: '직렬 레인의 실행이 끝나기를 기다립니다.',
@@ -59,6 +62,7 @@ export const DELIVERY_REASONS = Object.freeze({
   history_mismatch:
     '변경 이력이 이어지지 않습니다. 시작 기준과 판본 순서를 확인해 주세요.',
   session_mismatch: '원래 대화의 결과인지 확인해 주세요.',
+  session_owner_unobservable: OWNER_UNOBSERVABLE,
   push_unknown: '푸시 기록을 읽지 못했습니다. 기록 상태를 확인해 주세요.',
   push_mismatch: '푸시 대상이나 커밋이 다릅니다. 마지막 푸시를 확인해 주세요.',
   target_mismatch:

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { RETRY_DEFERRALS } from '../../app/utils/failure-sentences.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import { createChannelNotices } from './channel-notices.js';
@@ -713,6 +714,17 @@ describe('worker/notify argv assembly', () => {
 
     expect(messageOf(spawn.last())).toContain('기준 브랜치');
     expect(messageOf(spawn.last())).not.toContain('5분');
+  });
+
+  test('late delivery shares the owner check instruction with the retry card', async () => {
+    const spawn = makeFakeSpawn();
+    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+    const delivery_reason = 'session_owner_unobservable';
+
+    await notifier.resultUnconfirmed({ bead_id: 'UI-1', delivery_reason });
+
+    expect(messageOf(spawn.last())).toContain(RETRY_DEFERRALS[delivery_reason]);
+    expect(messageOf(spawn.last())).not.toContain(delivery_reason);
   });
 
   test('sends the unconfirmed result to the Worker notification channel', async () => {

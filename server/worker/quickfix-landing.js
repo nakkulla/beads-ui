@@ -2675,6 +2675,7 @@ export function createQuickfixLanding(deps) {
           bead_id,
           target_base,
           strict: true,
+          late_sha: sha,
           initial_delivery: initial,
           started_at: attempt.started_at,
           expected_target: pins.foreign
@@ -2756,7 +2757,7 @@ export function createQuickfixLanding(deps) {
    * Check the actual remote without moving a ref or releasing the claim.
    * A pre-push hook alone also records pushes the remote subsequently rejected.
    *
-   * @param {{ attempt_id: string, bead_id: string, target_base: string, strict?: boolean } & import('./hub-delivery.js').DeliveryContext} input
+   * @param {{ attempt_id: string, bead_id: string, target_base: string, strict?: boolean, late_sha?: string } & import('./hub-delivery.js').DeliveryContext} input
    */
   async function observeDelivery(input) {
     const pins = await readForeignLanding(input.bead_id);
@@ -2781,8 +2782,28 @@ export function createQuickfixLanding(deps) {
     }
     const sha = receipt.sha.toLowerCase();
     if (pins.foreign) {
-      if ((await deps.bd.readStatus(input.bead_id)) !== 'resolved') {
-        return null;
+      const status = await deps.bd.readStatus(input.bead_id);
+      if (status !== 'resolved') {
+        if (status !== 'closed' || input.late_sha !== sha) {
+          return null;
+        }
+        // The attempt passed into settlement predates closeBead. Only the
+        // durable step of this adoption can authorize its final readback.
+        const snapshot = /** @type {{attempts:Record<string,Attempt>}} */ (
+          deps.store.snapshot(workspace)
+        );
+        const live = snapshot.attempts[input.attempt_id];
+        if (
+          live?.attempt_id !== input.attempt_id ||
+          live.bead_id !== input.bead_id ||
+          live.late_delivery?.state !== 'adopted' ||
+          live.late_delivery.kind !== 'push' ||
+          live.late_delivery.target !== sha ||
+          live.quickfix_landing?.cursor !== 'parent_close' ||
+          live.quickfix_landing.head_sha !== sha
+        ) {
+          return null;
+        }
       }
       const published = await foreignPublication({
         gitRun: deps.gitRun,
