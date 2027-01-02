@@ -10159,7 +10159,7 @@ export async function handleWorkerAttemptResume(ws, req) {
     );
     return;
   }
-  /** @type {{ ok: boolean, pending?: unknown, reason?: string, attempt_id?: string, continuation_mismatch?: any, route_change?: { prior_lane: string, current_route: string|null }, fallback?: string|null }} */
+  /** @type {{ ok: boolean, pending?: unknown, reason?: string, answered?: true, attempt_id?: string, continuation_mismatch?: any, route_change?: { prior_lane: string, current_route: string|null }, fallback?: string|null }} */
   let result = { ok: false, reason: 'no_attachment' };
   if (
     p.hub_account_handoff !== undefined &&
@@ -10225,6 +10225,8 @@ export async function handleWorkerAttemptResume(ws, req) {
     p.stop_id === undefined &&
     p.restart !== true &&
     p.hub_account_handoff === undefined &&
+    // This click already tried to adopt a covering deployment (UI-eefg).
+    !result.answered &&
     // A person's reopened conversation still runs this session. Going on would
     // put a second process on it, so the click is told to use or close it.
     !(

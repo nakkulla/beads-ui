@@ -2315,7 +2315,7 @@ function unsettledAnswerAt(record) {
  *   resumeExternalWait: (workspace: string, wait_id: string, options: { mode: 'fork'|'fresh'|'session', automatic?: boolean, refused?: 'resume_reserved' }) => Promise<{ ok: true, attempt_id: string }|import('./external-wait/session-resume.js').SessionResumeResult|{ ok: false, reason: string }>,
  *   settleExternalWaitReservations: (workspace: string) => Promise<void>,
  *   inspectExternalWaitOwner: (workspace: string, wait_id: string, input: { bead_id: string, version: number, action: 'recheck'|'focus' }) => Promise<{ ok: boolean, reason: string, focus_error?: string|null }>,
- *   resume: (workspace: string, attempt_id: string, continuation?: { continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', resumed_by_hand?: boolean, auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, stop_id?: string, grant?: string, self_repair_retry?: boolean, auto_proceed_retry?: boolean, hub_account_handoff?: boolean }) => Promise<{ ok: boolean, pending?: true|'slot_wait'|'delivery', reason?: string, attempt_id?: string, continuation_mismatch?: any, fallback?: string|null }>,
+ *   resume: (workspace: string, attempt_id: string, continuation?: { continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', resumed_by_hand?: boolean, auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, stop_id?: string, grant?: string, self_repair_retry?: boolean, auto_proceed_retry?: boolean, hub_account_handoff?: boolean }) => Promise<{ ok: boolean, pending?: true|'slot_wait'|'delivery', reason?: string, answered?: true, attempt_id?: string, continuation_mismatch?: any, fallback?: string|null }>,
  *   consumeProviderAutoResume: (workspace: string) => Promise<ProviderAutoResumeOutcome>,
  *   reevaluateProviderSwitches: (workspace: string, catalog_accounts?: import('./account-catalog.js').Account[]) => Promise<void>,
  *   livePreemptPass: (workspace: string) => Promise<void>,
@@ -2340,7 +2340,7 @@ function unsettledAnswerAt(record) {
  *   pollVerification: (workspace:string) => Promise<void>,
  *   onConditionRecheck: (listener: (workspace: string) => Promise<unknown>) => () => void,
  *   observeQuickfixDeployWaits: (workspace: string) => void,
- *   coveredQuickfix: (workspace: string, attempt_id: string, manual: string) => Promise<{ok:true,attempt_id:string,already?:true}|{ok:false,reason:string,uncovered?:true}>|null,
+ *   coveredQuickfix: (workspace: string, attempt_id: string, manual: string) => Promise<{ok:true,attempt_id:string,already?:true}|{ok:false,reason:string,uncovered?:true,answered?:true}>|null,
  *   reconcileInteractiveSessions: (workspace: string) => Promise<void>,
  *   observeCodexRejection: (workspace:string,attempt_id:string)=>Promise<void>,
  *   conversationHandoff: (workspace: string, input: { bead_id: string, attempt_id: string|null }) => Promise<{ ok: boolean, reason: string|null, pending?: boolean }>,
@@ -16148,7 +16148,11 @@ export function createScheduler(deps) {
         continue;
       }
       const { bead_id } = candidate;
-      const coverage = candidate.quickfix_coverage;
+      // Only the wait an adoption saved is bound to it. An unused record of an
+      // earlier failure never holds the wait of a later ordinary deployment.
+      const coverage = adoptedWaitMatches(candidate)
+        ? candidate.quickfix_coverage
+        : undefined;
       const observe_current = () => {
         const queue = deps.store.snapshot(workspace);
         const attempt = queue.attempts[attempt_id];
@@ -19898,8 +19902,10 @@ export function createScheduler(deps) {
   /**
    * `uncovered` is a read answer, never a guess: the linked success does not
    * contain this commit, so the failure stands without a success to adopt.
+   * `answered` marks a refusal of an adoption that was tried. The same click
+   * must not try it a second time by another way in.
    *
-   * @typedef {{ok:true,attempt_id:string,already?:true}|{ok:false,reason:string,uncovered?:true}} CoverageResult
+   * @typedef {{ok:true,attempt_id:string,already?:true}|{ok:false,reason:string,uncovered?:true,answered?:true}} CoverageResult
    */
   /** @type {Map<string, Promise<CoverageResult>>} */
   const adoptions = new Map();
@@ -19955,15 +19961,9 @@ export function createScheduler(deps) {
       return underway;
     }
     if (
-      prior?.state === 'adopted' &&
+      adoptedWaitMatches(attempt) &&
       (isQuickfixDeployWait(attempt) || attempt.status === 'done')
     ) {
-      if (!adoptedWaitMatches(attempt)) {
-        return Promise.resolve({
-          ok: false,
-          reason: 'coverage_record_invalid'
-        });
-      }
       if (isQuickfixDeployWait(attempt)) {
         observeQuickfixDeployWaits(workspace, attempt_id);
       }
@@ -20025,20 +20025,23 @@ export function createScheduler(deps) {
       prior && (same || retriesOf(operations, prior.failure_id, binding))
         ? prior.rejections
         : Number(legacy);
-    if (same && prior?.state === 'reserved') {
-      manual = prior.manual;
-    } else if (
+    // A standing reservation was never applied, so its next reader takes it over
+    // under its own name. A check never borrows a person's authority past its
+    // limit, and a person's refusal never lands on the automatic count.
+    if (
       (!manual && rejections >= 2) ||
       // The same words arriving again at once are the click already answered.
       (same &&
         manual &&
-        prior?.manual === manual &&
+        prior?.state === 'rejected' &&
+        prior.manual === manual &&
         prior.success_id === link.success_id &&
         now() - (prior.rejected_at ?? 0) < COVERAGE_RESEND_MS)
     ) {
       return Promise.resolve({
         ok: false,
-        reason: prior?.reason ?? 'coverage_limit'
+        reason: prior?.reason ?? 'coverage_limit',
+        answered: true
       });
     }
     if (
@@ -20098,6 +20101,11 @@ export function createScheduler(deps) {
           reason: 'coverage_unconfirmed'
         };
       })
+      .then((/** @type {CoverageResult} */ result) =>
+        result.ok || result.uncovered
+          ? result
+          : { ...result, answered: /** @type {const} */ (true) }
+      )
       .finally(() => {
         adoptions.delete(key);
         coverage_flights.delete(flight);

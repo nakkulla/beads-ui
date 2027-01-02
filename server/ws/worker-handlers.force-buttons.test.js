@@ -1233,6 +1233,43 @@ describe('배포를 지목하지 않은 [정리 재시도]', () => {
   });
 });
 
+test('answers a refused deployment adoption without trying it again by force', async () => {
+  const forceResume = vi.fn(async () => ({ ok: true }));
+  const store = workspace(
+    {
+      attempts: {
+        'a-1': attempt({
+          attempt_id: 'a-1',
+          status: 'failed',
+          finished_at: 200
+        })
+      }
+    },
+    {
+      scheduler: {
+        resume: async () => ({
+          ok: false,
+          reason: 'coverage_unconfirmed',
+          answered: true
+        }),
+        forceResume
+      }
+    }
+  );
+
+  const reply = await press(
+    'worker-attempt-resume',
+    handlers.handleWorkerAttemptResume,
+    { attempt_id: 'a-1', expected_revision: store.snapshot(WS).revision }
+  );
+
+  expect(reply).toMatchObject({
+    resumed: false,
+    reason: 'coverage_unconfirmed'
+  });
+  expect(forceResume).not.toHaveBeenCalled();
+});
+
 describe('[Worker에 작업 재개 요청] beside a reopened conversation', () => {
   test('leaves the session to the open window instead of forcing a second run', async () => {
     const forceResume = vi.fn(async () => ({ ok: true }));
