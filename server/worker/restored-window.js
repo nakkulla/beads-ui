@@ -125,7 +125,7 @@ export function hasRestoredWindow(workspace, attempt) {
  *   legacyGone:(pane:string,owner:any)=>Promise<boolean>,
  *   changed:()=>void,notify:(pane:string,reason?:string)=>void,
  *   authority:(q:Queue)=>Authority|null,verify:()=>Promise<boolean>,
- *   workspace:string,attempt:Attempt,rows?:PaneRow[]|null,automatic:boolean}} input
+ *   workspace:string,attempt:Attempt,rows?:PaneRow[]|null,basis?:Basis}} input
  */
 export async function checkRestoredWindow(input) {
   const { store, workspace, attempt, hub, now, authority } = input;
@@ -201,6 +201,15 @@ export async function checkRestoredWindow(input) {
     return true;
   }
 
+  /** @param {any} [record] */
+  function clearGrace(record = privateRecord(notice_file)) {
+    if (record?.since !== undefined) {
+      delete record.since;
+      delete record.transient;
+      writeHubRecord(dir, NOTICES, record);
+    }
+  }
+
   /**
    * Persist before announcing. A status query or a restart can revisit this
    * attempt after it has been transferred out of the live queue.
@@ -217,16 +226,16 @@ export async function checkRestoredWindow(input) {
       'reconcile_request'
     ].includes(reason);
     if (transient) {
-      if (record.since === undefined) {
+      if (record.since === undefined || record.transient !== reason) {
+        record.transient = reason;
         record.since = now();
         writeHubRecord(dir, NOTICES, record);
       }
       if (now() - record.since < input.grace) {
         return project('unconfirmed');
       }
-    } else if (record.since !== undefined) {
-      delete record.since;
-      writeHubRecord(dir, NOTICES, record);
+    } else {
+      clearGrace(record);
     }
     if (!record.notified.includes(reason)) {
       record.notified.push(reason);
@@ -287,26 +296,32 @@ export async function checkRestoredWindow(input) {
     ) {
       return hold('awaiting_exit');
     }
-    const q = snapshot();
+    clearGrace();
     if (
-      input.automatic &&
-      !q.auto_advance &&
-      (attempt.status === 'retry_wait' ||
-        q.attempt_failure_resumes[bead_id]?.reservation?.failed_attempt_id ===
-          attempt_id)
+      (input.basis === 'retry' || input.basis === 'failure_resume') &&
+      !snapshot().auto_advance
     ) {
       return project('unconfirmed');
-    }
-    const record = privateRecord(notice_file);
-    if (record?.since !== undefined) {
-      delete record.since;
-      writeHubRecord(dir, NOTICES, record);
     }
     if (!project(undefined)) {
       fs.rmSync(index, { force: true });
       return false;
     }
     return true;
+  }
+  /** @param {any} result */
+  async function refused(result) {
+    if (result.state === 'absent') {
+      // A person can close the pane after inspection. Confirm the current
+      // conversation and process before releasing that person's window wait.
+      const inspected = await hub?.('worker-restored inspect', body);
+      if (!valid(inspected) || inspected.state !== 'absent') {
+        return hold(inspected?.reason || 'awaiting_exit');
+      }
+      return absent();
+    }
+    const reason = result.state_reason || result.reason;
+    return hold(restoredWindowReason(reason) === reason ? reason : 'refused');
   }
   try {
     const info = fs.lstatSync(dir);
@@ -358,7 +373,7 @@ export async function checkRestoredWindow(input) {
     ) {
       return hold('unreadable');
     }
-    if (prior && input.automatic && !current(prior)) {
+    if (prior && input.basis && !current(prior)) {
       cancel(prior);
     }
     if (!hub || !(await supportsRestoredWindow(hub, runner))) {
@@ -396,27 +411,17 @@ export async function checkRestoredWindow(input) {
           status?.state === 'blocked' ? status.state_reason : 'awaiting_exit'
         );
       }
-      if (
-        status.state === 'absent' &&
-        (status.outcome === 'refused' || status.attempted)
-      ) {
-        if (status.outcome === 'refused') {
-          const inspected = await hub('worker-restored inspect', body);
-          if (!valid(inspected) || inspected.state !== 'absent') {
-            return hold(inspected?.reason || 'awaiting_exit');
-          }
-        }
-        return absent();
+      if (status.outcome === 'completed') {
+        return status.state === 'absent' && status.attempted
+          ? absent()
+          : hold(status.state_reason || 'awaiting_exit');
       }
       if (
-        status.outcome !== 'refused' ||
+        status.state === 'absent' ||
         status.attempted ||
         ['already_attempted', 'reconcile_request'].includes(status.reason)
       ) {
-        return hold(
-          status.state_reason ||
-            (status.outcome === 'refused' ? 'refused' : 'awaiting_exit')
-        );
+        return refused(status);
       }
     }
     if (!rows) {
@@ -461,8 +466,9 @@ export async function checkRestoredWindow(input) {
         live && live.length > 1 ? 'multiple_windows' : 'session_changed'
       );
     }
+    clearGrace();
     if (
-      !input.automatic ||
+      !input.basis ||
       !decision ||
       !current(decision) ||
       !(await input.verify()) ||
@@ -515,7 +521,7 @@ export async function checkRestoredWindow(input) {
           return absent();
         }
         if (result.outcome === 'refused') {
-          return hold(result.state_reason || 'refused');
+          return refused(result);
         }
       }
       return hold('awaiting_exit');

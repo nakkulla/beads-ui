@@ -66922,6 +66922,227 @@ console.log(JSON.stringify(record));
       };
     }
 
+    describe('restored retry authority', () => {
+      /** @param {Awaited<ReturnType<typeof rebootedWindow>>} env */
+      function freshRetry(env) {
+        env.store.updateAttempt(WS, {
+          attempt_id: env.attempt_id,
+          patch: {
+            cause: 'gh_observation_failed',
+            head_oid: null,
+            continuation_choice: null
+          }
+        });
+      }
+
+      /** @param {Awaited<ReturnType<typeof rebootedWindow>>} env
+       * @param {string} status
+       */
+      function unavailable(env, status) {
+        env.bd.statuses.S1 = status;
+        const snapshot = env.bd.snapshotBead;
+        env.bd.snapshotBead = async (id) => ({
+          ...(await snapshot(id)),
+          status,
+          ready: false,
+          blocked: true
+        });
+      }
+
+      test.each(['resume', 'dispatch'])(
+        'honors only a clicked %s retry with automatic progress off',
+        async (route) => {
+          const env = await rebootedWindow();
+          if (route === 'dispatch') {
+            freshRetry(env);
+          }
+          env.store.setAutoAdvance(WS, false);
+          env.ended();
+
+          const result = await env.scheduler.retryNow(WS, 'S1');
+
+          expect(result.ok).toBe(true);
+          expect(env.launcher.launch).toHaveBeenCalledTimes(2);
+          expect(env.closes).toEqual([]);
+          expect(env.store.snapshot(WS).auto_advance).toBe(false);
+          expect(env.store.snapshot(WS).lineages).toMatchObject([
+            { attempts: 1, next_at: null }
+          ]);
+        }
+      );
+
+      test('leaves even an overdue pane untouched when retry is clicked', async () => {
+        const env = await rebootedWindow();
+        env.due();
+        const { lineages } = env.store.snapshot(WS);
+
+        const result = await env.scheduler.retryNow(WS, 'S1');
+
+        expect(result).toMatchObject({
+          ok: false,
+          reason: 'prior_window_active'
+        });
+        expect(env.closes).toEqual([]);
+        expect(env.store.snapshot(WS).lineages).toEqual(lineages);
+      });
+
+      test.each([true, false])(
+        'retires a closed issue without launching its old retry (lineage present %s)',
+        async (present) => {
+          const env = await rebootedWindow();
+          env.due();
+          unavailable(env, 'closed');
+          if (!present) {
+            env.store.applyRetryEvent(WS, {
+              event: { kind: 'retry_succeeded', bead_id: 'S1' },
+              now: env.clock.at
+            });
+          }
+
+          await env.pass();
+          await env.restart().reconcileInteractiveSessions(WS);
+
+          expect(env.store.snapshot(WS).lineages).toEqual([]);
+          expect(env.current().retry?.next_at).toBeNull();
+          expect(env.closes).toMatchObject([{ basis: 'completed' }]);
+          expect(env.launcher.launch).toHaveBeenCalledOnce();
+        }
+      );
+
+      test('keeps the retry when the last issue read does not confirm closure', async () => {
+        const env = await rebootedWindow();
+        env.due();
+        unavailable(env, 'closed');
+        vi.spyOn(env.bd, 'readIssue').mockRejectedValue(new Error('offline'));
+        const { lineages } = env.store.snapshot(WS);
+
+        await env.pass();
+
+        expect(env.store.snapshot(WS).lineages).toEqual(lineages);
+        expect(env.closes).toEqual([]);
+      });
+
+      test('resumes its own in-progress session only after the last prerequisite closes', async () => {
+        const env = await rebootedWindow();
+        env.due();
+        unavailable(env, 'in_progress');
+        const read = env.bd.readIssue;
+        env.bd.readIssue = async (id) => ({
+          ...(await read(id)),
+          dependencies: [{ id: 'S2', dependency_type: 'blocks' }]
+        });
+        env.bd.statuses.S2 = 'open';
+
+        await env.pass();
+        expect(env.closes).toEqual([]);
+        env.bd.statuses.S2 = 'closed';
+        await env.pass();
+        env.ended();
+        await env.pass();
+
+        expect(env.closes).toMatchObject([{ basis: 'retry' }]);
+        expect(env.launcher.launch).toHaveBeenCalledTimes(2);
+      });
+
+      test('keeps an in-progress issue that can only dispatch afresh', async () => {
+        const env = await rebootedWindow();
+        env.due();
+        freshRetry(env);
+        unavailable(env, 'in_progress');
+
+        await env.pass();
+
+        expect(env.closes).toEqual([]);
+        expect(env.launcher.launch).toHaveBeenCalledOnce();
+      });
+
+      test('retains an off-lane deadline if the conversation reappears before fresh dispatch', async () => {
+        const env = await rebootedWindow();
+        env.due();
+        freshRetry(env);
+        const { store, attempt_id } = env;
+        store.remove(WS, {
+          bead_id: 'S1',
+          expected_revision: store.snapshot(WS).revision
+        });
+        const { lineages } = store.snapshot(WS);
+        env.ended();
+        env.observed.onInspect = () => {
+          if (
+            Object.keys(store.snapshot(WS).attempts).some(
+              (id) => id !== attempt_id
+            )
+          ) {
+            env.observed.state = 'present';
+            env.panes.rows = [env.pane];
+          }
+        };
+
+        await env.pass();
+
+        expect(env.observed.state).toBe('present');
+        expect(store.snapshot(WS).lineages).toEqual(lineages);
+        expect(env.launcher.launch).toHaveBeenCalledOnce();
+      });
+
+      test('starts an exit grace period after the lookup recovered', async () => {
+        const env = await rebootedWindow();
+        env.due();
+        env.observed.state = 'unknown';
+        await env.pass();
+        env.clock.at += 300001;
+        env.observed.state = 'present';
+
+        await env.pass();
+        expect(env.alerts()).toEqual([]);
+        env.clock.at += 300000;
+        await env.restart().reconcileInteractiveSessions(WS);
+
+        expect(env.alerts()).toMatchObject([
+          ['restoredWindow', { reason: 'awaiting_exit' }]
+        ]);
+        expect(env.closes).toHaveLength(1);
+      });
+
+      test('rechecks an absent refusal and resumes silently after the person closes first', async () => {
+        const env = await rebootedWindow();
+        env.due();
+        env.observed.onClose = () => {
+          env.ended();
+          env.observed.outcome = 'refused';
+          env.observed.attempted = false;
+        };
+
+        await env.pass();
+
+        expect(env.alerts()).toEqual([]);
+        expect(env.launcher.launch).toHaveBeenCalledTimes(2);
+        expect(env.closes).toHaveLength(1);
+      });
+
+      test('uses the reconciliation grace period when the refusal has only an outcome reason', async () => {
+        const env = await rebootedWindow();
+        env.due();
+        env.observed.onClose = () => {
+          Object.assign(env.observed, {
+            outcome: 'refused',
+            attempted: false,
+            reason: 'reconcile_request'
+          });
+        };
+
+        await env.pass();
+        expect(env.alerts()).toEqual([]);
+        env.clock.at += 300000;
+        await env.restart().reconcileInteractiveSessions(WS);
+
+        expect(env.alerts()).toMatchObject([
+          ['restoredWindow', { reason: 'reconcile_request' }]
+        ]);
+        expect(env.closes).toHaveLength(1);
+      });
+    });
+
     test('W1 discovers a completed archive without a queue flag, ignores broken neighbors and prefers the live attempt', async () => {
       const env = await rebootedWindow();
       const { store, dir, attempt_id, panes } = env;
