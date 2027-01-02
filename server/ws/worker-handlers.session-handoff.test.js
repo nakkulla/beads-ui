@@ -50,7 +50,12 @@ function setup() {
     blocked: false,
     failPlace: false,
     losePlace: false,
-    missingReceipt: false
+    missingReceipt: false,
+    failFreeze: false,
+    frozenBy: '',
+    statusFailed: false,
+    statusReads: 0,
+    attempts: { restore: 0, open: 0, send: 0 }
   };
   /** @type {string[]} */
   const writes = [];
@@ -72,8 +77,39 @@ function setup() {
     ) => {
       if (args[0] === 'direct-prerequisite') {
         const { mode, ...base } = JSON.parse(options.input);
+        if (args[1] === 'status') {
+          facts.statusReads++;
+          if (facts.statusFailed) {
+            throw new Error('status unavailable');
+          }
+          return {
+            code: 0,
+            stderr: '',
+            stdout: JSON.stringify({
+              ...base,
+              operation: 'status',
+              ok: true,
+              outcome: 'in_progress',
+              state: 'waiting',
+              attempts: facts.attempts
+            })
+          };
+        }
         writes.push(mode);
         freeze_ids.push(base.request_id);
+        if (mode === 'freeze') {
+          if (facts.failFreeze) {
+            throw new Error('freeze not received');
+          }
+          facts.frozenBy = base.request_id;
+        }
+        if (mode === 'thaw' && facts.frozenBy !== base.request_id) {
+          return {
+            code: 1,
+            stderr: '',
+            stdout: JSON.stringify({ ok: false, code: 'conflict' })
+          };
+        }
         return {
           code: 0,
           stderr: '',
@@ -193,8 +229,93 @@ test.each(/** @type {const} */ (['reserved', 'unknown', 'delivered']))(
       reason: 'session_unverified'
     });
     expect(env.writes).toEqual([]);
+    expect(env.facts.statusReads).toBe(0);
   }
 );
+
+/** @param {'input'|'waiting'|'attention'} state */
+function requestedSession(state) {
+  const env = waitingSession();
+  const row = env.snapshot().direct_prerequisites[REQUEST.bead_id];
+  env.store.updateDirectPrerequisite(REQUEST.root_dir, row, {
+    state,
+    reservation_id: 'requested'
+  });
+  return env;
+}
+
+test.each(
+  /** @type {const} */ ([
+    ['input', 'open'],
+    ['attention', 'restore'],
+    ['waiting', 'send']
+  ])
+)(
+  'W4 blocks handoff in %s after a hub %s attempt',
+  async (state, operation) => {
+    const env = requestedSession(state);
+    env.facts.attempts[operation] = 1;
+
+    const result = await env.handoff(REQUEST);
+
+    expect(result).toMatchObject({
+      applied: false,
+      reason: 'session_unverified'
+    });
+    expect(env.facts.statusReads).toBe(1);
+    expect(env.writes).toEqual([]);
+  }
+);
+
+test('W4 permits handoff after zero hub attempts', async () => {
+  const env = requestedSession('input');
+
+  const result = await env.handoff(REQUEST);
+
+  expect(result.applied).toBe(true);
+  expect(env.facts.statusReads).toBe(1);
+  expect(env.writes).toEqual([
+    'freeze',
+    'receipt',
+    'worktree',
+    'place',
+    'cancel'
+  ]);
+});
+
+test('W4 refuses handoff when hub attempts are unknown', async () => {
+  const env = requestedSession('attention');
+  env.facts.statusFailed = true;
+
+  const result = await env.handoff(REQUEST);
+
+  expect(result).toMatchObject({
+    applied: false,
+    reason: 'session_unverified'
+  });
+  expect(env.facts.statusReads).toBe(1);
+  expect(env.writes).toEqual([]);
+});
+
+test('W4 confirms a lost freeze before thawing a rejected retry', async () => {
+  const env = waitingSession();
+  env.facts.failFreeze = true;
+  await env.handoff(REQUEST);
+  const freeze =
+    env.snapshot().direct_prerequisites[REQUEST.bead_id].handoff_freeze;
+  env.facts.failFreeze = false;
+  env.facts.blocked = true;
+  const restart = env.boot();
+
+  const result = await restart.handoff(REQUEST);
+
+  expect(result.reason).toBe('human_wait');
+  expect(env.writes).toEqual(['freeze', 'freeze', 'thaw']);
+  expect(new Set(env.freeze_ids)).toEqual(new Set([freeze]));
+  expect(restart.snapshot().direct_prerequisites[REQUEST.bead_id].frozen).toBe(
+    false
+  );
+});
 
 test('W4 retries an interrupted manual placement under the same freeze after restart', async () => {
   const env = waitingSession();

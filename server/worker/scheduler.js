@@ -46874,6 +46874,10 @@ export function createScheduler(deps) {
       )
     ];
     for (const entry of entries) {
+      // A direct wait never launches from its seat, so its grace wakes nothing.
+      if (activeDirectWait(q, entry.bead_id)) {
+        continue;
+      }
       const left = graceRemainingMs(workspace, entry, at);
       if (left <= 0) {
         continue;

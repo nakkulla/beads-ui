@@ -361,6 +361,23 @@ describe('W5 direct prerequisite waits', () => {
     expect(worker.queue[0].reason).toBe(monitor.queue[0].reason);
   });
 
+  test('shows the new blocker after delivery instead of the claim prompt', () => {
+    const snapshot = workspace({
+      queue: [entry],
+      direct_prerequisites: [
+        {
+          ...wait,
+          state: 'delivered',
+          prerequisite_reasons: [{ bead_id: 'B-3', code: 'not_deployed' }]
+        }
+      ]
+    });
+
+    const item = buildLanes([snapshot], [state()]).queue[0];
+
+    expect(item.reason).toBe('배포 대기 · B-3');
+  });
+
   test('keeps the original Telegram wait on the serial row without offering a launch', () => {
     const snapshot = workspace({
       serial_lanes: [{ id: 's1', entries: [entry] }],

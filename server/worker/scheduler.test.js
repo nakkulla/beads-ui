@@ -232,6 +232,37 @@ test('W2 prefers the merged target over unit receipts from the unmerged branch',
   expect(commits).toEqual([target]);
 });
 
+/** @param {ReturnType<typeof createQueueStore>} store
+ * @param {string} bead_id */
+function seedDirectReservation(store, bead_id) {
+  const saved = store.registerDirectPrerequisite(
+    WS,
+    store.snapshot(WS).revision,
+    {
+      bead_id,
+      request_id: 'direct-registration',
+      round: 1,
+      agent: 'codex',
+      original_session_id: '019f0327-4d2d-7f20-9c49-bda55c63e03c',
+      evidence: { path: '/private/item', sha256: '0'.repeat(64) },
+      prerequisites: [{ root_dir: WS, bead_id: 'UI-before', effect: 'closed' }]
+    },
+    { lane: 'parallel', index: 0 }
+  );
+  const result = store.updateDirectPrerequisite(
+    WS,
+    saved.queue.direct_prerequisites[bead_id],
+    {
+      state: 'input',
+      slot: false,
+      reservation_id: 'direct-ticket',
+      reasons: [{ bead_id, code: 'busy' }]
+    }
+  );
+  expect(result.ok).toBe(true);
+  return result.queue.direct_prerequisites[bead_id];
+}
+
 test('W2/W6 keeps a direct serial head out of dispatch without admitting its follower', async () => {
   const { store, scheduler } = setup({ config: {} });
   store.registerDirectPrerequisite(
@@ -261,6 +292,23 @@ test('W2/W6 keeps a direct serial head out of dispatch without admitting its fol
   expect(queue.attempts).toEqual({});
   expect(queue.admission).toEqual({});
   expect(scheduler.externalProtectedBeadIds(WS).has('UI-wait')).toBe(true);
+});
+
+test('W6 arms no start timer for a freshly seated direct wait', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout'] });
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+  const now = () => 1000;
+  const { store, scheduler } = setup(
+    /** @type {any} */ ({ config: {}, now, store: createQueueStore({ now }) })
+  );
+  seedDirectReservation(store, 'UI-wait');
+
+  await scheduler.tick(WS);
+
+  expect(store.snapshot(WS).queue).toHaveLength(1);
+  expect(vi.getTimerCount()).toBe(0);
 });
 
 test('keeps the implementation slot until an exclusive foreground check has a matching owner', async () => {
@@ -5885,6 +5933,36 @@ else:
       await restarted.scheduler.tick(WS);
 
       expect(restarted.runner.spawnOrder).toEqual(['S1']);
+    });
+
+    test('W6 fences a restored failure resume until its own reservation is cleared', async () => {
+      const env = await start();
+      recordPendingFailure(env);
+      const file = queueFilePath(WS);
+      const legacy = fs.readFileSync(file);
+      // A downgraded server can persist its own failure without seeing the private wait.
+      fs.writeFileSync(file, '{}');
+      const direct = seedDirectReservation(createQueueStore(), 'S1');
+      fs.writeFileSync(file, legacy);
+      const restarted = recoveryEnv({ store: createQueueStore() });
+
+      await restarted.scheduler.tick(WS);
+      const pending = restarted.store.snapshot(WS).attempt_failure_resumes.S1;
+      restarted.store.clearAttemptFailureResume(WS, {
+        bead_id: 'S1',
+        child_attempt_id: 'reserved-child'
+      });
+      await restarted.scheduler.tick(WS);
+      const after = restarted.store.snapshot(WS);
+
+      expect(pending.reservation?.child_attempt_id).toBe('reserved-child');
+      expect(after.attempt_failure_resumes.S1).toEqual({
+        fingerprints: ['first-error'],
+        reservation: null
+      });
+      expect(restarted.runner.spawnOrder).toEqual([]);
+      expect(after.attempts['reserved-child']).toBeUndefined();
+      expect(after.direct_prerequisites.S1).toEqual(direct);
     });
 
     test('waits for a free worker slot before consuming the reservation', async () => {
@@ -76200,6 +76278,48 @@ describe('scheduler quick_fix deployment continuation', () => {
     ).toContainEqual(
       expect.objectContaining({ retry_of: id, state: 'queued' })
     );
+  });
+
+  test('W6 settles a successful deployment once beside a direct reservation', async () => {
+    const env = deploymentWorkspace();
+    await env.settle();
+    const started = env.openWorker();
+    await started.repoOperations.reconcile(WS);
+    started.scheduler.observeQuickfixDeployWaits(WS);
+    await vi.waitFor(() =>
+      expect(
+        started.store.snapshot(WS).attempts[ATTEMPT].quickfix_landing
+          ?.deploy_wait?.state
+      ).toBe('running')
+    );
+    const direct = seedDirectReservation(started.store, 'UI-wait');
+    env.clock.at += 360000;
+    env.deploy_exit.code = 0;
+    const finished = env.openWorker();
+
+    await finished.repoOperations.reconcile(WS);
+    finished.scheduler.observeQuickfixDeployWaits(WS);
+    finished.scheduler.observeQuickfixDeployWaits(WS);
+    await vi.waitFor(() =>
+      expect(finished.store.snapshot(WS).attempts[ATTEMPT].status).toBe('done')
+    );
+    const restored = env.openWorker();
+    restored.scheduler.observeQuickfixDeployWaits(WS);
+    await flush();
+    const queue = restored.store.snapshot(WS);
+
+    expect(queue.direct_prerequisites['UI-wait']).toEqual(direct);
+    expect(queue.done.filter((entry) => entry.bead_id === 'S1')).toHaveLength(
+      1
+    );
+    expect(
+      env.runner.start.mock.calls.map(([call]) => call.script_path)
+    ).toEqual([
+      expect.stringContaining(DEPLOY_SCRIPT),
+      expect.stringContaining(JOB_SCRIPT)
+    ]);
+    expect(env.worktree.removeCompleted).toHaveBeenCalledTimes(1);
+    expect(env.bd.setStatus).toHaveBeenCalledExactlyOnceWith('S1', 'closed');
   });
 
   test('continues restored deploy success once through job, cleanup and close', async () => {

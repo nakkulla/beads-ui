@@ -723,8 +723,8 @@ export function createDirectPrerequisites(deps, hooks) {
       await cancel(root, row);
       return 'refused';
     }
-    const conditions_ok =
-      confirm || taking || !(await conditions(root, row, issue)).reasons.length;
+    const reasons =
+      confirm || taking ? [] : (await conditions(root, row, issue)).reasons;
     const hub = lookup(root, id);
     if (hub === null) {
       return 'unknown';
@@ -754,14 +754,26 @@ export function createDirectPrerequisites(deps, hooks) {
     if (taking) {
       return 'claiming';
     }
+    // Arrival is irreversible. A new blocker releases capacity, but never
+    // allows another delivery or a handoff based on the old window alone.
+    /** @param {DirectWait['reasons']} blockers */
+    function refuseDelivered(blockers) {
+      update(root, row, {
+        state: 'delivered',
+        session_id,
+        delivered_at: row.delivered_at ?? now(),
+        slot: false,
+        reasons: blockers
+      });
+      return 'refused';
+    }
     if (
-      !conditions_ok ||
+      reasons.length ||
       issue.status !== 'open' ||
       !original ||
       hooks.busy(root, id)
     ) {
-      update(root, row, { state: 'waiting', slot: false });
-      return 'refused';
+      return refuseDelivered(reasons);
     }
     const current = await readIssue(id);
     if (
@@ -780,17 +792,24 @@ export function createDirectPrerequisites(deps, hooks) {
       fresh.frozen ||
       fresh.session_id !== session_id ||
       fresh.reservation_id !== reservation_id ||
-      !['delivered', 'claiming'].includes(fresh.state) ||
-      !isDeepStrictEqual(
-        blocks(id, current.dependencies),
-        blocks(id, issue.dependencies)
-      ) ||
-      hooks.busy(root, id)
+      !['delivered', 'claiming'].includes(fresh.state)
     ) {
       return fresh === null ? 'unknown' : 'refused';
     }
+    if (
+      !isDeepStrictEqual(
+        blocks(id, current.dependencies),
+        blocks(id, issue.dependencies)
+      )
+    ) {
+      return refuseDelivered((await conditions(root, row, current)).reasons);
+    }
+    if (hooks.busy(root, id)) {
+      return refuseDelivered([]);
+    }
     return update(root, row, {
       state: 'claiming',
+      reasons: [],
       session_id,
       slot: true,
       claiming_at: now()
@@ -808,6 +827,9 @@ export function createDirectPrerequisites(deps, hooks) {
     /** @param {string} outcome */
     const reply = (outcome) => ({ ...key, outcome });
     try {
+      if (!store.directPrerequisitesAvailable(root)) {
+        return reply('unknown');
+      }
       const q = snapshot(root);
       const row = q.direct_prerequisites[bead_id];
       if (
@@ -818,12 +840,7 @@ export function createDirectPrerequisites(deps, hooks) {
       ) {
         return reply('refused');
       }
-      if (
-        !row ||
-        (operation === 'register' &&
-          round > row.round &&
-          !activeDirectWait(q, bead_id))
-      ) {
+      if (!row || (round > row.round && !activeDirectWait(q, bead_id))) {
         const hub = lookup(root, bead_id);
         if (hub === null) {
           return reply('unknown');
@@ -1000,10 +1017,13 @@ export function createDirectPrerequisites(deps, hooks) {
       return;
     }
     const code = claim ? 'claim_pending' : 'delivery_unknown';
+    const blockers = claim
+      ? row.reasons.filter((reason) => reason.code !== code)
+      : [];
     update(
       root,
       row,
-      { slot: false, reasons: [{ bead_id: row.bead_id, code }] },
+      { slot: false, reasons: [...blockers, { bead_id: row.bead_id, code }] },
       code
     );
   }
@@ -1284,7 +1304,7 @@ export function createDirectPrerequisites(deps, hooks) {
 
   /** @param {string} root */
   async function scan(root) {
-    if (!runHub) {
+    if (!runHub || !store.directPrerequisitesAvailable(root)) {
       return;
     }
     const rows = ledger(root);
@@ -1342,8 +1362,14 @@ export function createDirectPrerequisites(deps, hooks) {
   const checking = new Map();
   /** @param {string} root */
   function checkDirectPrerequisites(root) {
+    if (!runHub) {
+      return Promise.resolve();
+    }
     const running = checking.get(root);
     if (running) {
+      if (!store.directPrerequisitesAvailable(root)) {
+        return Promise.resolve();
+      }
       running.again = true;
       // A hub call may still be restoring a window. Propagate a withdrawal
       // while that call is waiting so the hub can fence its final input.

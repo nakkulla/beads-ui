@@ -1914,6 +1914,7 @@ import { normalizeStartupWait } from './startup-wait.js';
 import {
   attemptRecordPath,
   beadsRootDir,
+  directPrerequisitesPath,
   queueFilePath
 } from './state-paths.js';
 import { recoverConversationOpening } from './tmux-launcher.js';
@@ -1926,6 +1927,7 @@ import {
   reservedProgress,
   verificationProgress
 } from './verification-progress.js';
+import { privateBytes } from './verification-queue.js';
 import { WAIT_LIMIT_MS, pressureWait } from './verification-records.js';
 import { isWorkerClaimActor, owesClaimRelease } from './worker-claim.js';
 
@@ -10221,7 +10223,6 @@ function normalizeQueue(raw) {
     )
   );
   pruneRequestOrigins(q);
-  restoreDirectSeats(q, raw.direct_prerequisites);
   // auto_advance intentionally left false — see load() restart-safety note.
   return q;
 }
@@ -10455,28 +10456,83 @@ function directPositions(q) {
   return seats;
 }
 
+/** @param {string} id
+ * @param {unknown} row */
+function validDirectRecord(id, row) {
+  return (
+    !!id &&
+    !Object.hasOwn(Object.prototype, id) &&
+    isRecord(row) &&
+    row.bead_id === id &&
+    isRecord(row.seat) &&
+    typeof row.seat.lane === 'string' &&
+    Number.isSafeInteger(row.seat.index) &&
+    Number.isSafeInteger(row.round) &&
+    Number(row.round) > 0 &&
+    typeof row.request_id === 'string' &&
+    !!row.request_id &&
+    typeof row.agent === 'string' &&
+    ['claude', 'codex', 'agy'].includes(row.agent) &&
+    typeof row.original_session_id === 'string' &&
+    !!row.original_session_id &&
+    (row.session_id === null || typeof row.session_id === 'string') &&
+    (row.reservation_id === null || typeof row.reservation_id === 'string') &&
+    typeof row.state === 'string' &&
+    [
+      'waiting',
+      'reserved',
+      'input',
+      'unknown',
+      'delivered',
+      'claiming',
+      'attention',
+      'claimed',
+      'cancelled'
+    ].includes(row.state) &&
+    typeof row.frozen === 'boolean' &&
+    typeof row.slot === 'boolean' &&
+    typeof row.hub_cancel_pending === 'boolean' &&
+    Number.isFinite(row.added_at) &&
+    isRecord(row.evidence) &&
+    typeof row.evidence.path === 'string' &&
+    typeof row.evidence.sha256 === 'string' &&
+    Array.isArray(row.freezes) &&
+    row.freezes.every((key) => typeof key === 'string') &&
+    Array.isArray(row.prerequisites) &&
+    row.prerequisites.length > 0 &&
+    row.prerequisites.every(
+      (item) =>
+        typeof item?.bead_id === 'string' &&
+        typeof item.root_dir === 'string' &&
+        ['closed', 'landed', 'deployed'].includes(item.effect)
+    ) &&
+    Array.isArray(row.notified) &&
+    row.notified.every((code) => typeof code === 'string') &&
+    Array.isArray(row.reasons) &&
+    row.reasons.every(
+      (reason) =>
+        typeof reason?.code === 'string' && typeof reason.bead_id === 'string'
+    )
+  );
+}
+
 /** @param {Queue} q
- * @param {unknown} records
+ * @param {string} source
  */
-function restoreDirectSeats(q, records) {
-  if (!isRecord(records)) {
-    return;
+function restoreDirectSeats(q, source) {
+  const data = JSON.parse(source);
+  if (
+    data?.version !== 1 ||
+    !isRecord(data.records) ||
+    !Object.entries(data.records).every(([id, row]) =>
+      validDirectRecord(id, row)
+    )
+  ) {
+    throw new Error('direct_prerequisites_invalid');
   }
-  for (const [id, row] of Object.entries(records)) {
-    if (
-      isRecord(row) &&
-      row.bead_id === id &&
-      isRecord(row.seat) &&
-      Number.isSafeInteger(row.round) &&
-      typeof row.request_id === 'string' &&
-      Array.isArray(row.freezes) &&
-      Array.isArray(row.prerequisites) &&
-      Array.isArray(row.notified) &&
-      Array.isArray(row.reasons)
-    ) {
-      q.direct_prerequisites[id] = /** @type {DirectWait} */ (row);
-    }
-  }
+  q.direct_prerequisites = /** @type {Queue['direct_prerequisites']} */ (
+    data.records
+  );
   const active = Object.values(q.direct_prerequisites).filter((row) =>
     activeDirectWait(q, row.bead_id)
   );
@@ -11898,6 +11954,38 @@ export function createQueueStore(options = {}) {
    * @type {Set<string>}
    */
   const load_failures = new Set();
+
+  // A null source is confirmed absence. No entry means we could not read
+  // the private file and must not overwrite it with an empty queue.
+  /** @type {Map<string,string|null>} */
+  const direct_sources = new Map();
+
+  /** @param {string} workspace */
+  function readDirectSource(workspace) {
+    const file = directPrerequisitesPath(workspace, filePathFor(workspace));
+    try {
+      return privateBytes(file).toString('utf8');
+    } catch (error) {
+      if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /** @param {string} workspace */
+  function directPrerequisitesAvailable(workspace) {
+    try {
+      ensureLoaded(workspace);
+      const key = keyFor(workspace);
+      return (
+        direct_sources.has(key) &&
+        direct_sources.get(key) === readDirectSource(workspace)
+      );
+    } catch {
+      return false;
+    }
+  }
   /**
    * Cross-lane ids this process's cold load disarmed, per workspace (UI-jaua
    * §5.1). Process-lifetime only — it is deliberately NOT part of the cached
@@ -11956,6 +12044,17 @@ export function createQueueStore(options = {}) {
       q = emptyQueue();
       retirements = [];
       retired_kinds = [];
+    }
+    // The private rename can precede even the first queue.json write.
+    try {
+      const source = readDirectSource(workspace);
+      if (source !== null) {
+        restoreDirectSeats(q, source);
+      }
+      direct_sources.set(key, source);
+    } catch {
+      direct_sources.delete(key);
+      log('direct prerequisite storage unavailable for %s', workspace);
     }
     repair_lane_retirements.set(key, retirements);
     retired_kind_attempts.set(key, retired_kinds);
@@ -12433,12 +12532,35 @@ export function createQueueStore(options = {}) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const tmp = `${file}.tmp`;
     const serialized = JSON.stringify(serializable(workspace, q), null, 2);
-    if (Object.keys(q.direct_prerequisites).length) {
-      fs.writeFileSync(tmp, serialized, { mode: 0o600 });
-    } else {
-      fs.writeFileSync(tmp, serialized);
+    const key = keyFor(workspace);
+    const changed = !isDeepStrictEqual(
+      cache.get(key)?.direct_prerequisites,
+      q.direct_prerequisites
+    );
+    if (changed) {
+      if (!directPrerequisitesAvailable(workspace)) {
+        throw new Error('direct_prerequisites_unreadable');
+      }
+      const private_file = directPrerequisitesPath(workspace, file);
+      const temporary = private_file + '.' + nodeCrypto.randomUUID() + '.tmp';
+      const source = JSON.stringify({
+        version: 1,
+        records: q.direct_prerequisites
+      });
+      // Settle the round before the ordinary seat can become visible to an
+      // older server. An interrupted handoff can retry its saved open step.
+      fs.writeFileSync(temporary, source, { mode: 0o600, flag: 'wx' });
+      try {
+        fs.renameSync(temporary, private_file);
+        direct_sources.set(key, source);
+      } catch (error) {
+        cache.delete(key);
+        fs.rmSync(temporary, { force: true });
+        throw error;
+      }
     }
     try {
+      fs.writeFileSync(tmp, serialized);
       fs.renameSync(tmp, file);
     } catch (error) {
       // An interrupted rename can report failure after installing the file.
@@ -12450,6 +12572,11 @@ export function createQueueStore(options = {}) {
         } catch {
           // The first write may have no previous file. Keep the rename error.
         }
+      }
+      // A later mutation must not revive an already cancelled round from
+      // the previous in-memory snapshot after the second rename failed.
+      if (changed) {
+        cache.delete(key);
       }
       throw error;
     }
@@ -12476,22 +12603,20 @@ export function createQueueStore(options = {}) {
    * @returns {unknown}
    */
   function serializable(workspace, q) {
-    // Older servers must never see a direct wait as a dispatchable entry.
-    if (Object.keys(q.direct_prerequisites).length) {
+    // Older servers preserve and publish unknown top-level keys.
+    const { direct_prerequisites, ...payload } = q;
+    if (Object.keys(direct_prerequisites).length) {
       /** @param {QueueEntry} entry */
       const ordinary = (entry) => !activeDirectWait(q, entry.bead_id);
-      q = {
-        ...q,
-        queue: q.queue.filter(ordinary),
-        serial_lanes: q.serial_lanes.map((lane) => ({
-          ...lane,
-          entries: lane.entries.filter(ordinary)
-        }))
-      };
+      payload.queue = q.queue.filter(ordinary);
+      payload.serial_lanes = q.serial_lanes.map((lane) => ({
+        ...lane,
+        entries: lane.entries.filter(ordinary)
+      }));
     }
     const pending = repair_lane_retirements.get(keyFor(workspace)) || [];
     if (pending.length === 0) {
-      return q;
+      return payload;
     }
     /** @type {Record<string, unknown>} */
     const intents = { ...q.completion_intents };
@@ -12506,7 +12631,7 @@ export function createQueueStore(options = {}) {
       intents[plan.root_bead_id] = plan.raw_intent;
       merged = true;
     }
-    return merged ? { ...q, completion_intents: intents } : q;
+    return merged ? { ...payload, completion_intents: intents } : payload;
   }
 
   /**
@@ -13541,6 +13666,7 @@ export function createQueueStore(options = {}) {
     },
     placementRevisionMatches,
     actionRevisionMatches,
+    directPrerequisitesAvailable,
     /**
      * Journal-only writes neither renew a preview nor change public queue
      * state. A seat and its receipt use the guarded mutation below instead.
@@ -27623,6 +27749,7 @@ export function createQueueStore(options = {}) {
       cache.clear();
       profile_revisions.clear();
       load_failures.clear();
+      direct_sources.clear();
       repair_lane_retirements.clear();
       retired_kind_attempts.clear();
       provider_holds.__clearCacheForTest();

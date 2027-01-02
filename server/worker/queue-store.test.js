@@ -38,6 +38,7 @@ import {
   beadTimelinePath,
   delegationMonitorDir,
   deployLogDir,
+  directPrerequisitesPath,
   providerHoldsFilePath,
   queueFilePath,
   usageReceiptInboxDir,
@@ -90,6 +91,173 @@ test('W1 restores a moved direct seat once without persisting a legacy launch', 
     bead_id
   ]);
   expect(JSON.stringify(queue)).not.toContain('/private/item');
+});
+
+test('C1 keeps private waits out of the legacy queue file', () => {
+  const { store, bead_id } = directSeat();
+  const row = store.snapshot(WS).direct_prerequisites[bead_id];
+  store.updateDirectPrerequisite(WS, row, {
+    state: 'delivered',
+    reservation_id: 'private-slot',
+    session_id: 'private-replacement',
+    slot: true
+  });
+
+  const raw = fs.readFileSync(queueFilePath(WS), 'utf8');
+  const file = directPrerequisitesPath(WS);
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+
+  expect(JSON.parse(raw)).not.toHaveProperty('direct_prerequisites');
+  for (const value of [
+    row.original_session_id,
+    row.evidence.path,
+    row.evidence.sha256,
+    'private-slot',
+    'private-replacement',
+    '"request_id": "wait"'
+  ]) {
+    expect(raw).not.toContain(value);
+  }
+  expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  expect(saved).toMatchObject({
+    version: 1,
+    records: {
+      [bead_id]: {
+        request_id: 'wait',
+        reservation_id: 'private-slot',
+        state: 'delivered'
+      }
+    }
+  });
+});
+
+test('W1 skips private writes for unrelated queue changes', () => {
+  const { store } = directSeat();
+  const file = directPrerequisitesPath(WS);
+  const first = fs.statSync(file);
+
+  store.setAutoAdvance(WS, true);
+
+  expect(fs.statSync(file).ino).toBe(first.ino);
+  expect(
+    createQueueStore().snapshot(WS).direct_prerequisites['UI-wait'].state
+  ).toBe('waiting');
+});
+
+/** @param {()=>boolean} fail */
+function interruptedStore(fail) {
+  return createQueueStore({
+    fs: {
+      ...fs,
+      renameSync(from, to) {
+        if (to === queueFilePath(WS) && fail()) {
+          throw new Error('queue write interrupted');
+        }
+        fs.renameSync(from, to);
+      }
+    }
+  });
+}
+
+test('W1 preserves cancellation across an interrupted queue write', () => {
+  const { bead_id } = directSeat();
+  const store = interruptedStore(() => true);
+  const before = store.snapshot(WS);
+
+  expect(() =>
+    store.remove(WS, { bead_id, expected_revision: before.revision })
+  ).toThrow('queue write interrupted');
+  const current = store.snapshot(WS);
+  const restarted = createQueueStore().snapshot(WS);
+
+  for (const q of [current, restarted]) {
+    expect(q.direct_prerequisites[bead_id]).toMatchObject({
+      state: 'cancelled',
+      hub_cancel_pending: true
+    });
+    expect(q.queue).toEqual([]);
+  }
+});
+
+test('W4 resumes only the saved handoff after interrupted placement', () => {
+  const { bead_id } = directSeat();
+  let fail = false;
+  const store = interruptedStore(() => fail);
+  const row = store.snapshot(WS).direct_prerequisites[bead_id];
+  const frozen = store.updateDirectPrerequisite(WS, row, {
+    frozen: true,
+    freezes: ['click'],
+    handoff_freeze: 'click'
+  });
+  const saved = store.saveSessionHandoff(
+    WS,
+    bead_id,
+    {
+      provider: row.agent,
+      session_id: row.original_session_id,
+      route: 'quick_fix',
+      created_at: 10,
+      steps: ['receipt', 'worktree', 'open'],
+      worktree_plan: { action: 'fresh', base_oid: 'a' }
+    },
+    frozen.queue.revision
+  );
+  fail = true;
+
+  expect(() =>
+    store.place(WS, {
+      bead_id,
+      handoff: bead_id,
+      expected_revision: saved.queue.revision
+    })
+  ).toThrow('queue write interrupted');
+  const restart = createQueueStore();
+  const prior = restart.snapshot(WS);
+  const result = restart.place(WS, {
+    bead_id,
+    handoff: bead_id,
+    expected_revision: prior.revision
+  });
+
+  expect(prior.direct_prerequisites[bead_id].state).toBe('cancelled');
+  expect(prior.queue).toEqual([]);
+  expect(prior.session_handoffs[bead_id].steps).toEqual([
+    'receipt',
+    'worktree',
+    'open'
+  ]);
+  expect(result.ok).toBe(true);
+  expect(result.queue.queue).toMatchObject([{ bead_id, handoff: bead_id }]);
+});
+
+test.each([
+  '{',
+  '{"version":1,"records":{"UI-wait":{}}}',
+  '{"version":2,"records":{}}'
+])('W1 isolates corrupt direct storage %s', (contents) => {
+  const { store } = directSeat();
+  store.place(WS, {
+    bead_id: 'UI-regular',
+    expected_revision: store.snapshot(WS).revision
+  });
+  const file = directPrerequisitesPath(WS);
+  fs.writeFileSync(file, contents);
+  const restart = createQueueStore();
+
+  const before = restart.snapshot(WS, { strict: true });
+  const result = restart.place(WS, {
+    bead_id: 'UI-another',
+    expected_revision: before.revision
+  });
+
+  expect(before.queue.map((e) => e.bead_id)).toEqual(['UI-regular']);
+  expect(result.ok).toBe(true);
+  expect(
+    createQueueStore()
+      .snapshot(WS)
+      .queue.map((e) => e.bead_id)
+  ).toEqual(['UI-regular', 'UI-another']);
+  expect(fs.readFileSync(file, 'utf8')).toBe(contents);
 });
 
 test('W6 blocks an ordinary attempt without consuming the direct reservation', () => {
@@ -23333,6 +23501,35 @@ describe('attempt failure resume reservation', () => {
       }
     });
   }
+
+  test('W6 clears only the failed child beside a direct reservation', () => {
+    const { store, bead_id } = directSeat();
+    store.updateDirectPrerequisite(
+      WS,
+      store.snapshot(WS).direct_prerequisites[bead_id],
+      {
+        state: 'reserved',
+        slot: true,
+        reservation_id: 'direct-resume'
+      }
+    );
+    const before = store.snapshot(WS).direct_prerequisites[bead_id];
+    reserve(store);
+
+    const result = store.clearAttemptFailureResume(WS, {
+      bead_id: 'B1',
+      child_attempt_id: 'reserved'
+    });
+    const after = createQueueStore().snapshot(WS);
+
+    expect(result.ok).toBe(true);
+    expect(after.attempt_failure_resumes.B1).toEqual({
+      fingerprints: ['fingerprint'],
+      reservation: null
+    });
+    expect(after.attempts.reserved).toBeUndefined();
+    expect(after.direct_prerequisites[bead_id]).toEqual(before);
+  });
 
   test('reloads the terminal failure and its reservation together', () => {
     reserve(createQueueStore());

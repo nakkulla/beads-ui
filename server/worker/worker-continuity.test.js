@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { beforeEach, describe, expect, onTestFinished, test, vi } from 'vitest';
 import contract from '../../generated/contracts/worker-continuity.json' with { type: 'json' };
 import { hubReply } from '../../test/session-hub.js';
+import { createSessionHandoff } from '../ws/worker-handlers.session-handoff.js';
 import {
   __registerWorkerAttachmentForTest,
   __resetWorkerAttachmentsForTest,
@@ -47,6 +48,7 @@ import { createScheduler } from './scheduler.js';
 import { specAuthoringEvidence } from './spec-authoring.js';
 import {
   beadTimelinePath,
+  directPrerequisitesPath,
   queueFilePath,
   workspaceSlug,
   workspaceStateDir
@@ -107,7 +109,7 @@ function directFixture(agent = 'codex') {
       .run(
         root_dir,
         BEAD,
-        1,
+        row.round,
         JSON.stringify({ ...row, reservation_id: row.reservation_id || null })
       );
   save();
@@ -273,6 +275,18 @@ function directFixture(agent = 'codex') {
     const snapshot = () => store.snapshot(root_dir);
     return { scheduler, store, request, check, snapshot };
   };
+  const nextRound = () => {
+    base.round += 1;
+    base.request_id = 'registration-' + base.round;
+    Object.assign(register, base);
+    Object.assign(row, base, {
+      state: 'registered',
+      reservation_id: '',
+      frozen: false
+    });
+    issue.status = 'in_progress';
+    save();
+  };
   const env = boot();
   const pause = async () => {
     const reply = await env.request(register);
@@ -290,6 +304,7 @@ function directFixture(agent = 'codex') {
   return {
     ...env,
     boot,
+    nextRound,
     db,
     issue,
     context,
@@ -556,6 +571,104 @@ test.each([
   }
 );
 
+test('W1 repairs a missing second round after a claimed round', async () => {
+  const env = directFixture();
+  await env.pause();
+  await env.check();
+  const claim = env.reserve();
+  await env.request(claim);
+  env.row.state = 'claiming';
+  env.save();
+  env.issue.status = 'in_progress';
+  await env.request({
+    ...claim,
+    phase: 'confirm',
+    readback: { status: 'in_progress', session_id: SID }
+  });
+  env.row.state = 'claimed';
+  env.save();
+  env.nextRound();
+  const restart = env.boot();
+
+  const missing = await restart.request({ operation: 'status' });
+  const reply = await restart.request(env.register);
+  await restart.check();
+
+  expect(missing.outcome).toBe('missing');
+  expect(reply.outcome).toBe('registered');
+  expect(restart.snapshot().direct_prerequisites[BEAD]).toMatchObject({
+    round: 2,
+    state: 'waiting'
+  });
+});
+
+test('W1 cancels an unseated second round after a cancelled round', async () => {
+  const env = directFixture();
+  await env.request({ operation: 'cancel', mode: 'cancel' });
+  env.nextRound();
+
+  const claim = await env.request({
+    ...env.reserve(),
+    reservation_id: 'unseated'
+  });
+  const cancelled = await env.request({ operation: 'cancel', mode: 'cancel' });
+  const late = await env.boot().request(env.register);
+
+  expect(claim.outcome).toBe('refused');
+  expect(cancelled.outcome).toBe('cancelled');
+  expect(env.row.state).toBe('cancelled');
+  expect(late.outcome).toBe('refused');
+});
+
+test('W1 keeps a newer request out of an active round', async () => {
+  const env = directFixture();
+  await env.pause();
+
+  const result = await env.request({
+    operation: 'status',
+    round: 2,
+    request_id: 'other'
+  });
+
+  expect(result.outcome).toBe('conflict');
+  expect(result).not.toHaveProperty('position');
+});
+
+test('W3 protects a delivered replacement from handoff after a refused claim', async () => {
+  const env = directFixture('claude');
+  await env.pause();
+  env.row.session_id = '019f0327-4d2d-7f20-9c49-bda55c63e03d';
+  await env.check();
+  env.target.status = 'open';
+  const handoff = createSessionHandoff(
+    /** @type {any} */ ({
+      store: env.store,
+      readBead: async () => env.issue,
+      locate: () => ({ locality: 'local' }),
+      locks: { acquire: async () => () => {} }
+    })
+  );
+
+  const result = await env.request(env.reserve());
+  const delivered = env.snapshot().direct_prerequisites[BEAD];
+  const transfer = await handoff({ bead_id: BEAD, root_dir: env.root_dir });
+  await env.check();
+
+  expect(result.outcome).toBe('refused');
+  expect(delivered).toMatchObject({
+    state: 'delivered',
+    session_id: env.row.session_id,
+    slot: false,
+    reasons: [{ bead_id: 'UI-2', code: 'not_closed' }]
+  });
+  expect(transfer).toMatchObject({
+    applied: false,
+    reason: 'session_unverified'
+  });
+  expect(env.snapshot().direct_prerequisites[BEAD].slot).toBe(false);
+  expect(env.reservations).toHaveLength(1);
+});
+
 test('W3 keeps the first delivery deadline across a refused claim and a status read', async () => {
   const env = directFixture();
   await env.pause();
@@ -566,10 +679,19 @@ test('W3 keeps the first delivery deadline across a refused claim and a status r
 
   env.context.now += 590000;
   await env.check();
+  const status = await env.request({ operation: 'status' });
+  const prior = env.snapshot().direct_prerequisites[BEAD];
   env.context.now += 10000;
   await env.check();
 
-  expect(env.calls).toContain('status');
+  expect(status).toMatchObject({ outcome: 'matched', state: 'delivered' });
+  expect(env.calls).not.toContain('status');
+  expect(prior).toMatchObject({
+    state: 'delivered',
+    slot: false,
+    delivered_at,
+    reasons: [{ bead_id: 'UI-2', code: 'not_closed' }]
+  });
   expect(env.snapshot().direct_prerequisites[BEAD]).toMatchObject({
     state: 'delivered',
     delivered_at,
@@ -578,6 +700,24 @@ test('W3 keeps the first delivery deadline across a refused claim and a status r
   expect(env.notify).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({ code: 'claim_pending' })
   );
+});
+
+test('W1 leaves an unreadable direct file untouched during status and recovery', async () => {
+  const env = directFixture();
+  await env.pause();
+  const file = directPrerequisitesPath(env.root_dir);
+  fs.writeFileSync(file, '{');
+  const restart = env.boot();
+  restart.store.setAutoAdvance(env.root_dir, true);
+  env.calls.length = 0;
+
+  const status = await restart.request({ operation: 'status' });
+  const register = await restart.request(env.register);
+  await restart.check();
+
+  expect([status.outcome, register.outcome]).toEqual(['unknown', 'unknown']);
+  expect(env.calls).toEqual([]);
+  expect(fs.readFileSync(file, 'utf8')).toBe('{');
 });
 
 test('W1 isolates a malformed ledger row without treating its issue as missing', async () => {

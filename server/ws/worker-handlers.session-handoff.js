@@ -82,6 +82,9 @@ export function createSessionHandoff(deps) {
       let bead = await read();
       const route = bead?.metadata?.route;
       const session_ref = bead?.metadata?.session_ref;
+      if (!store.directPrerequisitesAvailable(root_dir)) {
+        return refuse('session_unverified');
+      }
       const queue = snapshot();
       const saved = queue.session_handoffs[bead_id];
       const wait = activeDirectWait(queue, bead_id);
@@ -120,6 +123,26 @@ export function createSessionHandoff(deps) {
         (saved?.steps.includes('open') && bead.status !== 'open')
       ) {
         return refuse('not_session_tile');
+      }
+      if (wait?.reservation_id) {
+        const status = await callPrerequisiteHub(
+          deps.runHub,
+          'status',
+          root_dir,
+          wait
+        );
+        if (
+          status?.ok !== true ||
+          !['completed', 'in_progress', 'refused'].includes(status.outcome) ||
+          !['registered', 'waiting', 'ready', 'blocked', 'frozen'].includes(
+            status.state
+          ) ||
+          !['restore', 'open', 'send'].every(
+            (key) => status.attempts?.[key] === 0
+          )
+        ) {
+          return refuse('session_unverified');
+        }
       }
       const freeze_id = wait?.handoff_freeze ?? randomUUID();
       /**
@@ -172,7 +195,9 @@ export function createSessionHandoff(deps) {
         );
       }
       if (retry_freeze) {
-        thaw = () => changeWait('thaw');
+        // A previous click may have stopped between the local and hub writes.
+        // Reuse its key even when this retry fails before its own freeze.
+        thaw = async () => (await changeWait('freeze')) && changeWait('thaw');
       }
       const attempts = queue.attempts;
       const material = sessionOwnershipMaterial({

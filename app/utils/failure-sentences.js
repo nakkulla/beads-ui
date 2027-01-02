@@ -248,8 +248,9 @@ export function directPrerequisiteSentence(
     return '재개를 요청하고 전달 결과를 확인 중입니다.';
   }
   if (
-    (state === 'delivered' || state === 'claiming') &&
-    !prerequisite_reasons.some(({ code }) => code === 'claim_pending')
+    (state === 'delivered' && !prerequisite_reasons.length) ||
+    (state === 'claiming' &&
+      !prerequisite_reasons.some(({ code }) => code === 'claim_pending'))
   ) {
     return '재개를 요청하고 작업 인수를 확인 중입니다.';
   }
