@@ -101,6 +101,21 @@ export function restoredCandidates(store, workspace, rows) {
 }
 
 /**
+ * The index is published first, so a close that stopped between its two
+ * records is outstanding even without the request file.
+ *
+ * @param {string} workspace
+ * @param {string} attempt_id
+ */
+export function restoredClosePending(workspace, attempt_id) {
+  const dir = hubAttemptDirectory(workspace, attempt_id);
+  return (
+    !hubRecordAbsent(dir, REQUEST) ||
+    !hubRecordAbsent(pendingDirectory(workspace), path.basename(dir))
+  );
+}
+
+/**
  * A final pre-launch inspection also runs after the display flag cleared.
  *
  * @param {string} workspace
@@ -392,6 +407,26 @@ export async function checkRestoredWindow(input) {
     }
     return true;
   }
+  /**
+   * A confirmed refusal ends the number at the hub, so it must no longer hold
+   * launches, checks or messages here. The request file keeps its history and
+   * still denies a second attempt.
+   *
+   * @param {any} request
+   * @param {any} reply
+   */
+  function retire(request, reply) {
+    if (
+      request.completed_evidence === 1 &&
+      ['present', 'blocked'].includes(reply.state) &&
+      reply.reason !== 'reconcile_request'
+    ) {
+      cancel(request);
+      if (privateRecord(index)?.request_id === request.request_id) {
+        fs.rmSync(index, { force: true });
+      }
+    }
+  }
   /** @param {any} result */
   async function refused(result, extended = false) {
     if (result.state === 'absent') {
@@ -518,6 +553,7 @@ export async function checkRestoredWindow(input) {
           ? absent()
           : hold(status.state_reason || 'awaiting_exit');
       }
+      retire(prior, status);
       if (
         status.state === 'absent' ||
         status.attempted ||
@@ -525,18 +561,18 @@ export async function checkRestoredWindow(input) {
       ) {
         return refused(status, extended);
       }
-      if (extended) {
-        if (!['present', 'blocked'].includes(status.state)) {
-          return hold(status.state_reason || 'awaiting_exit');
-        }
-        cancel(prior);
-        if (indexed?.request_id === prior.request_id) {
-          fs.rmSync(index, { force: true });
-        }
+      if (extended && !['present', 'blocked'].includes(status.state)) {
+        return hold(status.state_reason || 'awaiting_exit');
       }
-      if (indexed && indexed.request_id !== prior.request_id) {
+      if (
+        indexed &&
+        indexed.request_id !== prior.request_id &&
+        (Object.hasOwn(indexed, 'completed_evidence') ||
+          Object.hasOwn(indexed, 'turn_state'))
+      ) {
         // Recovery after a replacement was indexed but not yet published.
         // The previous number has now been fenced by its unattempted refusal.
+        // A basic replacement is simply overwritten by the next request.
         if (
           indexed.attempt_id === attempt_id &&
           indexed.root_dir === workspace &&
@@ -761,6 +797,7 @@ export async function checkRestoredWindow(input) {
           return absent();
         }
         if (result.outcome === 'refused') {
+          retire(request, result);
           return refused(result, extended);
         }
       }

@@ -69221,13 +69221,69 @@ console.log(JSON.stringify(record));
         }
       );
 
+      /** @param {{dir:string}} env */
+      const pendingIndex = ({ dir }) =>
+        path.join(
+          path.dirname(path.dirname(dir)),
+          'restored-pending',
+          path.basename(dir)
+        );
+
+      test('W4 releases the reservation of a close the hub finally refused without trying again', async () => {
+        const env = await completedWindow('codex');
+        Object.assign(env.observed, {
+          outcome: 'refused',
+          attempted: true,
+          reason: 'state_changed'
+        });
+
+        await env.pass();
+        const blocked = env.store.launchBlocked(WS, 'S1');
+        await env.pass();
+
+        expect(blocked).toBe(false);
+        expect(env.request()).toMatchObject({ state: 'cancelled' });
+        expect(env.closes).toHaveLength(1);
+      });
+
+      test('W4 settles an index left without its request after the close lost its authority', async () => {
+        const env = await completedWindow('codex');
+        Object.assign(env.observed, { outcome: 'refused', attempted: false });
+        await env.pass();
+        const [request] = env.closes;
+        savePrivate(pendingIndex(env), request);
+        fs.unlinkSync(path.join(env.dir, 'restored-close.json'));
+        env.store.updateAttempt(WS, {
+          attempt_id: env.attempt_id,
+          patch: {
+            withdrawn: { at: 48000, from_status: 'done', from_cause: null }
+          }
+        });
+
+        await env.pass();
+
+        expect(env.queries).toEqual([request.request_id]);
+        expect(env.store.launchBlocked(WS, 'S1')).toBe(false);
+        expect(env.closes).toHaveLength(1);
+      });
+
+      test('W4 keeps recovering a basic retry close that stopped between its two records', async () => {
+        const env = await rebootedWindow('retry');
+        env.due();
+        Object.assign(env.observed, { outcome: 'refused', attempted: false });
+        await env.pass();
+        const [request] = env.closes;
+        savePrivate(pendingIndex(env), { ...request, request_id: 'unsent' });
+
+        await env.pass();
+
+        expect(env.queries).toEqual([request.request_id]);
+        expect(env.closes).toHaveLength(2);
+      });
+
       test('W4 holds only the issue whose own close index is damaged', async () => {
         const env = await completedWindow('codex');
-        const index = path.join(
-          path.dirname(path.dirname(env.dir)),
-          'restored-pending',
-          path.basename(env.dir)
-        );
+        const index = pendingIndex(env);
         const other = path.join(path.dirname(index), '0'.repeat(64));
         savePrivate(other, {});
         fs.writeFileSync(other, '{');

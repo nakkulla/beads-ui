@@ -398,7 +398,8 @@ import {
   checkRestoredWindow,
   deliveryWindowState,
   hasRestoredWindow,
-  restoredCandidates
+  restoredCandidates,
+  restoredClosePending
 } from './restored-window.js';
 import {
   RESULT_DEFER_TEXT,
@@ -27641,10 +27642,7 @@ export function createScheduler(deps) {
       }
       /** @type {import('./queue-store.js').Queue} */
       const q = deps.store.snapshot(workspace);
-      const pending = !hubRecordAbsent(
-        hubAttemptDirectory(workspace, attempt_id),
-        'restored-close.json'
-      );
+      const pending = restoredClosePending(workspace, attempt_id);
       const prerequisite =
         isPrerequisiteWaitAttempt(attempt) && !!waitingEntryOf(q, bead_id);
       if (prerequisite) {
